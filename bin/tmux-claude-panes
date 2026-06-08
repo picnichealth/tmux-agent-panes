@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# tmux-claude-panes — snapshot & restore the Claude Code panes of a tmux window.
+#
+#   tmux-claude-panes save [name]                 snapshot current window's claude panes
+#   tmux-claude-panes restore [name] [opts]       rebuild them (each via `claude --resume`)
+#   tmux-claude-panes list                        show saved snapshots
+#
+# restore opts: --new-window            build into a fresh window (recommended)
+#               --window <sess:idx>     build into a specific existing window
+#               --layout <tmux-layout>  override the saved geometry
+#
+# How it finds a pane's session: it reads the UUID out of /proc/<pid>/cmdline,
+# which only works if the pane was launched with the id in argv (--resume or
+# --session-id). The `claude` shell wrapper in .bashrc pins --session-id on
+# fresh sessions so this also covers sessions you started from scratch. A pane
+# whose UUID can't be recovered is saved with a null id and, on restore, opened
+# as a fresh `claude` in the same cwd.
+set -euo pipefail
+
+SNAP_DIR="${TMUX_CLAUDE_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
+UUID_RE='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+
+die() { echo "tmux-claude-panes: $*" >&2; exit 1; }
+[ -n "${TMUX:-}" ] || die "not inside a tmux session"
+
+# Breadth-first search of a pane shell's descendants for the `claude` process.
+# (MCP subprocesses like docker/npm hang off claude, so we match comm == claude.)
+claude_pid_for_pane() {
+  local frontier="$1" next pid
+  while [ -n "$frontier" ]; do
+    next=""
+    for pid in $frontier; do
+      if [ "$(cat /proc/"$pid"/comm 2>/dev/null || true)" = "claude" ]; then
+        echo "$pid"; return 0
+      fi
+      next="$next $(pgrep -P "$pid" 2>/dev/null || true)"
+    done
+    frontier="$next"
+  done
+  return 1
+}
+
+uuid_from_pid() {
+  tr '\0' ' ' < /proc/"$1"/cmdline 2>/dev/null | grep -oE "$UUID_RE" | head -1 || true
+}
+
+cmd_save() {
+  local name="${1:-}"
+  local win winname layout
+  # Target the triggering pane's window when invoked from a hook ($TMUX_PANE
+  # is set per-pane); fall back to the client's current window otherwise.
+  win="$(tmux display-message ${TMUX_PANE:+-t "$TMUX_PANE"} -p '#{session_name}:#{window_index}')"
+  winname="$(tmux display-message -t "$win" -p '#{window_name}')"
+  layout="$(tmux display-message -t "$win" -p '#{window_layout}')"
+  [ -n "$name" ] || name="$(printf '%s' "$win" | tr ':/ ' '___')"
+  mkdir -p "$SNAP_DIR"
+
+  local rows="" total=0 unresolved=0
+  local pane_id pane_pid pane_cmd pane_path pane_title cpid uuid
+  while IFS=$'\t' read -r pane_id pane_pid pane_cmd pane_path pane_title; do
+    [ "$pane_cmd" = "claude" ] || continue
+    total=$((total + 1))
+    cpid="$(claude_pid_for_pane "$pane_pid" || true)"
+    uuid=""
+    [ -n "$cpid" ] && uuid="$(uuid_from_pid "$cpid")"
+    if [ -z "$uuid" ]; then
+      unresolved=$((unresolved + 1))
+      echo "  warn: pane $pane_id ('$pane_title') has no recoverable session id — will restore fresh" >&2
+    fi
+    rows+="$uuid"$'\t'"$pane_path"$'\t'"$pane_title"$'\n'
+  done < <(tmux list-panes -t "$win" -F '#{pane_id}	#{pane_pid}	#{pane_current_command}	#{pane_current_path}	#{pane_title}')
+
+  [ "$total" -gt 0 ] || die "no claude panes in window $win"
+
+  local rowsfile; rowsfile="$(mktemp)"
+  printf '%s' "$rows" > "$rowsfile"
+  python3 - "$SNAP_DIR/$name.json" "$win" "$winname" "$layout" "$rowsfile" <<'PY'
+import json, os, sys, tempfile
+out, win, winname, layout, rowsfile = sys.argv[1:6]
+panes = []
+for line in open(rowsfile).read().splitlines():
+    if not line.strip():
+        continue
+    parts = (line.split('\t') + ['', '', ''])[:3]
+    uuid, cwd, title = parts
+    # strip a leading status glyph (e.g. "✳ ") that Claude sets on the title
+    title = title.lstrip('✳✶✻✽⠐⠿* ').strip() or title
+    panes.append({"session_id": uuid or None, "cwd": cwd, "title": title})
+# atomic write: concurrent SessionStart hooks (e.g. during a restore burst)
+# must not tear the file — write a temp sibling, then rename into place.
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out) or ".", suffix=".tmp")
+with os.fdopen(fd, "w") as f:
+    json.dump({"window": win, "window_name": winname, "layout": layout, "panes": panes},
+              f, indent=2)
+    f.write("\n")
+os.replace(tmp, out)
+print(f"saved {len(panes)} pane(s) -> {out}")
+PY
+  rm -f "$rowsfile"
+  [ "$unresolved" -eq 0 ] || echo "  ($unresolved pane(s) saved without a session id — see warnings)"
+}
+
+cmd_restore() {
+  local name="" new_window=0 layout_override="" target_win=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --new-window) new_window=1 ;;
+      --layout) layout_override="${2:-}"; shift ;;
+      --window) target_win="${2:-}"; shift ;;
+      -*) die "unknown flag $1" ;;
+      *) name="$1" ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] || name="$(tmux display-message -p '#{session_name}:#{window_index}' | tr ':/ ' '___')"
+  local file="$SNAP_DIR/$name.json"
+  [ -f "$file" ] || die "no snapshot '$name' ($file) — try: tmux-claude-panes list"
+
+  local PANES=() saved_layout
+  mapfile -t PANES < <(python3 - "$file" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for p in d.get("panes", []):
+    print('\t'.join([p.get("session_id") or "",
+                     p.get("cwd") or "",
+                     (p.get("title") or "").replace('\t', ' ')]))
+PY
+)
+  saved_layout="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("layout") or "")' "$file")"
+  [ "${#PANES[@]}" -gt 0 ] || die "snapshot '$name' has no panes"
+
+  local target
+  if [ "$new_window" -eq 1 ]; then
+    target="$(tmux new-window -P -F '#{session_name}:#{window_index}' -n "$name")"
+  elif [ -n "$target_win" ]; then
+    target="$target_win"
+  else
+    target="$(tmux display-message -p '#{session_name}:#{window_index}')"
+  fi
+
+  local row id cwd title launch pid first=1
+  for row in "${PANES[@]}"; do
+    IFS=$'\t' read -r id cwd title <<<"$row"
+    [ -d "$cwd" ] || cwd="$HOME"
+    if [ -n "$id" ]; then launch="claude --resume $id"; else launch="claude"; fi
+    if [ "$new_window" -eq 1 ] && [ "$first" -eq 1 ]; then
+      pid="$(tmux list-panes -t "$target" -F '#{pane_id}' | head -1)"
+      tmux send-keys -t "$pid" "cd $(printf '%q' "$cwd"); $launch" C-m
+    else
+      pid="$(tmux split-window -h -t "$target" -c "$cwd" -P -F '#{pane_id}')"
+      tmux send-keys -t "$pid" "$launch" C-m
+    fi
+    tmux select-pane -t "$pid" -T "$title"
+    first=0
+  done
+
+  if [ -n "$layout_override" ]; then
+    tmux select-layout -t "$target" "$layout_override"
+  elif [ -n "$saved_layout" ] && [ "$new_window" -eq 1 ]; then
+    tmux select-layout -t "$target" "$saved_layout" 2>/dev/null || tmux select-layout -t "$target" even-horizontal
+  else
+    tmux select-layout -t "$target" even-horizontal
+  fi
+  tmux set-option -t "$target" pane-border-status bottom 2>/dev/null || true
+  echo "restored ${#PANES[@]} pane(s) into $target from '$name'"
+}
+
+cmd_list() {
+  [ -d "$SNAP_DIR" ] || { echo "no snapshots ($SNAP_DIR)"; return; }
+  shopt -s nullglob
+  local f found=0
+  for f in "$SNAP_DIR"/*.json; do
+    found=1
+    python3 - "$f" <<'PY'
+import json, os, sys
+f = sys.argv[1]
+d = json.load(open(f))
+panes = d.get("panes", [])
+print(f"{os.path.basename(f)[:-5]}  (window {d.get('window')}, {len(panes)} pane(s))")
+for p in panes:
+    sid = (p.get("session_id") or "")[:8] or "—fresh—"
+    print(f"    {sid:8}  {p.get('title','')}  [{p.get('cwd','')}]")
+PY
+  done
+  [ "$found" -eq 1 ] || echo "no snapshots ($SNAP_DIR)"
+}
+
+sub="${1:-}"
+if [ $# -gt 0 ]; then shift; fi
+case "$sub" in
+  save) cmd_save "$@" ;;
+  restore) cmd_restore "$@" ;;
+  list | ls) cmd_list "$@" ;;
+  "" | -h | --help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0" ;;
+  *) die "unknown subcommand '$sub' (use save | restore | list)" ;;
+esac
