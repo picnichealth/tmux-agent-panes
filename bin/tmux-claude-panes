@@ -9,15 +9,22 @@
 #               --window <sess:idx>     build into a specific existing window
 #               --layout <tmux-layout>  override the saved geometry
 #
-# How it finds a pane's session: it reads the UUID out of /proc/<pid>/cmdline,
-# which only works if the pane was launched with the id in argv (--resume or
-# --session-id). The `claude` shell wrapper in .bashrc pins --session-id on
-# fresh sessions so this also covers sessions you started from scratch. A pane
-# whose UUID can't be recovered is saved with a null id and, on restore, opened
-# as a fresh `claude` in the same cwd.
+# How it finds a pane's session: each running claude process maintains a
+# registry file at ~/.claude/sessions/<pid>.json holding its CURRENT sessionId,
+# display name, and cwd (fresher than argv — it tracks /clear, which mints a
+# new sessionId mid-process). save walks each pane's process tree to find the
+# claude PID, then reads that file, guarding against PID reuse by matching the
+# registry's procStart against /proc/<pid>/stat. Fallback when the registry is
+# missing: a UUID in the process argv (--resume <id> / --session-id launches).
+#
+# restore prefers `claude --resume <uuid>` (exact, hands-off). If only a name
+# was saved, it runs `claude --resume '<name>'`, which opens the /resume picker
+# pre-filtered to that name — press Enter in the pane to confirm. With neither,
+# the pane opens a fresh claude in the saved cwd.
 set -euo pipefail
 
 SNAP_DIR="${TMUX_CLAUDE_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
+REGISTRY_DIR="$HOME/.claude/sessions"
 UUID_RE='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 
 die() { echo "tmux-claude-panes: $*" >&2; exit 1; }
@@ -25,6 +32,9 @@ die() { echo "tmux-claude-panes: $*" >&2; exit 1; }
 
 # Breadth-first search of a pane shell's descendants for the `claude` process.
 # (MCP subprocesses like docker/npm hang off claude, so we match comm == claude.)
+# Searching descendants — rather than trusting #{pane_current_command} — also
+# covers panes launched as `tmux new-session 'claude; exec bash -i'`, where
+# tmux reports the wrapper bash, not claude, as the pane command.
 claude_pid_for_pane() {
   local frontier="$1" next pid
   while [ -n "$frontier" ]; do
@@ -38,6 +48,30 @@ claude_pid_for_pane() {
     frontier="$next"
   done
   return 1
+}
+
+# Print "sessionId<TAB>name<TAB>cwd" for a live claude PID from its registry
+# file, or fail. Rejects a registry file left behind by a dead process whose
+# PID was reused (procStart mismatch).
+session_info_for_pid() {
+  local pid="$1" f="$REGISTRY_DIR/$1.json" start
+  [ -f "$f" ] || return 1
+  start="$(awk '{print $22}' /proc/"$pid"/stat 2>/dev/null || true)"
+  python3 - "$f" "$pid" "$start" <<'PY'
+import json, sys
+f, pid, start = sys.argv[1:4]
+try:
+    d = json.load(open(f))
+except Exception:
+    sys.exit(1)
+if str(d.get("pid")) != pid:
+    sys.exit(1)
+ps = str(d.get("procStart") or "")
+if ps and start and ps != start:
+    sys.exit(1)
+print('\t'.join(str(d.get(k) or '').replace('\t', ' ')
+                for k in ("sessionId", "name", "cwd")))
+PY
 }
 
 uuid_from_pid() {
@@ -56,36 +90,41 @@ cmd_save() {
   mkdir -p "$SNAP_DIR"
 
   local rows="" total=0 unresolved=0
-  local pane_id pane_pid pane_cmd pane_path pane_title cpid uuid
-  while IFS=$'\t' read -r pane_id pane_pid pane_cmd pane_path pane_title; do
-    [ "$pane_cmd" = "claude" ] || continue
-    total=$((total + 1))
+  local pane_id pane_pid pane_path pane_title cpid uuid sname scwd info
+  while IFS=$'\t' read -r pane_id pane_pid pane_path pane_title; do
     cpid="$(claude_pid_for_pane "$pane_pid" || true)"
-    uuid=""
-    [ -n "$cpid" ] && uuid="$(uuid_from_pid "$cpid")"
-    if [ -z "$uuid" ]; then
+    [ -n "$cpid" ] || continue
+    total=$((total + 1))
+    uuid="" sname="" scwd=""
+    info="$(session_info_for_pid "$cpid" || true)"
+    [ -z "$info" ] || IFS=$'\t' read -r uuid sname scwd <<<"$info"
+    [ -n "$uuid" ] || uuid="$(uuid_from_pid "$cpid")"
+    [ -n "$scwd" ] || scwd="$pane_path"
+    if [ -z "$uuid" ] && [ -z "$sname" ]; then
       unresolved=$((unresolved + 1))
-      echo "  warn: pane $pane_id ('$pane_title') has no recoverable session id — will restore fresh" >&2
+      echo "  warn: pane $pane_id ('$pane_title') has no recoverable session id or name — will restore fresh" >&2
     fi
-    rows+="$uuid"$'\t'"$pane_path"$'\t'"$pane_title"$'\n'
-  done < <(tmux list-panes -t "$win" -F '#{pane_id}	#{pane_pid}	#{pane_current_command}	#{pane_current_path}	#{pane_title}')
+    rows+="$uuid"$'\t'"$sname"$'\t'"$scwd"$'\t'"$pane_title"$'\n'
+  done < <(tmux list-panes -t "$win" -F '#{pane_id}	#{pane_pid}	#{pane_current_path}	#{pane_title}')
 
   [ "$total" -gt 0 ] || die "no claude panes in window $win"
 
   local rowsfile; rowsfile="$(mktemp)"
   printf '%s' "$rows" > "$rowsfile"
   python3 - "$SNAP_DIR/$name.json" "$win" "$winname" "$layout" "$rowsfile" <<'PY'
-import json, os, sys, tempfile
+import json, os, re, sys, tempfile
 out, win, winname, layout, rowsfile = sys.argv[1:6]
 panes = []
 for line in open(rowsfile).read().splitlines():
     if not line.strip():
         continue
-    parts = (line.split('\t') + ['', '', ''])[:3]
-    uuid, cwd, title = parts
-    # strip a leading status glyph (e.g. "✳ ") that Claude sets on the title
-    title = title.lstrip('✳✶✻✽⠐⠿* ').strip() or title
-    panes.append({"session_id": uuid or None, "cwd": cwd, "title": title})
+    parts = (line.split('\t') + ['', '', '', ''])[:4]
+    uuid, name, cwd, title = parts
+    # strip a leading status prefix (spinner braille chars, glyphs like "✳ ")
+    # that Claude sets on the pane title
+    title = re.sub(r'^[\s✀-➿⠀-⣿*·]+', '', title) or title
+    panes.append({"session_id": uuid or None, "name": name or None,
+                  "cwd": cwd, "title": title})
 # atomic write: concurrent SessionStart hooks (e.g. during a restore burst)
 # must not tear the file — write a temp sibling, then rename into place.
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out) or ".", suffix=".tmp")
@@ -122,6 +161,7 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 for p in d.get("panes", []):
     print('\t'.join([p.get("session_id") or "",
+                     (p.get("name") or "").replace('\t', ' '),
                      p.get("cwd") or "",
                      (p.get("title") or "").replace('\t', ' ')]))
 PY
@@ -138,11 +178,20 @@ PY
     target="$(tmux display-message -p '#{session_name}:#{window_index}')"
   fi
 
-  local row id cwd title launch pid first=1
+  local row id sname cwd title launch pid first=1 pickers=0
   for row in "${PANES[@]}"; do
-    IFS=$'\t' read -r id cwd title <<<"$row"
+    IFS=$'\t' read -r id sname cwd title <<<"$row"
     [ -d "$cwd" ] || cwd="$HOME"
-    if [ -n "$id" ]; then launch="claude --resume $id"; else launch="claude"; fi
+    if [ -n "$id" ]; then
+      launch="claude --resume $id"
+    elif [ -n "$sname" ]; then
+      # by-name resume opens the /resume picker pre-filtered to this name;
+      # the right session comes up highlighted — press Enter to confirm.
+      launch="claude --resume $(printf '%q' "$sname")"
+      pickers=$((pickers + 1))
+    else
+      launch="claude"
+    fi
     if [ "$new_window" -eq 1 ] && [ "$first" -eq 1 ]; then
       pid="$(tmux list-panes -t "$target" -F '#{pane_id}' | head -1)"
       tmux send-keys -t "$pid" "cd $(printf '%q' "$cwd"); $launch" C-m
@@ -150,7 +199,7 @@ PY
       pid="$(tmux split-window -h -t "$target" -c "$cwd" -P -F '#{pane_id}')"
       tmux send-keys -t "$pid" "$launch" C-m
     fi
-    tmux select-pane -t "$pid" -T "$title"
+    tmux select-pane -t "$pid" -T "${sname:-$title}"
     first=0
   done
 
@@ -163,6 +212,7 @@ PY
   fi
   tmux set-option -t "$target" pane-border-status bottom 2>/dev/null || true
   echo "restored ${#PANES[@]} pane(s) into $target from '$name'"
+  [ "$pickers" -eq 0 ] || echo "  ($pickers pane(s) opened as a pre-filtered /resume picker — press Enter in each to confirm)"
 }
 
 cmd_list() {
@@ -179,7 +229,8 @@ panes = d.get("panes", [])
 print(f"{os.path.basename(f)[:-5]}  (window {d.get('window')}, {len(panes)} pane(s))")
 for p in panes:
     sid = (p.get("session_id") or "")[:8] or "—fresh—"
-    print(f"    {sid:8}  {p.get('title','')}  [{p.get('cwd','')}]")
+    label = p.get("name") or p.get("title") or ""
+    print(f"    {sid:8}  {label}  [{p.get('cwd','')}]")
 PY
   done
   [ "$found" -eq 1 ] || echo "no snapshots ($SNAP_DIR)"
