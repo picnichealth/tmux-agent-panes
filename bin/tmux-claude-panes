@@ -8,6 +8,18 @@
 # restore opts: --new-window            build into a fresh window (recommended)
 #               --window <sess:idx>     build into a specific existing window
 #               --layout <tmux-layout>  override the saved geometry
+#               --at <yyyymmdd-HHMMSS>  restore a timestamped generation
+#
+# Snapshots live in ~/.claude/tmux-snapshots — machine-local on purpose, NOT
+# git-tracked: session UUIDs only resolve against this machine's
+# ~/.claude/projects transcripts. Each content-changing save also writes a
+# timestamped generation (<name>.<yyyymmdd-HHMMSS>.json, UTC); generations
+# older than 30 days are pruned, but the newest generation is always kept.
+# A save is SKIPPED when every claude pane holds a fresh, empty session
+# (no transcript with a user message yet — fresh sessions get an
+# auto-generated registry name, so the name is no emptiness signal). This
+# stops the auto-started claude after a workspace reboot from clobbering the
+# pre-crash snapshot before you can restore it.
 #
 # How it finds a pane's session: each running claude process maintains a
 # registry file at ~/.claude/sessions/<pid>.json holding its CURRENT sessionId,
@@ -78,6 +90,29 @@ uuid_from_pid() {
   tr '\0' ' ' < /proc/"$1"/cmdline 2>/dev/null | grep -oE "$UUID_RE" | head -1 || true
 }
 
+# A session counts as "active" once its transcript exists and contains a user
+# message. Fresh, never-prompted sessions have no transcript file at all
+# (verified empirically 2026-07-13), so this is the emptiness signal for the
+# skip-save rule. grep -m1 exits at the first match, so large files are cheap.
+session_has_activity() {
+  local f
+  f="$(compgen -G "$HOME/.claude/projects/*/$1.jsonl" 2>/dev/null | head -1 || true)"
+  [ -n "$f" ] && grep -m1 -q '"type": *"user"' "$f"
+}
+
+GEN_GLOB='.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].json'
+
+# Remove generations older than 30 days, always keeping the newest one.
+prune_generations() {
+  local name="$1" gens f
+  mapfile -t gens < <(compgen -G "$SNAP_DIR/$name$GEN_GLOB" 2>/dev/null | sort || true)
+  [ "${#gens[@]}" -gt 1 ] || return 0
+  for f in "${gens[@]:0:${#gens[@]}-1}"; do
+    [ -n "$(find "$f" -mtime +30 -print -quit 2>/dev/null)" ] && rm -f "$f"
+  done
+  return 0
+}
+
 cmd_save() {
   local name="${1:-}"
   local win winname layout
@@ -89,7 +124,7 @@ cmd_save() {
   [ -n "$name" ] || name="$(printf '%s' "$win" | tr ':/ ' '___')"
   mkdir -p "$SNAP_DIR"
 
-  local rows="" total=0 unresolved=0
+  local rows="" total=0 unresolved=0 substantive=0
   local pane_id pane_pid pane_path pane_title cpid uuid sname scwd info
   while IFS=$'\t' read -r pane_id pane_pid pane_path pane_title; do
     cpid="$(claude_pid_for_pane "$pane_pid" || true)"
@@ -104,10 +139,26 @@ cmd_save() {
       unresolved=$((unresolved + 1))
       echo "  warn: pane $pane_id ('$pane_title') has no recoverable session id or name — will restore fresh" >&2
     fi
+    # Unresolvable panes count as substantive (conservative: keep saving).
+    if [ -z "$uuid" ] || session_has_activity "$uuid"; then
+      substantive=$((substantive + 1))
+    fi
     rows+="$uuid"$'\t'"$sname"$'\t'"$scwd"$'\t'"$pane_title"$'\n'
   done < <(tmux list-panes -t "$win" -F '#{pane_id}	#{pane_pid}	#{pane_current_path}	#{pane_title}')
 
   [ "$total" -gt 0 ] || die "no claude panes in window $win"
+
+  if [ "$substantive" -eq 0 ]; then
+    echo "skip: all $total claude pane(s) in $win are fresh, empty sessions — leaving existing snapshot(s) untouched"
+    return 0
+  fi
+
+  # Keep a copy of the current latest for the changed-content check below.
+  local prev=""
+  if [ -f "$SNAP_DIR/$name.json" ]; then
+    prev="$(mktemp)"
+    cp "$SNAP_DIR/$name.json" "$prev"
+  fi
 
   local rowsfile; rowsfile="$(mktemp)"
   printf '%s' "$rows" > "$rowsfile"
@@ -137,15 +188,27 @@ print(f"saved {len(panes)} pane(s) -> {out}")
 PY
   rm -f "$rowsfile"
   [ "$unresolved" -eq 0 ] || echo "  ($unresolved pane(s) saved without a session id — see warnings)"
+
+  # Timestamped generation: only when content actually changed, so repeated
+  # session starts (hook fires on every startup/resume/clear) don't spam
+  # duplicate generations.
+  if [ -n "$prev" ] && cmp -s "$prev" "$SNAP_DIR/$name.json"; then
+    echo "  (content unchanged — no new generation)"
+  else
+    cp "$SNAP_DIR/$name.json" "$SNAP_DIR/$name.$(date -u +%Y%m%d-%H%M%S).json"
+  fi
+  [ -z "$prev" ] || rm -f "$prev"
+  prune_generations "$name"
 }
 
 cmd_restore() {
-  local name="" new_window=0 layout_override="" target_win=""
+  local name="" new_window=0 layout_override="" target_win="" at=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --new-window) new_window=1 ;;
       --layout) layout_override="${2:-}"; shift ;;
       --window) target_win="${2:-}"; shift ;;
+      --at) at="${2:-}"; shift ;;
       -*) die "unknown flag $1" ;;
       *) name="$1" ;;
     esac
@@ -153,7 +216,8 @@ cmd_restore() {
   done
   [ -n "$name" ] || name="$(tmux display-message -p '#{session_name}:#{window_index}' | tr ':/ ' '___')"
   local file="$SNAP_DIR/$name.json"
-  [ -f "$file" ] || die "no snapshot '$name' ($file) — try: tmux-claude-panes list"
+  [ -z "$at" ] || file="$SNAP_DIR/$name.$at.json"
+  [ -f "$file" ] || die "no snapshot '$name'${at:+ at generation $at} ($file) — try: tmux-claude-panes list"
 
   local PANES=() saved_layout
   mapfile -t PANES < <(python3 - "$file" <<'PY'
@@ -218,8 +282,10 @@ PY
 cmd_list() {
   [ -d "$SNAP_DIR" ] || { echo "no snapshots ($SNAP_DIR)"; return; }
   shopt -s nullglob
-  local f found=0
+  local f found=0 base gens
   for f in "$SNAP_DIR"/*.json; do
+    # generation files are listed under their parent snapshot, not separately
+    case "$f" in *$GEN_GLOB) continue ;; esac
     found=1
     python3 - "$f" <<'PY'
 import json, os, sys
@@ -232,6 +298,22 @@ for p in panes:
     label = p.get("name") or p.get("title") or ""
     print(f"    {sid:8}  {label}  [{p.get('cwd','')}]")
 PY
+    base="$(basename "$f" .json)"
+    mapfile -t gens < <(compgen -G "$SNAP_DIR/$base$GEN_GLOB" 2>/dev/null | sort -r || true)
+    if [ "${#gens[@]}" -gt 0 ]; then
+      echo "    generations (newest first; restore with --at <ts>):"
+      local g ts
+      for g in "${gens[@]}"; do
+        ts="$(basename "$g" .json)"; ts="${ts#"$base".}"
+        python3 - "$g" "$ts" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+panes = d.get("panes", [])
+labels = ", ".join((p.get("name") or p.get("title") or "?") for p in panes)
+print(f"      {sys.argv[2]}  {len(panes)} pane(s): {labels}")
+PY
+      done
+    fi
   done
   [ "$found" -eq 1 ] || echo "no snapshots ($SNAP_DIR)"
 }
