@@ -31,7 +31,10 @@
 #
 # restore prefers `claude --resume <uuid>` (exact, hands-off). If only a name
 # was saved, it runs `claude --resume '<name>'`, which opens the /resume picker
-# pre-filtered to that name — press Enter in the pane to confirm. With neither,
+# pre-filtered to that name — press Enter in the pane to confirm. Failing that
+# it falls back to the saved pane title as the picker filter, because claude
+# usually sets the title to the session name; a shell-set title ("host: ~/dir")
+# just yields an unmatched picker to clear manually. With none of the three,
 # the pane opens a fresh claude in the saved cwd.
 set -euo pipefail
 
@@ -81,8 +84,12 @@ if str(d.get("pid")) != pid:
 ps = str(d.get("procStart") or "")
 if ps and start and ps != start:
     sys.exit(1)
-print('\t'.join(str(d.get(k) or '').replace('\t', ' ')
-                for k in ("sessionId", "name", "cwd")))
+# \x1f-joined, not tab: with a whitespace IFS (tab), bash `read` collapses
+# empty fields, shifting name/cwd left whenever sessionId is empty. \x1f is
+# non-whitespace, so empty fields survive. Tabs are still replaced because
+# cmd_save's rows file is tab-delimited.
+print('\x1f'.join(str(d.get(k) or '').replace('\t', ' ').replace('\x1f', ' ')
+                  for k in ("sessionId", "name", "cwd")))
 PY
 }
 
@@ -132,12 +139,12 @@ cmd_save() {
     total=$((total + 1))
     uuid="" sname="" scwd=""
     info="$(session_info_for_pid "$cpid" || true)"
-    [ -z "$info" ] || IFS=$'\t' read -r uuid sname scwd <<<"$info"
+    [ -z "$info" ] || IFS=$'\x1f' read -r uuid sname scwd <<<"$info"
     [ -n "$uuid" ] || uuid="$(uuid_from_pid "$cpid")"
     [ -n "$scwd" ] || scwd="$pane_path"
     if [ -z "$uuid" ] && [ -z "$sname" ]; then
       unresolved=$((unresolved + 1))
-      echo "  warn: pane $pane_id ('$pane_title') has no recoverable session id or name — will restore fresh" >&2
+      echo "  warn: pane $pane_id ('$pane_title') has no recoverable session id or name — restore will use its pane title as a /resume filter (or open fresh)" >&2
     fi
     # Unresolvable panes count as substantive (conservative: keep saving).
     if [ -z "$uuid" ] || session_has_activity "$uuid"; then
@@ -224,10 +231,10 @@ cmd_restore() {
 import json, sys
 d = json.load(open(sys.argv[1]))
 for p in d.get("panes", []):
-    print('\t'.join([p.get("session_id") or "",
-                     (p.get("name") or "").replace('\t', ' '),
-                     p.get("cwd") or "",
-                     (p.get("title") or "").replace('\t', ' ')]))
+    # \x1f-joined, not tab: bash `read` collapses empty tab-delimited fields,
+    # which shifted cwd into the session-id slot for id-less panes.
+    print('\x1f'.join([(p.get(k) or '').replace('\x1f', ' ')
+                       for k in ("session_id", "name", "cwd", "title")]))
 PY
 )
   saved_layout="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("layout") or "")' "$file")"
@@ -244,14 +251,16 @@ PY
 
   local row id sname cwd title launch pid first=1 pickers=0
   for row in "${PANES[@]}"; do
-    IFS=$'\t' read -r id sname cwd title <<<"$row"
+    IFS=$'\x1f' read -r id sname cwd title <<<"$row"
     [ -d "$cwd" ] || cwd="$HOME"
     if [ -n "$id" ]; then
       launch="claude --resume $id"
-    elif [ -n "$sname" ]; then
+    elif [ -n "$sname" ] || [ -n "$title" ]; then
       # by-name resume opens the /resume picker pre-filtered to this name;
       # the right session comes up highlighted — press Enter to confirm.
-      launch="claude --resume $(printf '%q' "$sname")"
+      # A missing name falls back to the pane title, which claude usually
+      # sets to the session name anyway.
+      launch="claude --resume $(printf '%q' "${sname:-$title}")"
       pickers=$((pickers + 1))
     else
       launch="claude"
