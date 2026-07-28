@@ -26,8 +26,9 @@
 # display name, and cwd (fresher than argv — it tracks /clear, which mints a
 # new sessionId mid-process). save walks each pane's process tree to find the
 # claude PID, then reads that file, guarding against PID reuse by matching the
-# registry's procStart against /proc/<pid>/stat. Fallback when the registry is
-# missing: a UUID in the process argv (--resume <id> / --session-id launches).
+# registry's procStart against the OS's process start time. Fallback when the
+# registry is missing: a UUID in the process argv (--resume <id> /
+# --session-id launches).
 #
 # restore prefers `claude --resume <uuid>` (exact, hands-off). If only a name
 # was saved, it runs `claude --resume '<name>'`, which opens the /resume picker
@@ -36,14 +37,76 @@
 # usually sets the title to the session name; a shell-set title ("host: ~/dir")
 # just yields an unmatched picker to clear manually. With none of the three,
 # the pane opens a fresh claude in the saved cwd.
+#
+# PORTABILITY (Linux + macOS)
+# ---------------------------
+# Originally Linux-only. Two macOS differences are handled here:
+#
+#   1. No /proc. The three places that read it are behind the comm_of /
+#      proc_start_of / cmdline_of shims below; the Linux branch of each is the
+#      original code, unchanged.
+#
+#   2. procStart format. On Linux the registry's procStart is the raw jiffies
+#      value from /proc/<pid>/stat field 22, so a string compare works. On
+#      macOS the registry stores UTC ctime ("Tue Jul 28 01:29:33 2026") while
+#      `ps -o lstart=` reports the SAME INSTANT in local time — so the strings
+#      never match and a string compare would reject every live process.
+#      The Darwin branch parses both to epoch seconds and allows 2s of slack.
+#
+# Also written to run under bash 3.2 (what macOS ships as /bin/bash): no
+# `mapfile`, and every "${arr[@]}" expansion stays behind a non-empty guard,
+# because bash 3.2 treats expanding an empty array under `set -u` as an
+# unbound-variable error.
 set -euo pipefail
 
 SNAP_DIR="${TMUX_CLAUDE_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
-REGISTRY_DIR="$HOME/.claude/sessions"
+# Overridable so the resolution logic can be exercised against a fixture
+# directory without writing into the live registry.
+REGISTRY_DIR="${TMUX_CLAUDE_SESSIONS_DIR:-$HOME/.claude/sessions}"
 UUID_RE='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+UNAME="$(uname -s)"
 
 die() { echo "tmux-claude-panes: $*" >&2; exit 1; }
 [ -n "${TMUX:-}" ] || die "not inside a tmux session"
+
+# --- platform shims -------------------------------------------------------
+# macOS has no /proc; `ps` supplies the same three facts. Linux branches are
+# the original implementations.
+
+# Process name. Linux /proc/<pid>/comm is the thread name, truncated to 15
+# chars; macOS `ps -o comm=` may return a path, so strip any directory to get
+# comparable output. Note both platforms report Claude's pre-warmed spares as
+# "claude bg-spare" (exactly 15 chars, so Linux does not truncate it further),
+# which the exact match against "claude" deliberately skips on both.
+comm_of() {
+  if [ "$UNAME" = "Darwin" ]; then
+    ps -p "$1" -o comm= 2>/dev/null | sed 's|.*/||' || true
+  else
+    cat /proc/"$1"/comm 2>/dev/null || true
+  fi
+}
+
+# Process start time, in whatever form the platform reports it. Compared
+# against the registry's procStart by session_info_for_pid, which knows how to
+# interpret each platform's format.
+proc_start_of() {
+  if [ "$UNAME" = "Darwin" ]; then
+    ps -p "$1" -o lstart= 2>/dev/null || true
+  else
+    awk '{print $22}' /proc/"$1"/stat 2>/dev/null || true
+  fi
+}
+
+# Full argv as a single space-separated string.
+cmdline_of() {
+  if [ "$UNAME" = "Darwin" ]; then
+    ps -ww -p "$1" -o args= 2>/dev/null || true
+  else
+    tr '\0' ' ' < /proc/"$1"/cmdline 2>/dev/null || true
+  fi
+}
+
+# --- session resolution ---------------------------------------------------
 
 # Breadth-first search of a pane shell's descendants for the `claude` process.
 # (MCP subprocesses like docker/npm hang off claude, so we match comm == claude.)
@@ -55,7 +118,7 @@ claude_pid_for_pane() {
   while [ -n "$frontier" ]; do
     next=""
     for pid in $frontier; do
-      if [ "$(cat /proc/"$pid"/comm 2>/dev/null || true)" = "claude" ]; then
+      if [ "$(comm_of "$pid")" = "claude" ]; then
         echo "$pid"; return 0
       fi
       next="$next $(pgrep -P "$pid" 2>/dev/null || true)"
@@ -65,16 +128,16 @@ claude_pid_for_pane() {
   return 1
 }
 
-# Print "sessionId<TAB>name<TAB>cwd" for a live claude PID from its registry
+# Print "sessionId<US>name<US>cwd" for a live claude PID from its registry
 # file, or fail. Rejects a registry file left behind by a dead process whose
 # PID was reused (procStart mismatch).
 session_info_for_pid() {
   local pid="$1" f="$REGISTRY_DIR/$1.json" start
   [ -f "$f" ] || return 1
-  start="$(awk '{print $22}' /proc/"$pid"/stat 2>/dev/null || true)"
-  python3 - "$f" "$pid" "$start" <<'PY'
+  start="$(proc_start_of "$pid")"
+  python3 - "$f" "$pid" "$start" "$UNAME" <<'PY'
 import json, sys
-f, pid, start = sys.argv[1:4]
+f, pid, start, uname = sys.argv[1:5]
 try:
     d = json.load(open(f))
 except Exception:
@@ -82,8 +145,24 @@ except Exception:
 if str(d.get("pid")) != pid:
     sys.exit(1)
 ps = str(d.get("procStart") or "")
-if ps and start and ps != start:
-    sys.exit(1)
+if ps and start:
+    if uname == "Darwin":
+        # Registry procStart is UTC ctime; `ps -o lstart=` is the same instant
+        # in local time. Compare as epoch seconds, not as strings.
+        import datetime
+        try:
+            reg = datetime.datetime.strptime(
+                " ".join(ps.split()), "%a %b %d %H:%M:%S %Y"
+            ).replace(tzinfo=datetime.timezone.utc).timestamp()
+            loc = datetime.datetime.strptime(
+                " ".join(start.split()), "%a %b %d %H:%M:%S %Y"
+            ).astimezone().timestamp()
+        except ValueError:
+            sys.exit(1)
+        if abs(reg - loc) > 2:
+            sys.exit(1)
+    elif ps != start:
+        sys.exit(1)
 # \x1f-joined, not tab: with a whitespace IFS (tab), bash `read` collapses
 # empty fields, shifting name/cwd left whenever sessionId is empty. \x1f is
 # non-whitespace, so empty fields survive. Tabs are still replaced because
@@ -94,7 +173,7 @@ PY
 }
 
 uuid_from_pid() {
-  tr '\0' ' ' < /proc/"$1"/cmdline 2>/dev/null | grep -oE "$UUID_RE" | head -1 || true
+  cmdline_of "$1" | grep -oE "$UUID_RE" | head -1 || true
 }
 
 # A session counts as "active" once its transcript exists and contains a user
@@ -111,8 +190,12 @@ GEN_GLOB='.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-
 
 # Remove generations older than 30 days, always keeping the newest one.
 prune_generations() {
-  local name="$1" gens f
-  mapfile -t gens < <(compgen -G "$SNAP_DIR/$name$GEN_GLOB" 2>/dev/null | sort || true)
+  local name="$1" f
+  local gens=()
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    gens+=("$f")
+  done < <(compgen -G "$SNAP_DIR/$name$GEN_GLOB" 2>/dev/null | sort || true)
   [ "${#gens[@]}" -gt 1 ] || return 0
   for f in "${gens[@]:0:${#gens[@]}-1}"; do
     [ -n "$(find "$f" -mtime +30 -print -quit 2>/dev/null)" ] && rm -f "$f"
@@ -226,8 +309,10 @@ cmd_restore() {
   [ -z "$at" ] || file="$SNAP_DIR/$name.$at.json"
   [ -f "$file" ] || die "no snapshot '$name'${at:+ at generation $at} ($file) — try: tmux-claude-panes list"
 
-  local PANES=() saved_layout
-  mapfile -t PANES < <(python3 - "$file" <<'PY'
+  local PANES=() saved_layout row
+  while IFS= read -r row; do
+    PANES+=("$row")
+  done < <(python3 - "$file" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 for p in d.get("panes", []):
@@ -249,7 +334,7 @@ PY
     target="$(tmux display-message -p '#{session_name}:#{window_index}')"
   fi
 
-  local row id sname cwd title launch pid first=1 pickers=0
+  local id sname cwd title launch pid first=1 pickers=0
   for row in "${PANES[@]}"; do
     IFS=$'\x1f' read -r id sname cwd title <<<"$row"
     [ -d "$cwd" ] || cwd="$HOME"
@@ -291,7 +376,8 @@ PY
 cmd_list() {
   [ -d "$SNAP_DIR" ] || { echo "no snapshots ($SNAP_DIR)"; return; }
   shopt -s nullglob
-  local f found=0 base gens
+  local f found=0 base g ts
+  local gens=()
   for f in "$SNAP_DIR"/*.json; do
     # generation files are listed under their parent snapshot, not separately
     case "$f" in *$GEN_GLOB) continue ;; esac
@@ -308,10 +394,15 @@ for p in panes:
     print(f"    {sid:8}  {label}  [{p.get('cwd','')}]")
 PY
     base="$(basename "$f" .json)"
-    mapfile -t gens < <(compgen -G "$SNAP_DIR/$base$GEN_GLOB" 2>/dev/null | sort -r || true)
+    # Reset per snapshot: `mapfile` overwrote the array each time, but the
+    # bash-3.2 while-read replacement appends.
+    gens=()
+    while IFS= read -r g; do
+      [ -n "$g" ] || continue
+      gens+=("$g")
+    done < <(compgen -G "$SNAP_DIR/$base$GEN_GLOB" 2>/dev/null | sort -r || true)
     if [ "${#gens[@]}" -gt 0 ]; then
       echo "    generations (newest first; restore with --at <ts>):"
-      local g ts
       for g in "${gens[@]}"; do
         ts="$(basename "$g" .json)"; ts="${ts#"$base".}"
         python3 - "$g" "$ts" <<'PY'
