@@ -2,14 +2,24 @@
 # tmux-claude-panes — snapshot & restore the Claude Code panes of a tmux window.
 #
 #   tmux-claude-panes save [name]                 snapshot current window's claude panes
-#   tmux-claude-panes restore [name] [opts]       rebuild them (each via `claude --resume`)
+#   tmux-claude-panes restore [name] [opts]       rebuild them in a new window
 #   tmux-claude-panes list                        show saved snapshots
 #   tmux-claude-panes doctor                      check that snapshotting is working
 #
-# restore opts: --new-window            build into a fresh window (recommended)
-#               --window <sess:idx>     build into a specific existing window
+# restore opts: --window <sess:idx>     ADD the panes to an existing window
+#                                       instead of reproducing the snapshot in
+#                                       a new one (see below)
 #               --layout <tmux-layout>  override the saved geometry
 #               --at <yyyymmdd-HHMMSS>  restore a timestamped generation
+#
+# restore builds a NEW window by default, and only then reapplies the saved
+# layout — that is what reproduces the window you lost. `--window` targets an
+# existing one, but every pane is created by splitting, so the panes are ADDED
+# to whatever is already there, and the whole window is re-laid-out to
+# even-horizontal (or to `--layout`, if you pass one) — the panes that were
+# already there get resized too.
+# For putting a single session back beside what you are doing, `claude --resume
+# <id>` is more direct; `list` prints the ids.
 #
 # Snapshots live in ~/.claude/tmux-snapshots — machine-local on purpose, NOT
 # git-tracked: session UUIDs only resolve against this machine's
@@ -548,25 +558,38 @@ quote_resume_arg() {
 }
 
 cmd_restore() {
-  local name="" new_window=0 layout_override="" target_win="" at="" flag_value
+  # Reproducing the window is the default, because it is the reason to run
+  # restore at all — the alternative only adds panes to a window that already
+  # has its own, which cannot reproduce anything. `--window` opts into that.
+  local name="" new_window=1 layout_override="" target_win="" at="" flag_value
   while [ $# -gt 0 ]; do
     case "$1" in
-      --new-window) new_window=1 ;;
+      # Named rather than left to fall through to "unknown flag": this flag
+      # used to mean what the default now does, so a caller who still types it
+      # gets the answer rather than a bare rejection.
+      --new-window) die "--new-window is the default now; drop it (use --window <session:index> to add panes to an existing window instead)" ;;
       --layout|--window|--at)
         # Each of these consumes the next argument, so the value is checked
         # rather than taken on faith. A flag in final position would otherwise
         # run off the end of the argument list and `set -e` would turn that
         # into a bare exit 1 with no message. A missing value would otherwise
-        # swallow the flag that follows it: `restore NAME --layout
-        # --new-window` took `--new-window` as the layout, restored into the
-        # occupied current window, and only failed once tmux rejected the
+        # swallow the flag that follows it: `restore NAME --layout --window`
+        # took `--window` as the layout, and only failed once tmux rejected the
         # layout — after every pane had already been spawned.
+        # The empty case is separate because tmux reads an empty target as the
+        # CURRENT window, so `--window ""` — a wrapper passing an unset
+        # variable — would quietly add the panes to whatever window you are
+        # sitting in, which is the outcome naming a window is meant to require
+        # you to ask for.
         [ $# -ge 2 ] || die "$1 requires a value"
-        case "$2" in -*) die "$1 requires a value, got the flag '$2'" ;; esac
+        case "$2" in
+          -*) die "$1 requires a value, got the flag '$2'" ;;
+          "") die "$1 requires a value, got an empty one" ;;
+        esac
         flag_value="$2"
         case "$1" in
           --layout) layout_override="$flag_value" ;;
-          --window) target_win="$flag_value" ;;
+          --window) target_win="$flag_value"; new_window=0 ;;
           --at)     at="$flag_value" ;;
         esac
         shift
@@ -607,20 +630,22 @@ PY
   if [ "$new_window" -eq 1 ]; then
     target="$(tmux new-window -P -F '#{session_name}:#{window_index}' -n "$name")"
   else
-    if [ -n "$target_win" ]; then
-      target="$target_win"
-    else
-      target="$(tmux display-message -p '#{session_name}:#{window_index}')"
-    fi
+    target="$target_win"
     # Every pane below is created with `split-window`, so restoring into a
     # window that already holds panes ADDS to it rather than reproducing the
-    # snapshot: a 2-pane snapshot into a 1-pane window leaves 3 panes, and the
-    # saved layout is not reapplied. Say so rather than letting the result
-    # surprise the caller, since `--new-window` is what reproduces a window.
+    # snapshot: a 2-pane snapshot into a 1-pane window leaves 3 panes. The
+    # saved layout is not reapplied either, and the whole window is re-laid-out,
+    # which resizes the panes that were already there. Say so rather than
+    # letting the result surprise the caller.
     existing="$(tmux list-panes -t "$target" -F '#{pane_id}' 2>/dev/null | grep -c . || true)"
     if [ "${existing:-0}" -gt 0 ]; then
       echo "note: $target already has $existing pane(s); the ${#PANES[@]} restored pane(s) are added to it, not replacing it" >&2
-      echo "  (use --new-window to rebuild the snapshot in a window of its own, with its saved layout)" >&2
+      # Names the layout that will actually be applied. `--layout` is checked
+      # first when the layout is selected below, so saying "even-horizontal"
+      # unconditionally would describe the wrong outcome to the one caller who
+      # asked for something else.
+      echo "  the whole window is re-laid-out to ${layout_override:-even-horizontal}, so those $existing pane(s) get resized too" >&2
+      echo "  (omit --window to rebuild the snapshot in a window of its own, with its saved layout)" >&2
     fi
   fi
 
@@ -680,7 +705,7 @@ PY
   # that: a pane whose launch was refused looks identical to one that worked.
   #
   # Only panes this run created are polled, which is what keeps the check
-  # honest. Every destination pane is freshly made — `--new-window` writes the
+  # honest. Every destination pane is freshly made — the default path writes the
   # first pane of a window it just created, and every other pane comes from
   # `split-window` — so none of them can hold a pre-existing Claude process
   # that would be mistaken for a successful launch. If a mode is ever added
