@@ -4,6 +4,7 @@
 #   tmux-claude-panes save [name]                 snapshot current window's claude panes
 #   tmux-claude-panes restore [name] [opts]       rebuild them (each via `claude --resume`)
 #   tmux-claude-panes list                        show saved snapshots
+#   tmux-claude-panes doctor                      check that snapshotting is working
 #
 # restore opts: --new-window            build into a fresh window (recommended)
 #               --window <sess:idx>     build into a specific existing window
@@ -125,6 +126,22 @@ proc_start_of() {
   else
     awk '{print $22}' /proc/"$1"/stat 2>/dev/null || true
   fi
+}
+
+# Whether a process is running inside tmux, read from its own environment.
+# `save` refuses to run outside tmux and the hook no-ops there, so a Claude
+# session started in a plain shell or an editor terminal can never reach a
+# snapshot — doctor uses this to avoid reporting those as missing. An
+# environment we cannot read counts as inside tmux, so an unknown case is still
+# reported rather than silently dropped.
+pid_in_tmux() {
+  local envfile="/proc/$1/environ" dump
+  # No /proc on Darwin, and reading another process's environment there needs
+  # elevated privileges, so fall back to reporting rather than hiding.
+  { [ "$UNAME" != "Darwin" ] && [ -r "$envfile" ]; } || return 0
+  dump="$(tr '\0' '\n' < "$envfile" 2>/dev/null || true)"
+  case $'\n'"$dump" in *$'\n'TMUX=*) return 0 ;; esac
+  return 1
 }
 
 # Full argv as a single space-separated string.
@@ -759,6 +776,188 @@ PY
   [ "$found" -eq 1 ] || echo "no snapshots ($SNAP_DIR)"
 }
 
+# Answers "is snapshotting actually working here?".
+#
+# This exists because the SessionStart hook is deliberately silent — it discards
+# output and always exits 0, so it can never fail a session start. That safety
+# has a cost: when saves stop working there is nothing to notice, and the first
+# symptom is a restore that comes back empty or stale. `doctor` is the thing to
+# run instead of waiting for that.
+#
+# Read-only, and does not need tmux — the point is to be runnable from wherever
+# you are when you get suspicious.
+cmd_doctor() {
+  local problems=0
+  say_ok()   { printf '  ok    %s\n' "$*"; }
+  say_warn() { printf '  WARN  %s\n' "$*"; problems=$((problems + 1)); }
+  say_info() { printf '  --    %s\n' "$*"; }
+
+  local self; self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  echo "tmux-claude-panes doctor"
+  echo
+  echo "running from: $self"
+
+  # 1. Preconditions. A missing python3 is the one that breaks everything.
+  if command -v python3 >/dev/null 2>&1; then say_ok "python3 present"
+  else say_warn "python3 missing — every subcommand will fail"; fi
+  if command -v tmux >/dev/null 2>&1; then say_ok "tmux present"
+  else say_warn "tmux missing"; fi
+
+  # 2. Shadowing. Another copy earlier on PATH is silent and was a real problem
+  # while this tool lived in a personal dotfiles repo as well as here.
+  # Only a copy whose CONTENT differs is a problem. Running this from a git
+  # worktree while PATH points at the main checkout resolves to a different
+  # path but the same script, which is routine and not worth a warning.
+  local onpath; onpath="$(type -P tmux-claude-panes 2>/dev/null || true)"
+  if [ -z "$onpath" ]; then
+    say_info "not on PATH (running by explicit path is fine)"
+  elif [ "$onpath" -ef "$self" ] 2>/dev/null; then
+    say_ok "PATH resolves to this same script"
+  elif cmp -s "$onpath" "$self" 2>/dev/null; then
+    say_info "PATH resolves to an identical copy at $onpath"
+  else
+    say_warn "PATH resolves to a copy with DIFFERENT content: $onpath"
+    say_info "  that one, not this, is what your shell runs"
+    say_info "  (the hook is unaffected — it resolves its own copy from the checkout"
+    say_info "   roots in the settings template, never from PATH)"
+  fi
+
+  # 3. Is the save hook wired up at all? Checked across the settings files that
+  # can carry it, since the shared one and a personal one live in different places.
+  local hook_found=0 s
+  for s in "$HOME/.claude/settings.json" "$PWD/.claude/settings.local.json" \
+           "$PWD/.claude/settings.json" \
+           "$HOME/.claude/settings.local.json"; do
+    [ -f "$s" ] || continue
+    if grep -q 'tmux-claude-panes' "$s" 2>/dev/null; then
+      hook_found=1; say_ok "save hook installed in ${s/#$HOME/\~}"
+    fi
+  done
+  [ "$hook_found" -eq 1 ] || say_info "no SessionStart hook found — snapshots only update when you run \`save\` yourself"
+  [ ! -e "$HOME/.claude/no-tmux-claude-panes" ] ||
+    say_info "opt-out marker present (~/.claude/no-tmux-claude-panes) — the hook is disabled on purpose"
+
+  # 4. Snapshots, and whether they are keeping up. The useful question is not
+  # "how old is the file" — the hook fires on session start, not on a timer — but
+  # "is every live Claude session represented in some snapshot?". A live session
+  # that appears in no snapshot means saves are not landing.
+  echo
+  if [ ! -d "$SNAP_DIR" ]; then
+    say_info "no snapshot directory yet ($SNAP_DIR) — nothing has been saved"
+  else
+    # Live sessions are resolved through session_info_for_pid rather than a bare
+    # /proc check, so a registry file left behind by a dead process whose PID was
+    # reused is not counted as live — the same guard `save` already relies on.
+    # They are then split by whether the process is inside tmux, because the hook
+    # skips a session that is not and its absence from a snapshot is not a fault.
+    local live_in_tmux="" live_outside="" rf pid info sid name
+    for rf in "$REGISTRY_DIR"/*.json; do
+      [ -f "$rf" ] || continue
+      pid="$(basename "$rf" .json)"
+      case "$pid" in *[!0-9]*) continue ;; esac
+      info="$(session_info_for_pid "$pid" 2>/dev/null)" || continue
+      sid="${info%%$'\x1f'*}"
+      [ -n "$sid" ] || continue
+      name="${info#*$'\x1f'}"; name="${name%%$'\x1f'*}"
+      if pid_in_tmux "$pid"; then
+        live_in_tmux="${live_in_tmux}${sid}	${name:-(unnamed)}"$'\n'
+      else
+        live_outside="${live_outside}${sid}	${name:-(unnamed)}"$'\n'
+      fi
+    done
+
+    # `|| py_rc=$?` matters: without it `set -e` ends the whole command at the
+    # exit below, skipping the lock check and the summary in the one case doctor
+    # exists to report.
+    local py_rc=0
+    TCP_LIVE_IN_TMUX="$live_in_tmux" TCP_LIVE_OUTSIDE="$live_outside" \
+      python3 - "$SNAP_DIR" <<'PY' || py_rc=$?
+import glob, json, os, re, sys, time
+snap_dir = sys.argv[1]
+gen_re = re.compile(r'\.\d{8}-\d{6}\.json$')
+
+primaries, gens = [], 0
+for f in sorted(glob.glob(os.path.join(snap_dir, '*.json'))):
+    if gen_re.search(f):
+        gens += 1
+    else:
+        primaries.append(f)
+
+saved_ids, unreadable = set(), []
+for f in primaries:
+    try:
+        for p in json.load(open(f)).get('panes', []):
+            if p.get('session_id'):
+                saved_ids.add(p['session_id'])
+    except Exception as err:
+        unreadable.append((f, err))
+
+print(f"  --    {len(primaries)} snapshot(s), {gens} generation(s), "
+      f"{sum(os.path.getsize(f) for f in glob.glob(os.path.join(snap_dir,'*.json')))//1024} KB total")
+for f, err in unreadable:
+    print(f"  WARN  unreadable snapshot {os.path.basename(f)}: {err}")
+
+for f in primaries:
+    age_h = (time.time() - os.path.getmtime(f)) / 3600
+    print(f"  --    {os.path.basename(f)[:-5]}: last saved {age_h:.1f}h ago")
+
+# Live sessions, resolved and classified by the shell above.
+def sessions(var):
+    out = {}
+    for line in os.environ.get(var, '').splitlines():
+        if not line:
+            continue
+        sid, _, name = line.partition('\t')
+        out[sid] = name or '(unnamed)'
+    return out
+
+live, outside = sessions('TCP_LIVE_IN_TMUX'), sessions('TCP_LIVE_OUTSIDE')
+missing = {k: v for k, v in live.items() if k not in saved_ids}
+
+if outside:
+    print(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
+          f"those on purpose, so a snapshot is not expected to hold them")
+if not live:
+    print("  --    no live Claude sessions in a tmux pane")
+elif not missing:
+    print(f"  ok    all {len(live)} live session(s) appear in a snapshot")
+else:
+    print(f"  WARN  {len(missing)} of {len(live)} live session(s) are in NO snapshot:")
+    for sid, name in list(missing.items())[:6]:
+        print(f"          {sid[:8]}  {name}")
+    print("        run `save` in those windows — or the hook is not firing")
+
+# An unreadable snapshot counts too. It is printed as a WARN above, and without
+# this the run could report "no problems found" directly below that line.
+sys.exit(3 if (missing or unreadable) else 0)
+PY
+    case "$py_rc" in
+      0) ;;
+      3) problems=$((problems + 1)) ;;
+      *) say_warn "the snapshot check itself failed (python exited $py_rc)" ;;
+    esac
+
+    # 5. Leftover locks. One that outlives its save means a save died holding it;
+    # the next save reclaims it after LOCK_STALE_SECONDS, so this is only a
+    # problem if it persists.
+    local locks; locks="$(find "$SNAP_DIR" -maxdepth 1 -name '*.lock' -type d 2>/dev/null | wc -l)"
+    if [ "$locks" -eq 0 ]; then
+      say_ok "no leftover lock directories"
+    else
+      say_warn "$locks leftover lock dir(s) — a save died holding one; the next save reclaims after ${LOCK_STALE_SECONDS}s"
+      find "$SNAP_DIR" -maxdepth 1 -name '*.lock' -type d -printf '          %f (age %Ts)\n' 2>/dev/null | head -3
+    fi
+  fi
+
+  echo
+  if [ "$problems" -eq 0 ]; then
+    echo "no problems found"
+  else
+    echo "$problems problem(s) found — see WARN above"
+    return 1
+  fi
+}
+
 main() {
   local sub="${1:-}"
   if [ $# -gt 0 ]; then shift; fi
@@ -766,8 +965,9 @@ main() {
     save) [ -n "${TMUX:-}" ] || die "not inside a tmux session"; cmd_save "$@" ;;
     restore) [ -n "${TMUX:-}" ] || die "not inside a tmux session"; cmd_restore "$@" ;;
     list | ls) cmd_list "$@" ;;
+    doctor) cmd_doctor "$@" ;;
     "" | -h | --help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0" ;;
-    *) die "unknown subcommand '$sub' (use save | restore | list)" ;;
+    *) die "unknown subcommand '$sub' (use save | restore | list | doctor)" ;;
   esac
 }
 
