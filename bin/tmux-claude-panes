@@ -3,7 +3,9 @@
 #
 #   tmux-claude-panes save [name]                 snapshot current window's claude panes
 #   tmux-claude-panes restore [name] [opts]       rebuild them in a new window
-#   tmux-claude-panes list                        show saved snapshots
+#   tmux-claude-panes restore [--session <name>]  OUTSIDE tmux: rebuild every
+#                                                 saved session, then attach
+#   tmux-claude-panes list [--all]                show saved snapshots
 #   tmux-claude-panes doctor                      check that snapshotting is working
 #
 # restore opts: --window <sess:idx>     ADD the panes to an existing window
@@ -11,6 +13,8 @@
 #                                       a new one (see below)
 #               --layout <tmux-layout>  override the saved geometry
 #               --at <yyyymmdd-HHMMSS>  restore a timestamped generation
+#               --session <name>        outside tmux only: rebuild just this
+#                                       session instead of all of them
 #
 # restore builds a NEW window by default, and only then reapplies the saved
 # layout — that is what reproduces the window you lost. `--window` targets an
@@ -21,11 +25,22 @@
 # For putting a single session back beside what you are doing, `claude --resume
 # <id>` is more direct; `list` prints the ids.
 #
+# Run OUTSIDE tmux, restore takes no name: it rebuilds every saved session — the
+# session name comes from the snapshot, which records the window it was taken
+# from — and attaches. That is the workspace-restart path, where there is no
+# tmux server yet and no window whose name could be derived.
+#
+# A session that already has a live Claude is never resumed twice. restore
+# subtracts, by session id, every session already running in a tmux pane: all of
+# a window already up means the window is skipped, and some of it up means the
+# missing panes are added to the window holding the rest.
+#
 # Snapshots live in ~/.claude/tmux-snapshots — machine-local on purpose, NOT
 # git-tracked: session UUIDs only resolve against this machine's
 # ~/.claude/projects transcripts. Each content-changing save also writes a
-# timestamped generation (<name>.<yyyymmdd-HHMMSS>.json, UTC); generations
-# older than 30 days are pruned, but the newest generation is always kept.
+# timestamped generation (<name>.<yyyymmdd-HHMMSS>.json, UTC); the newest 30 are
+# kept and older ones pruned. Age is deliberately not a factor — see
+# KEEP_GENERATIONS.
 # A save is SKIPPED when every claude pane holds a fresh, empty session
 # (no transcript with a user message yet — fresh sessions get an
 # auto-generated registry name, so the name is no emptiness signal). This
@@ -88,6 +103,28 @@ die() { echo "tmux-claude-panes: $*" >&2; exit 1; }
 # a bare "python3: command not found", after the tool has already walked every
 # pane's process tree.
 command -v python3 >/dev/null 2>&1 || die "requires python3, which is not on PATH"
+
+# Resolve the interpreter ONCE, then call it directly everywhere below.
+#
+# Where `python3` is a pyenv shim, the shim costs ~136ms per
+# spawn against ~9ms for the interpreter it resolves to. This script spawns one
+# python3 per pane on save and one per generation on list, so the shim toll —
+# not the work — dominates: `list` over 100 generations took 15.5s, while the
+# same parsing in a single process takes 146ms. A `python3` that is not a shim
+# resolves to itself, so this costs one extra spawn and changes nothing.
+PY_BIN="$(python3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
+{ [ -n "$PY_BIN" ] && [ -x "$PY_BIN" ]; } || PY_BIN="python3"
+
+# How many generations to keep per snapshot. Age is deliberately NOT part of
+# this: an age rule can only ever delete a generation a count cap would have
+# kept, which means it fires precisely when you have few, old generations —
+# after time away from the machine, when losing the history is worst. A count
+# cap alone bounds the directory and never punishes an absence.
+KEEP_GENERATIONS="${TMUX_CLAUDE_KEEP_GENERATIONS:-30}"
+
+# How many generations `list` prints per snapshot before summarising the rest.
+# Only the shown ones are parsed, so this bounds the work as well as the output.
+LIST_GENERATIONS="${TMUX_CLAUDE_LIST_GENERATIONS:-5}"
 
 # A snapshot name becomes a path under $SNAP_DIR — the primary, the staging
 # file, the lock directory, and every generation. A name is normally derived
@@ -192,7 +229,7 @@ session_info_for_pid() {
   local pid="$1" f="$REGISTRY_DIR/$1.json" start
   [ -f "$f" ] || return 1
   start="$(proc_start_of "$pid")"
-  python3 - "$f" "$pid" "$start" "$UNAME" <<'PY'
+  "$PY_BIN" - "$f" "$pid" "$start" "$UNAME" <<'PY'
 import json, sys
 f, pid, start, uname = sys.argv[1:5]
 try:
@@ -282,7 +319,7 @@ LOCK_STALE_SECONDS=60
 # `-mmin +1` does not fire until roughly two minutes have passed — nearly a
 # minute later than a "locks go stale after a minute" rule implies.
 age_seconds() {
-  python3 - "$1" <<'PY'
+  "$PY_BIN" - "$1" <<'PY'
 import os, sys, time
 try:
     print(int(time.time() - os.stat(sys.argv[1]).st_mtime))
@@ -348,7 +385,7 @@ release_snapshot_lock() { cleanup_snapshot_lock; }
 # 0, so it can still be replaced. That keeps the pre-upgrade behavior rather
 # than freezing an old snapshot in place until it happens to be rewritten.
 active_count() {
-  python3 - "$1" <<'PY'
+  "$PY_BIN" - "$1" <<'PY'
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
@@ -372,7 +409,7 @@ PY
 # overwrote a same-second generation, which is exactly what a restore burst
 # produces.
 write_generation() {
-  python3 - "$1" "$SNAP_DIR" "$2" <<'PY'
+  "$PY_BIN" - "$1" "$SNAP_DIR" "$2" <<'PY'
 import datetime, errno, os, sys
 src, snapdir, name = sys.argv[1:4]
 ts = datetime.datetime.now(datetime.timezone.utc)
@@ -394,17 +431,21 @@ sys.exit(1)
 PY
 }
 
-# Remove generations older than 30 days, always keeping the newest one.
+# Keep the newest $KEEP_GENERATIONS generations, delete the rest. The rationale
+# for a count cap rather than an age cutoff is on KEEP_GENERATIONS above.
+#
+# Sorted NEWEST first (`sort -r`), which the GEN_GLOB timestamp format makes a
+# plain lexical sort. Slicing from the cap therefore drops the oldest.
 prune_generations() {
   local name="$1" f
   local gens=()
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     gens+=("$f")
-  done < <(compgen -G "$SNAP_DIR/$name$GEN_GLOB" 2>/dev/null | sort || true)
-  [ "${#gens[@]}" -gt 1 ] || return 0
-  for f in "${gens[@]:0:${#gens[@]}-1}"; do
-    [ -n "$(find "$f" -mtime +30 -print -quit 2>/dev/null)" ] && rm -f "$f"
+  done < <(compgen -G "$SNAP_DIR/$name$GEN_GLOB" 2>/dev/null | sort -r || true)
+  [ "${#gens[@]}" -gt "$KEEP_GENERATIONS" ] || return 0
+  for f in "${gens[@]:$KEEP_GENERATIONS}"; do
+    rm -f "$f"
   done
   return 0
 }
@@ -467,7 +508,7 @@ cmd_save() {
 
   local rowsfile; rowsfile="$(mktemp)"
   printf '%s' "$rows" > "$rowsfile"
-  python3 - "$staged" "$win" "$winname" "$layout" "$rowsfile" <<'PY'
+  "$PY_BIN" - "$staged" "$win" "$winname" "$layout" "$rowsfile" <<'PY'
 import json, os, re, sys, tempfile
 out, win, winname, layout, rowsfile = sys.argv[1:6]
 panes = []
@@ -557,6 +598,32 @@ quote_resume_arg() {
   printf '%s' "$q"
 }
 
+# "sessionId<TAB>session:window" for every live Claude pane on the tmux server,
+# resolved the same way `save` resolves a pane (walk the pane's process tree,
+# read the registry, reject a PID-reuse mismatch).
+#
+# restore subtracts these, so a session that is already up is never resumed a
+# second time: two `claude --resume <same id>` means two processes writing one
+# transcript. Matching on the session id rather than on the window is what makes
+# this survive renumbering — an id is stable, a `session:index` is not.
+#
+# Prints nothing when no tmux server is running, which is the normal case for a
+# recovery after a reboot: nothing is live, so nothing is skipped.
+live_claude_panes() {
+  local pane_pid win cpid info sid
+  while IFS=$'\t' read -r pane_pid win; do
+    [ -n "$pane_pid" ] || continue
+    cpid="$(claude_pid_for_pane "$pane_pid" || true)"
+    [ -n "$cpid" ] || continue
+    info="$(session_info_for_pid "$cpid" || true)"
+    [ -n "$info" ] || continue
+    sid="${info%%$'\x1f'*}"
+    [ -n "$sid" ] || continue
+    printf '%s\t%s\n' "$sid" "$win"
+  done < <(tmux list-panes -a -F '#{pane_pid}	#{session_name}:#{window_index}' 2>/dev/null || true)
+  return 0
+}
+
 cmd_restore() {
   # Reproducing the window is the default, because it is the reason to run
   # restore at all — the alternative only adds panes to a window that already
@@ -610,25 +677,95 @@ cmd_restore() {
   [ -z "$at" ] || file="$SNAP_DIR/$name.$at.json"
   [ -f "$file" ] || die "no snapshot '$name'${at:+ at generation $at} ($file) — try: tmux-claude-panes list"
 
-  local PANES=() saved_layout row
-  while IFS= read -r row; do
-    PANES+=("$row")
-  done < <(python3 - "$file" <<'PY'
-import json, sys
+  # Panes to build, minus any whose session already has a live Claude in tmux.
+  # The first line of the plan is "<skipped>\t<host window>"; the rest are the
+  # \x1f-joined rows to build. \x1f rather than tab because bash `read`
+  # collapses empty tab-delimited fields, which would shift cwd into the
+  # session-id slot for a pane with no id.
+  #
+  # The host window is where the already-live sessions actually are, by majority
+  # — not where the snapshot says they were. Those differ after a window is
+  # renumbered or a pane is moved, and going where they are is what lets the
+  # missing panes rejoin their own window instead of starting a duplicate.
+  local PANES=() saved_layout row plan skipped=0 host_win="" total_panes=0
+  local live_map; live_map="$(live_claude_panes)"
+  plan="$(TCP_LIVE_PANES="$live_map" "$PY_BIN" - "$file" <<'PY'
+import collections, json, os, sys
+live = {}
+for line in os.environ.get("TCP_LIVE_PANES", "").splitlines():
+    if not line.strip():
+        continue
+    sid, _, win = line.partition('\t')
+    if sid:
+        live[sid] = win
 d = json.load(open(sys.argv[1]))
+rows, skipped, wins = [], 0, collections.Counter()
 for p in d.get("panes", []):
-    # \x1f-joined, not tab: bash `read` collapses empty tab-delimited fields,
-    # which would shift cwd into the session-id slot for a pane with no id.
-    print('\x1f'.join([(p.get(k) or '').replace('\x1f', ' ')
-                       for k in ("session_id", "name", "cwd", "title")]))
+    sid = p.get("session_id") or ""
+    # A pane with no session id cannot be matched against anything, so it is
+    # always rebuilt. It resumes into the /resume picker, which is visible and
+    # harmless, whereas dropping it would silently lose a pane.
+    if sid and sid in live:
+        skipped += 1
+        wins[live[sid]] += 1
+        continue
+    rows.append('\x1f'.join((p.get(k) or '').replace('\x1f', ' ')
+                             for k in ("session_id", "name", "cwd", "title")))
+print(f"{skipped}\t{wins.most_common(1)[0][0] if wins else ''}")
+for r in rows:
+    print(r)
 PY
-)
-  saved_layout="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("layout") or "")' "$file")"
-  [ "${#PANES[@]}" -gt 0 ] || die "snapshot '$name' has no panes"
+)"
+  local first_line="${plan%%$'\n'*}"
+  skipped="${first_line%%$'\t'*}"
+  host_win="${first_line#*$'\t'}"
+  # `${plan#*<newline>}` returns the string UNCHANGED when there is no newline,
+  # so a plan with a header and no rows would feed the header back as a pane.
+  # Match explicitly instead of relying on the strip.
+  local plan_rows=""
+  case "$plan" in *$'\n'*) plan_rows="${plan#*$'\n'}" ;; esac
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    PANES+=("$row")
+  done <<<"$plan_rows"
+  total_panes=$(( ${#PANES[@]} + skipped ))
+  saved_layout="$("$PY_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("layout") or "")' "$file")"
+  if [ "${#PANES[@]}" -eq 0 ]; then
+    [ "$skipped" -gt 0 ] ||
+      die "snapshot '$name' has no panes"
+    echo "'$name' is already restored — all $skipped session(s) are running in ${host_win:-tmux}"
+    return 0
+  fi
+
+  # Some of the snapshot is already up: send the rest to the window holding it
+  # rather than building a second copy of a window that half exists.
+  if [ "$skipped" -gt 0 ] && [ "$new_window" -eq 1 ] && [ -n "$host_win" ]; then
+    new_window=0
+    target_win="$host_win"
+    echo "note: $skipped of $total_panes session(s) from '$name' are already running in $host_win — adding the other ${#PANES[@]} there" >&2
+  fi
 
   local target existing=0
   if [ "$new_window" -eq 1 ]; then
-    target="$(tmux new-window -P -F '#{session_name}:#{window_index}' -n "$name")"
+    # TMUX_CLAUDE_RESTORE_SESSION is set by the recovery path, which has no
+    # current session to create a window in. It carries the tool's own prefix
+    # like every other variable here, because an unprefixed name is read from
+    # whatever the caller's shell exported and a generic one collides by
+    # accident — sending an ordinary in-tmux restore to some other session.
+    # `-t "$sess:"` means "next free index in that session"; matching the
+    # snapshot's original index is not attempted, because renumber-windows makes
+    # an index a cosmetic property rather than an identity, and a collision
+    # would fail the whole restore.
+    if [ -n "${TMUX_CLAUDE_RESTORE_SESSION:-}" ]; then
+      target="$(tmux new-window -P -F '#{session_name}:#{window_index}' -t "$TMUX_CLAUDE_RESTORE_SESSION:" -n "$name")"
+    else
+      target="$(tmux new-window -P -F '#{session_name}:#{window_index}' -n "$name")"
+    fi
+    # tmux reads an empty target as the current window, so a new-window that
+    # failed would otherwise send the split-window and send-keys below into
+    # whatever window happens to be current instead of stopping here.
+    [ -n "$target" ] ||
+      die "could not create a window in ${TMUX_CLAUDE_RESTORE_SESSION:-the current session}"
   else
     target="$target_win"
     # Every pane below is created with `split-window`, so restoring into a
@@ -748,6 +885,12 @@ PY
 }
 
 cmd_list() {
+  local show_all=0
+  case "${1:-}" in
+    --all) show_all=1 ;;
+    "") ;;
+    *) die "unknown flag '$1' (list takes --all)" ;;
+  esac
   [ -d "$SNAP_DIR" ] || { echo "no snapshots ($SNAP_DIR)"; return; }
   # Restore nullglob on the way out. This script is written to be sourced — the
   # BASH_SOURCE guard at the bottom exists for that, and the test suite sources
@@ -765,7 +908,7 @@ cmd_list() {
     # generation files are listed under their parent snapshot, not separately
     case "$f" in *$GEN_GLOB) continue ;; esac
     found=1
-    python3 - "$f" <<'PY'
+    "$PY_BIN" - "$f" <<'PY'
 import json, os, sys
 f = sys.argv[1]
 d = json.load(open(f))
@@ -785,10 +928,17 @@ PY
       gens+=("$g")
     done < <(compgen -G "$SNAP_DIR/$base$GEN_GLOB" 2>/dev/null | sort -r || true)
     if [ "${#gens[@]}" -gt 0 ]; then
+      # Only the shown generations are parsed. Each parse is a python3 spawn, so
+      # capping the display caps the work too — that is most of why `list` over
+      # a hundred generations used to take seconds rather than milliseconds.
+      local shown="${#gens[@]}"
+      if [ "$show_all" -eq 0 ] && [ "$shown" -gt "$LIST_GENERATIONS" ]; then
+        shown="$LIST_GENERATIONS"
+      fi
       echo "    generations (newest first; restore with --at <ts>):"
-      for g in "${gens[@]}"; do
+      for g in "${gens[@]:0:$shown}"; do
         ts="$(basename "$g" .json)"; ts="${ts#"$base".}"
-        python3 - "$g" "$ts" <<'PY'
+        "$PY_BIN" - "$g" "$ts" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 panes = d.get("panes", [])
@@ -796,6 +946,9 @@ labels = ", ".join((p.get("name") or p.get("title") or "?") for p in panes)
 print(f"      {sys.argv[2]}  {len(panes)} pane(s): {labels}")
 PY
       done
+      if [ "${#gens[@]}" -gt "$shown" ]; then
+        echo "      … and $(( ${#gens[@]} - shown )) more (list --all to see them)"
+      fi
     fi
   done
   [ "$found" -eq 1 ] || echo "no snapshots ($SNAP_DIR)"
@@ -896,7 +1049,7 @@ cmd_doctor() {
     # exists to report.
     local py_rc=0
     TCP_LIVE_IN_TMUX="$live_in_tmux" TCP_LIVE_OUTSIDE="$live_outside" \
-      python3 - "$SNAP_DIR" <<'PY' || py_rc=$?
+      "$PY_BIN" - "$SNAP_DIR" <<'PY' || py_rc=$?
 import glob, json, os, re, sys, time
 snap_dir = sys.argv[1]
 gen_re = re.compile(r'\.\d{8}-\d{6}\.json$')
@@ -983,12 +1136,112 @@ PY
   fi
 }
 
+# Rebuild every saved window OUTSIDE tmux, then attach — the workspace-restart
+# path. `save` still requires tmux (there is nothing to snapshot without it),
+# but requiring it for `restore` refused the tool at exactly the moment it
+# exists for: a fresh machine with no server running.
+#
+# The session name comes from the snapshot, which records the window it was
+# taken from ("claudes:2" -> session "claudes"). So no convention is baked in
+# and nothing has to be typed — whoever saved it gets their own names back.
+cmd_recover() {
+  local only_session="" plan sess name first_sess="" placeholders="" placeholder count=0 failed=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --session)
+        [ $# -ge 2 ] || die "--session requires a value"
+        case "$2" in -*|"") die "--session requires a value, got '${2:-}'" ;; esac
+        only_session="$2"; shift ;;
+      -*) die "unknown flag '$1' (outside tmux, restore takes --session <name>)" ;;
+      *) die "outside tmux, restore rebuilds whole sessions — pass --session <name> to pick one, not a snapshot name" ;;
+    esac
+    shift
+  done
+  [ -d "$SNAP_DIR" ] || die "no snapshots ($SNAP_DIR) — nothing to restore"
+
+  plan="$("$PY_BIN" - "$SNAP_DIR" "$only_session" <<'PYRECOVER'
+import glob, json, os, re, sys
+snap, only = sys.argv[1], sys.argv[2]
+rows = []
+for f in sorted(glob.glob(os.path.join(snap, "*.json"))):
+    base = os.path.basename(f)
+    if re.search(r"\.\d{8}-\d{6}\.json$", base):
+        continue                      # a generation, not a primary
+    try:
+        d = json.load(open(f))
+    except Exception:
+        continue
+    sess, _, idx = (d.get("window") or "").partition(":")
+    if not sess or (only and sess != only):
+        continue
+    rows.append((sess, int(idx) if idx.isdigit() else 0, base[:-5]))
+rows.sort()                            # by session, then original window index
+for sess, _idx, name in rows:
+    print(f"{sess}\t{name}")
+PYRECOVER
+)"
+  [ -n "$plan" ] ||
+    die "no snapshots${only_session:+ for session '$only_session'} in $SNAP_DIR — try: tmux-claude-panes list"
+
+  while IFS=$'\t' read -r sess name; do
+    [ -n "$sess" ] || continue
+    if ! tmux has-session -t "$sess" 2>/dev/null; then
+      # Detached, and remember the window tmux creates with it: it is an empty
+      # shell that would otherwise sit in front of the restored windows. One
+      # accumulates per session created, so they are collected rather than
+      # assigned — a single variable would hold only the session created last
+      # and leave the empty window behind in every earlier one.
+      placeholders="${placeholders}$(tmux new-session -d -P -F '#{window_id}' -s "$sess")"$'\n'
+    fi
+    echo "--- $name -> session $sess"
+    # A snapshot that fails should not abort the other windows: partial recovery
+    # beats none, and the reason is printed where it happened. The subshell is
+    # what makes that true — cmd_restore reaches `die` on a snapshot with no
+    # panes, and `die` runs `exit`, which without the subshell would end the
+    # whole run rather than this one snapshot. `set -e` is re-armed inside it
+    # because bash disables errexit for the whole condition of an `if`,
+    # subshell included, which would otherwise let a failing tmux command in
+    # the middle of cmd_restore carry on instead of stopping.
+    if ( set -e; TMUX_CLAUDE_RESTORE_SESSION="$sess" cmd_restore "$name" ); then
+      count=$((count + 1))
+      # The session to attach to is the first one that actually came up, not
+      # the first one planned: attaching to a session whose every window failed
+      # drops the caller into empty shells.
+      if [ -z "$first_sess" ]; then first_sess="$sess"; fi
+    else
+      failed=$((failed + 1))
+      echo "  (skipped '$name')" >&2
+    fi
+  done <<<"$plan"
+
+  while IFS= read -r placeholder; do
+    [ -n "$placeholder" ] || continue
+    tmux kill-window -t "$placeholder" 2>/dev/null || true
+  done <<<"$placeholders"
+
+  [ "$count" -gt 0 ] || die "nothing restored ($failed snapshot(s) failed)"
+  local summary="restored $count window(s)"
+  [ "$failed" -eq 0 ] || summary="$summary, $failed failed"
+  if [ -t 1 ]; then
+    [ "$failed" -eq 0 ] || echo "$summary" >&2
+    echo "attaching to $first_sess"
+    exec tmux attach -t "$first_sess"
+  fi
+  # Not a terminal (piped, scripted, or under test): seizing it would be wrong,
+  # and `tmux attach` would fail with "open terminal failed" anyway.
+  echo "$summary — attach with: tmux attach -t $first_sess"
+  # Non-zero when any snapshot failed, so a caller or wrapper can tell a full
+  # recovery from a partial one without parsing the text above.
+  [ "$failed" -eq 0 ] || return 1
+}
+
 main() {
   local sub="${1:-}"
   if [ $# -gt 0 ]; then shift; fi
   case "$sub" in
     save) [ -n "${TMUX:-}" ] || die "not inside a tmux session"; cmd_save "$@" ;;
-    restore) [ -n "${TMUX:-}" ] || die "not inside a tmux session"; cmd_restore "$@" ;;
+    restore)
+      if [ -n "${TMUX:-}" ]; then cmd_restore "$@"; else cmd_recover "$@"; fi ;;
     list | ls) cmd_list "$@" ;;
     doctor) cmd_doctor "$@" ;;
     "" | -h | --help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0" ;;
