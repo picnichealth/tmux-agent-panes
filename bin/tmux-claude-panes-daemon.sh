@@ -113,7 +113,53 @@ is_running() {
   pid_is_daemon "$pid"
 }
 
+# Same container, not merely same machine. This daemon reaches tmux through a
+# unix socket under /tmp, and a Kubernetes pod gives each of its containers a
+# private /tmp while sharing the home volume and the PID namespace. So a daemon
+# started in a sidecar writes
+# its pidfile where we can read it and answers `kill -0` and `ps` from here,
+# while being structurally unable to see the tmux server this container runs.
+# Comparing mount namespaces is what separates "a daemon is running" from "a
+# daemon is running somewhere it can work".
+#
+# "Cannot tell" has to mean "same". macOS has no /proc at all, and treating an
+# unreadable link as a foreign daemon there would leave `stop` and `status`
+# unable to find their own — a worse failure than the one this guards against.
+pid_is_local() {
+  local mine theirs
+  mine="$(readlink "/proc/self/ns/mnt" 2>/dev/null)" || return 0
+  theirs="$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" || return 0
+  [ -n "$mine" ] && [ -n "$theirs" ] || return 0
+  [ "$mine" = "$theirs" ]
+}
+
+# What `start` asks, because a daemon in another container is not a reason to
+# stand down — it is the reason to replace one. `stop` deliberately keeps asking
+# the broader `is_running`, since a daemon we cannot use is still one we can
+# signal, and leaving it behind would mean two daemons sharing one pidfile.
+is_running_here() {
+  is_running || return 1
+  pid_is_local "$(cat "$PIDFILE" 2>/dev/null)"
+}
+
 # ─── The cycle ───────────────────────────────────────────────────────────────
+
+# The socket has to be selected the same way the tool selects it, or the probe
+# and the save ask two different servers: the tool routes every tmux call
+# through `tmux -L "$TMUX_CLAUDE_PANES_SOCKET"` when that variable is set, which
+# is what a test run does to point the timer at a throwaway server.
+tmux_server_visible() {
+  if [ -n "${TMUX_CLAUDE_PANES_SOCKET:-}" ]; then
+    tmux -L "$TMUX_CLAUDE_PANES_SOCKET" list-panes -a >/dev/null 2>&1
+  else
+    tmux list-panes -a >/dev/null 2>&1
+  fi
+}
+
+# Whether the last cycle could see a server: "" before the first cycle, then yes
+# or no. Deliberately not `local` to run_cycle — it is what makes the log record
+# a change rather than a state.
+TMUX_SERVER_SEEN=""
 
 # One save records the whole tmux state — every session, window and pane. It
 # used to loop windows and call `save <name>` per window, because a snapshot was
@@ -125,16 +171,26 @@ run_cycle() {
     log "opted out ($OPTOUT_MARKER present) — skipping"
     return 0
   fi
-  # No tmux server is the normal state on a fresh workspace, not an error. The
-  # socket has to be selected the same way the tool selects it, or the probe and
-  # the save ask two different servers: the tool routes every tmux call through
-  # `tmux -L "$TMUX_CLAUDE_PANES_SOCKET"` when that variable is set, which is
-  # what a test run does to point the timer at a throwaway server.
-  if [ -n "${TMUX_CLAUDE_PANES_SOCKET:-}" ]; then
-    tmux -L "$TMUX_CLAUDE_PANES_SOCKET" list-panes -a >/dev/null 2>&1 || return 0
-  else
-    tmux list-panes -a >/dev/null 2>&1 || return 0
+  # No tmux server is the normal state on a fresh workspace, not an error — but
+  # it is not a state to pass over in silence either. A cycle that returns
+  # without writing anything leaves a log holding nothing but "Daemon started",
+  # which reads exactly like a timer that never ran, and that is what hid a
+  # daemon started in a container with no tmux socket: it stood down on every
+  # cycle for days while `status` and `doctor` called it running.
+  #
+  # The TRANSITION is what gets logged, not the state, so a workspace that comes
+  # up before its first tmux session does not pay a line every interval. The
+  # first cycle always counts as a transition, so a daemon that can never see a
+  # server says so once, at the top of its log. A server appearing needs no line
+  # of its own: the save that follows is the record.
+  if ! tmux_server_visible; then
+    if [ "$TMUX_SERVER_SEEN" != "no" ]; then
+      TMUX_SERVER_SEEN=no
+      log "no tmux server visible from this container — nothing to snapshot"
+    fi
+    return 0
   fi
+  TMUX_SERVER_SEEN=yes
 
   # Bounded: a save wedged against an unresponsive tmux server is how the
   # withdrawn layout hook accumulated processes, and a cycle that never returns
@@ -210,9 +266,17 @@ start_daemon() {
     echo "Neither 'timeout' nor 'gtimeout' is on PATH, so a save cannot be bounded — not starting."
     return 0
   fi
-  if is_running; then
+  if is_running_here; then
     echo "Daemon is already running (PID: $(cat "$PIDFILE"))"
     return 0
+  fi
+  # A daemon in another container cannot reach this container's tmux server, so
+  # standing down for one would mean no timed snapshots at all. Stop it rather
+  # than start a second beside it: the two would share a pidfile, and whichever
+  # exited first would take with it the file the other is identified by.
+  if is_running; then
+    echo "Daemon (PID: $(cat "$PIDFILE")) is running in another container, where it cannot reach this tmux server — replacing it."
+    stop_daemon || return 1
   fi
 
   mkdir -p "$(dirname "$PIDFILE")" "$(dirname "$LOGFILE")"
@@ -264,8 +328,13 @@ stop_daemon() {
 }
 
 status_daemon() {
-  if is_running; then
+  if is_running_here; then
     echo "Daemon is running (PID: $(cat "$PIDFILE")), interval ${INTERVAL}s"
+  elif is_running; then
+    # Keep the pidfile: the daemon it names is alive, and a `start` from here
+    # needs it to find and stop that daemon.
+    echo "Daemon (PID: $(cat "$PIDFILE")) is running in ANOTHER container, where it cannot reach this container's tmux server — it snapshots nothing."
+    echo "Replace it with: $0 start"   # full path, not the basename: this script is not on PATH
   else
     echo "Daemon is not running"
     rm -f "$PIDFILE" 2>/dev/null || true

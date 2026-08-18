@@ -1213,7 +1213,33 @@ cmd_doctor() {
     daemon_args="$(ps -ww -p "$daemon_pid" -o args= 2>/dev/null || true)"
   fi
   case "$daemon_args" in *tmux-claude-panes-daemon.sh\ _run*) : ;; *) daemon_pid="" ;; esac
+  # A live process with the right argv is still not a working timer. The
+  # workspace pod shares its PID namespace across containers while giving each
+  # its own /tmp, so a daemon started in a sidecar
+  # answers `kill -0` and `ps` from here while
+  # being unable to reach the tmux server this container runs. One of those
+  # snapshotted nothing for days under an `ok timer running` from this very
+  # check. Mount namespaces tell the two apart. An unreadable link has to read as
+  # "same": macOS has no /proc, and warning every Mac about a healthy daemon
+  # would be the worse error.
+  local ns_self="" ns_daemon=""
   if [ -n "$daemon_pid" ]; then
+    ns_self="$(readlink "/proc/self/ns/mnt" 2>/dev/null || true)"
+    ns_daemon="$(readlink "/proc/$daemon_pid/ns/mnt" 2>/dev/null || true)"
+  fi
+  if [ -n "$daemon_pid" ] && [ -n "$ns_self" ] && [ -n "$ns_daemon" ] && [ "$ns_self" != "$ns_daemon" ]; then
+    say_warn "timer running (pid $daemon_pid) in ANOTHER container — it cannot reach this container's tmux server, so nothing is being snapshotted on a timer"
+    # Resolved against the checkout roots rather than printed repo-relative: doctor
+    # runs from wherever the engineer is standing, and the daemon is not on PATH, so
+    # a relative path is exactly what a confused reader cannot use. Same root list
+    # the daemon uses to resolve its own tool; the bare path is the last resort.
+    local daemon_cmd="bin/tmux-claude-panes-daemon.sh"
+    local d
+    for d in "$HOME/src/tmux-agent-panes"; do
+      if [ -x "$d/$daemon_cmd" ]; then daemon_cmd="$d/$daemon_cmd"; break; fi
+    done
+    printf '          replace it: %s start\n' "$daemon_cmd"
+  elif [ -n "$daemon_pid" ]; then
     say_ok "timer running (pid $daemon_pid) — a closed pane is recorded within its interval"
   else
     say_info "timer not running — start it with tmux-claude-panes-daemon.sh start, or a pane you close stays in the snapshot until a session starts"
