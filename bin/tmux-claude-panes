@@ -65,6 +65,14 @@
 # registry is missing: a UUID in the process argv (--resume <id> /
 # --session-id launches).
 #
+# The one field save does NOT take from the registry is the cwd, because the
+# registry reports where a session is now and a restore has to reproduce where
+# it was launched. The two differ once a session runs `EnterWorktree`. The
+# launch directory comes from the transcript instead — see
+# launch_cwd_for_session, which also explains why this is neutral between the
+# engineers who launch from a main checkout and the ones who launch from a
+# worktree.
+#
 # restore prefers `claude --resume <uuid>` (exact, hands-off). If only a name
 # was saved, it runs `claude --resume '<name>'`, which opens the /resume picker
 # pre-filtered to that name — press Enter in the pane to confirm. Failing that
@@ -379,6 +387,119 @@ session_has_activity() {
   [ -n "$f" ] && grep -m1 -q '"type": *"user"' "$f"
 }
 
+# Print the directory session $1 was LAUNCHED from, or nothing.
+#
+# The registry's cwd is where the session is NOW, which is not where it started:
+# `EnterWorktree` moves a session into a worktree and chdirs the claude process
+# itself, so the registry cwd, the process cwd, and the project directory the
+# transcript lives in all follow it. Restoring a pane into the directory a
+# session wandered to is wrong under either convention people use here — an
+# engineer who launches from the main checkout and enters a worktree per session
+# gets a pane in the worktree, and a shell that refuses to start claude there
+# leaves the pane at a prompt.
+#
+# The transcript's first entry carries the launch directory, because it is
+# written before any move. That is also true for a session launched IN a
+# worktree, which is why this is the one signal that serves both conventions:
+# it records where claude was started and takes no view on where that should be.
+#
+# Reads a bounded head of the file rather than streaming it: across the 114
+# transcripts on the machine this was written on, the first entry carrying a cwd
+# sat at line 42 at worst and line 3 at the median.
+#
+# One case the rule does not reach: /clear mints a new session id mid-process
+# and the registry tracks it, so a session cleared AFTER it moved gets a fresh
+# transcript whose first entry already records the worktree. That pane is
+# restored into the worktree. It is a gap rather than a regression — the
+# registry cwd this replaces named the worktree too — and closing it would mean
+# following /clear's session-id chain backwards, which nothing here records.
+#
+# Exit status distinguishes the empty answers, because they mean different
+# things to the caller and two of them are something going wrong rather than
+# nothing being there: 1 is "no transcript for this session", which is ordinary
+# and expected; 2 is "there is a transcript but no cwd within the bound"; 3 is
+# "the transcript could not be read at all". The caller reports 2 and 3 rather
+# than quietly recording the session's current directory, so a cap that trips
+# and a read that fails are never mistaken for a launch directory that matched.
+launch_cwd_for_session() {
+  local f cwd
+  f="$(compgen -G "$PROJECTS_DIR/*/$1.jsonl" 2>/dev/null | head -1 || true)"
+  [ -n "$f" ] || return 1
+  # Reads every line `head` hands over rather than stopping at the first match.
+  # Breaking early closes the pipe while `head` is still writing, and under
+  # `set -o pipefail` the SIGPIPE that follows becomes the pipeline's status —
+  # which would report a read failure on exactly the long transcripts the bound
+  # exists for. The scan is over at most 200 lines either way.
+  cwd="$(head -n 200 "$f" 2>/dev/null | "$PY_BIN" -c '
+import json, sys
+found = ""
+for line in sys.stdin:
+    if found:
+        continue
+    try:
+        cwd = json.loads(line).get("cwd")
+    except Exception:
+        continue
+    if cwd:
+        found = cwd
+print(found)
+' 2>/dev/null)" || return 3
+  [ -n "$cwd" ] || return 2
+  printf '%s\n' "$cwd"
+}
+
+# Strip what would corrupt the rows file cmd_save builds: it is tab-delimited
+# and newline-separated, and the rows restore reads are \x1f-joined.
+# session_info_for_pid strips tab and \x1f from the registry fields it returns —
+# not newline, which survives there only because the `read` that consumes its
+# output truncates at one. A value that reaches a row without any of this shifts
+# every field after itself, or splits one pane into two.
+sanitize_field() {
+  local v="$1"
+  v="${v//$'\t'/ }"; v="${v//$'\n'/ }"; v="${v//$'\x1f'/ }"
+  printf '%s' "$v"
+}
+
+# Print the main checkout that directory $1 belongs to, or nothing.
+#
+# A linked worktree and a subdirectory both report the checkout's own git dir as
+# their common one, so this maps either back to a single directory that outlives
+# them. Saved next to the cwd so `restore` has somewhere sensible to land when
+# the saved directory is gone by the time it runs — a worktree deleted after the
+# snapshot was written is the case that motivated it, and $HOME, the fallback
+# before this, is not a directory anyone wants a resumed session to open in.
+#
+# NOT a normalization of the saved cwd: an engineer who launches claude from a
+# worktree means it, and rewriting their cwd to the main checkout would break
+# them to fix the other convention.
+repo_root_for_dir() {
+  local common
+  [ -n "$1" ] && [ -d "$1" ] || return 0
+  common="$(cd "$1" 2>/dev/null && git rev-parse --git-common-dir 2>/dev/null)" || return 0
+  [ -n "$common" ] || return 0
+  # git answers with a path relative to the directory it was asked about unless
+  # told otherwise, and the flag that tells it otherwise — --path-format —
+  # arrived in git 2.31. Resolving the relative answer here instead keeps this
+  # working on the older git a macOS machine may still ship, where the flag
+  # would be rejected and every pane would silently record no checkout.
+  #
+  # Resolving it means collapsing it, not just joining it. Inside a main
+  # checkout git answers relative to where it was asked: `.git` at the root but
+  # `../.git` one directory down, so joining alone yields `<dir>/..` — a path
+  # that works while <dir> exists and fails the moment it does not, which is the
+  # one case the recorded checkout is here for. `pwd -P` collapses it while the
+  # directory is still there to collapse against.
+  case "$common" in /*) ;; *) common="$1/$common" ;; esac
+  common="$(cd "$(dirname "$common")" 2>/dev/null && pwd -P)" || return 0
+  [ -n "$common" ] || return 0
+  # A checkout, not merely a directory git named. Inside a submodule the common
+  # dir is <superproject>/.git/modules/<name>, and in a bare repo it is the repo
+  # itself — both exist, so restore's own [ -d ] test would accept either and
+  # open a pane inside .git/modules.
+  [ -e "$common/.git" ] || return 0
+  printf '%s\n' "$common"
+}
+
 GEN_GLOB='.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].json'
 
 # --- snapshot locking -----------------------------------------------------
@@ -587,8 +708,41 @@ cmd_save() {
   panes_raw="$(tmux_cmd list-panes -a -F '#{session_name}	#{window_index}	#{window_name}	#{pane_id}	#{pane_pid}	#{pane_current_path}	#{pane_title}' 2>/dev/null)" ||
     die "could not read panes from the tmux server — leaving the snapshot untouched"
 
+  # What the previous snapshot recorded, as "<session id><tab><checkout>" lines.
+  # A session launched inside a worktree that has since been deleted has no
+  # surviving directory to ask git about — its launch directory and the one it
+  # is in now are the same missing path — so this save would resolve no checkout
+  # for it and restore would drop the pane in $HOME, which is the outcome the
+  # field exists to avoid. Reading the snapshot this save is about to replace
+  # lets the field only ever improve across saves rather than degrade, and the
+  # daemon re-saving every five minutes is what makes that the common path
+  # rather than a corner.
+  #
+  # Read outside the snapshot lock, deliberately. That lock is taken after the
+  # pane walk, and hoisting it above this read would hold it across the whole
+  # walk — around a second for a handful of panes, on a path the SessionStart
+  # hook allows ten. What an unlocked read can cost is bounded to losing an
+  # improvement: a save that read a superseded snapshot carries an older
+  # checkout forward, and only for a pane where nothing fresh resolved at all.
+  # It cannot overwrite a checkout this save did resolve.
+  local prev_repos=""
+  prev_repos="$("$PY_BIN" - "$SNAP_DIR/$STATE_NAME.json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    state = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+for session in state.get("sessions", []):
+    for window in session.get("windows", []):
+        for pane in window.get("panes", []):
+            sid, repo = pane.get("session_id"), pane.get("repo")
+            if sid and repo:
+                print(f"{sid}\t{repo}")
+PY
+)"
+
   local rows="" total=0 unresolved=0 substantive=0 isolated=0
-  local sess widx wname pane_id pane_pid pane_path pane_title cpid uuid sname scwd info active
+  local sess widx wname pane_id pane_pid pane_path pane_title cpid uuid sname scwd info active lcwd lcwd_rc live_cwd srepo
   while IFS=$'\t' read -r sess widx wname pane_id pane_pid pane_path pane_title; do
     [ -n "$pane_pid" ] || continue
     cpid="$(claude_pid_for_pane "$pane_pid" || true)"
@@ -602,7 +756,46 @@ cmd_save() {
     info="$(session_info_for_pid "$cpid" || true)"
     [ -z "$info" ] || IFS=$'\x1f' read -r uuid sname scwd <<<"$info"
     [ -n "$uuid" ] || uuid="$(uuid_from_pid "$cpid")"
+    # Settle the fallbacks BEFORE the launch directory replaces them. The
+    # warnings below have to name the directory actually recorded rather than
+    # an empty string, and srepo needs a directory that still exists to ask git
+    # about. The pane path is the weakest of the three: it is the pane's SHELL
+    # cwd, which a failed restore leaves sitting in the directory it tried.
     [ -n "$scwd" ] || scwd="$pane_path"
+    live_cwd="$scwd"
+    # The registry's cwd is where the session is now; the transcript's first
+    # entry is where it was launched, which is what a restore has to reproduce.
+    # See launch_cwd_for_session.
+    lcwd="" lcwd_rc=0
+    [ -z "$uuid" ] || lcwd="$(launch_cwd_for_session "$uuid")" || lcwd_rc=$?
+    if [ -n "$lcwd" ]; then
+      scwd="$(sanitize_field "$lcwd")"
+    elif [ "$lcwd_rc" -eq 2 ]; then
+      echo "  warn: pane $pane_id ('${sname:-$pane_title}') has a transcript with no cwd in its first 200 lines — recording $scwd, which is where the session is now rather than where it was launched" >&2
+    elif [ "$lcwd_rc" -eq 3 ]; then
+      echo "  warn: pane $pane_id ('${sname:-$pane_title}') has a transcript that could not be read — recording $scwd, which is where the session is now rather than where it was launched" >&2
+    fi
+    # A launch directory is recorded even when it has been deleted, because a
+    # worktree is recreated under the same path often enough that a restore
+    # should prefer it. The checkout below is what keeps that case working, so
+    # ask about the launch directory first and fall back to the directory the
+    # session is in now once the launch one is gone: git answers nothing about a
+    # path that no longer exists, and an empty checkout field drops restore back
+    # to $HOME, which is the outcome this field exists to avoid.
+    srepo="$(sanitize_field "$(repo_root_for_dir "$scwd")")"
+    [ -n "$srepo" ] || srepo="$(sanitize_field "$(repo_root_for_dir "$live_cwd")")"
+    if [ -z "$srepo" ] && [ -n "$uuid" ] && [ -n "$prev_repos" ]; then
+      srepo="$(sanitize_field "$(awk -F'\t' -v id="$uuid" '$1 == id { print $2; exit }' <<<"$prev_repos")")"
+      # A carried value clears the same bar a fresh one does. Without this the
+      # two halves of this change would work against each other: the check in
+      # repo_root_for_dir stops a <superproject>/.git/modules path from being
+      # produced, while carrying one forward out of a snapshot written before
+      # that check existed would reinstate it on every save from then on. It is
+      # also the only way a carried value can ever be dropped — re-testing lets
+      # a later save clear one whose directory has since stopped being a
+      # checkout, instead of keeping it for as long as the pane lives.
+      { [ -d "$srepo" ] && [ -e "$srepo/.git" ]; } || srepo=""
+    fi
     if [ -z "$uuid" ] && [ -z "$sname" ]; then
       unresolved=$((unresolved + 1))
       echo "  warn: pane $pane_id ('$pane_title') has no recoverable session id or name — restore will use its pane title as a /resume filter (or open fresh)" >&2
@@ -611,7 +804,7 @@ cmd_save() {
     if [ -z "$uuid" ] || session_has_activity "$uuid"; then
       substantive=$((substantive + 1)); active=1
     fi
-    rows+="$sess"$'\t'"$widx"$'\t'"$wname"$'\t'"$uuid"$'\t'"$sname"$'\t'"$scwd"$'\t'"$pane_title"$'\t'"$active"$'\n'
+    rows+="$sess"$'\t'"$widx"$'\t'"$wname"$'\t'"$uuid"$'\t'"$sname"$'\t'"$scwd"$'\t'"$srepo"$'\t'"$pane_title"$'\t'"$active"$'\n'
   done <<<"$panes_raw"
 
   # No Claude panes left is a state worth recording, not an error. Refusing here
@@ -677,8 +870,8 @@ sessions = {}
 for line in open(rowsfile).read().splitlines():
     if not line.strip():
         continue
-    parts = (line.split("\t") + [""] * 8)[:8]
-    sess, widx, wname, uuid, name, cwd, title, active = parts
+    parts = (line.split("\t") + [""] * 9)[:9]
+    sess, widx, wname, uuid, name, cwd, repo, title, active = parts
     # Strip the status prefix Claude puts on a pane title (spinner braille, "✳ ").
     title = re.sub(r"^[\s✀-➿⠀-⣿*·]+", "", title) or title
     win = sessions.setdefault(sess, {}).setdefault(widx, {
@@ -686,7 +879,8 @@ for line in open(rowsfile).read().splitlines():
         "layout": layouts.get((sess, widx), ""), "panes": [],
     })
     win["panes"].append({"session_id": uuid or None, "name": name or None,
-                         "cwd": cwd, "title": title, "active": active == "1"})
+                         "cwd": cwd, "repo": repo, "title": title,
+                         "active": active == "1"})
 
 state = {"sessions": [
     {"name": s, "windows": [w for _, w in sorted(ws.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)]}
@@ -763,15 +957,25 @@ live_claude_panes() {
 # window and launch its panes. Prints the target on success.
 restore_one_window() {
   local sess="$1" wname="$2" layout="$3"; shift 3
-  local target id sname cwd title launch pid first=1 pickers=0
+  local target id sname cwd repo title launch pid first=1 pickers=0
   local launched=() titles=()
 
   target="$(tmux_cmd new-window -P -F '#{session_name}:#{window_index}' -t "=$sess:" -n "${wname:-claude}")" || return 1
 
   local row
   for row in "$@"; do
-    IFS=$'\x1f' read -r id sname cwd title <<<"$row"
-    [ -d "$cwd" ] || cwd="$HOME"
+    IFS=$'\x1f' read -r id sname cwd repo title <<<"$row"
+    # A saved directory that no longer exists is usually a deleted worktree, so
+    # try the checkout it belonged to before falling back to $HOME. Snapshots
+    # written before the repo field existed simply have nothing here.
+    if [ ! -d "$cwd" ]; then
+      if [ -n "$repo" ] && [ -d "$repo" ]; then
+        echo "  note: pane '${sname:-$title}' saved cwd $cwd is gone — opening in $repo" >&2
+        cwd="$repo"
+      else
+        cwd="$HOME"
+      fi
+    fi
     # The id is typed into a shell by send-keys below, so it has to be a UUID
     # and nothing else — a corrupt or hand-edited snapshot would otherwise put
     # arbitrary text on a command line for the shell to interpret.
@@ -918,7 +1122,7 @@ for sess in d.get("sessions", []):
         # \x1f-joined, not tab: bash `read` collapses empty tab-delimited
         # fields, which would shift cwd into the session-id slot.
         rows = ["\x1f".join((p.get(k) or "").replace("\x1f", " ")
-                            for k in ("session_id", "name", "cwd", "title")) for p in keep]
+                            for k in ("session_id", "name", "cwd", "repo", "title")) for p in keep]
         lines.append("\x1e".join([sess["name"], win.get("index", ""), win.get("name", ""),
                                   win.get("layout", ""), *rows]))
 
