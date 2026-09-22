@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# tmux-claude-panes-daemon.sh — re-snapshot every live Claude window on a timer.
+# tmux-agent-panes-daemon — re-snapshot every live Claude and Codex window on a timer.
 #
-#   tmux-claude-panes-daemon.sh start|stop|status|restart
+#   tmux-agent-panes-daemon start|stop|status|restart
 #
 # Why a timer, when a save already runs on SessionStart:
 #
@@ -64,7 +64,7 @@ OPTOUT_MARKER="${HOME}/.claude/no-tmux-claude-panes"
 # Resolved once so the daemon keeps working if the checkout moves underneath it.
 TOOL=""
 for d in "$HOME/src/tmux-agent-panes"; do
-  if [ -x "$d/bin/tmux-claude-panes" ]; then TOOL="$d/bin/tmux-claude-panes"; break; fi
+  if [ -x "$d/bin/tmux-agent-panes" ]; then TOOL="$d/bin/tmux-agent-panes"; break; fi
 done
 
 # `timeout` is GNU coreutils. macOS ships neither, and installs it as `gtimeout`
@@ -87,7 +87,7 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 # have. Reading /proc made this answer "not running" for every pid off Linux, and
 # every part of the lifecycle follows from that one answer: `start` spawned the
 # daemon and then reported failure, `status` and `stop` could not see it, and a
-# second `start` spawned another beside the first. `bin/tmux-claude-panes` set
+# second `start` spawned another beside the first. `bin/tmux-agent-panes` set
 # the precedent for this form in its own `cmdline_of`. `-ww` matters: without it
 # `ps` truncates argv to the terminal width when stdout is a tty, and the script
 # name falls off the end.
@@ -102,8 +102,8 @@ pid_is_daemon() {
   # editor open on this file, a shellcheck run against it, or a concurrent
   # `status` all carry the name in their argv, and a recycled pid landing on one
   # of those would report a stopped timer as running — or, from `stop`, signal
-  # something unrelated. The real daemon is always `bash <path>/...-daemon.sh _run`.
-  case "$args" in *tmux-claude-panes-daemon.sh\ _run*) return 0 ;; esac
+  # something unrelated. The real daemon is always `bash <path>/...-daemon _run`.
+  case "$args" in *tmux-agent-panes-daemon\ _run*) return 0 ;; esac
   return 1
 }
 
