@@ -12,6 +12,7 @@
 #
 # restore opts: --session <name>        rebuild just this session
 #               --at <yyyymmdd-HHMMSS>  restore a timestamped generation
+#               --continue-busy         prompt the sessions saved mid-task to continue
 #
 # ONE snapshot describes the whole state: every tmux session that holds agent
 # panes, its windows, and the panes in them. save replaces it, restore puts it
@@ -36,8 +37,8 @@
 #
 # Snapshots live in ~/.claude/tmux-snapshots — machine-local on purpose, NOT
 # git-tracked: session UUIDs only resolve against this machine's
-# ~/.claude/projects transcripts. Each content-changing save also writes a
-# timestamped generation (<name>.<yyyymmdd-HHMMSS>.json, UTC); the newest 30 are
+# ~/.claude/projects transcripts. Each save that changes more than a pane
+# status also writes a timestamped generation (<name>.<yyyymmdd-HHMMSS>.json, UTC); the newest 30 are
 # kept and older ones pruned. Age is deliberately not a factor — see
 # KEEP_GENERATIONS.
 # A save is SKIPPED when every agent pane holds a fresh, empty session
@@ -102,6 +103,15 @@
 # just yields an unmatched picker to clear manually. With none of the three,
 # the pane opens a fresh claude in the saved cwd.
 #
+# save also records each Claude pane's registry `status`: busy, idle, waiting
+# or shell. `restore --continue-busy` resumes a pane saved as busy with
+# CONTINUE_PROMPT as its first message, so work that a restart cut off picks up
+# without anyone typing. Only busy qualifies, because a waiting session was
+# blocked on a person and a prompt would answer for them. A Codex pane has no
+# registry and so no status, and it always resumes without a prompt. The status
+# flips every few minutes, so a save whose only change is a status rewrites the
+# snapshot without writing a generation — see snapshots_match_except_status.
+#
 # PORTABILITY (Linux + macOS)
 # ---------------------------
 # Two macOS differences are handled here:
@@ -146,6 +156,12 @@ CODEX_SESSIONS_DIR="${TMUX_CODEX_SESSIONS_DIR:-${CODEX_HOME:-$HOME/.codex}/sessi
 TMUX_SOCKET="${TMUX_CLAUDE_PANES_SOCKET:-}"
 UUID_RE='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 UNAME="$(uname -s)"
+# The first message `restore --continue-busy` sends a session saved as busy. A
+# restart can land in the middle of a tool call, so the prompt asks for a check
+# before any step is repeated: repeating a push, a Slack post or a migration
+# without looking can do more harm than stopping. It is typed into a shell by
+# send-keys, so keep it free of `!`, which interactive zsh expands.
+CONTINUE_PROMPT="The workspace restarted while you were working, so your last step may not have finished. Before you redo any step, check the current state of the files, git, and anything outside this machine that the step touched. Then continue the task if it is not finished."
 
 die() { echo "tmux-agent-panes: $*" >&2; exit 1; }
 
@@ -363,9 +379,9 @@ agent_pid_for_pane() {
   return 1
 }
 
-# Print "sessionId<US>name<US>cwd" for a live claude PID from its registry
-# file, or fail. Rejects a registry file left behind by a dead process whose
-# PID was reused (procStart mismatch).
+# Print "sessionId<US>name<US>cwd<US>status" for a live claude PID from its
+# registry file, or fail. Rejects a registry file left behind by a dead process
+# whose PID was reused (procStart mismatch).
 session_info_for_pid() {
   local pid="$1" f="$REGISTRY_DIR/$1.json" start
   [ -f "$f" ] || return 1
@@ -403,7 +419,7 @@ if ps and start:
 # non-whitespace, so empty fields survive. Tabs are still replaced because
 # cmd_save's rows file is tab-delimited.
 print('\x1f'.join(str(d.get(k) or '').replace('\t', ' ').replace('\x1f', ' ')
-                  for k in ("sessionId", "name", "cwd")))
+                  for k in ("sessionId", "name", "cwd", "status")))
 PY
 }
 
@@ -803,6 +819,31 @@ prune_generations() {
   return 0
 }
 
+# snapshots_match_except_status <a> <b> — succeed when the two snapshot files
+# are the same once every pane's `status` is ignored. A file that cannot be read
+# counts as different, so the caller writes a generation rather than skipping
+# one.
+snapshots_match_except_status() {
+  "$PY_BIN" - "$1" "$2" <<'PY'
+import json, sys
+
+def load(path):
+    try:
+        with open(path) as f:
+            state = json.load(f)
+    except Exception:
+        return None
+    for session in state.get("sessions", []):
+        for window in session.get("windows", []):
+            for pane in window.get("panes", []):
+                pane.pop("status", None)
+    return state
+
+a, b = load(sys.argv[1]), load(sys.argv[2])
+sys.exit(0 if a is not None and a == b else 1)
+PY
+}
+
 
 cmd_save() {
   mkdir -p "$SNAP_DIR"
@@ -871,7 +912,7 @@ PY
 )"
 
   local rows="" total=0 unresolved=0 substantive=0 isolated=0
-  local sess widx wname pane_id pane_pid pane_path pane_title agent cpid tool uuid sname scwd info active lcwd lcwd_rc live_cwd srepo
+  local sess widx wname pane_id pane_pid pane_path pane_title agent cpid tool uuid sname scwd sstatus info active lcwd lcwd_rc live_cwd srepo
   while IFS=$'\t' read -r sess widx wname pane_id pane_pid pane_path pane_title; do
     [ -n "$pane_pid" ] || continue
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
@@ -884,7 +925,7 @@ PY
       continue
     fi
     total=$((total + 1))
-    uuid="" sname="" scwd=""
+    uuid="" sname="" scwd="" sstatus=""
     if [ "$tool" = "codex" ]; then
       # Codex keeps no registry, so there is no name or current directory to
       # read: the open rollout file supplies the id, and its first line the
@@ -893,7 +934,7 @@ PY
       [ -z "$info" ] || uuid="${info%%$'\x1f'*}"
     else
       info="$(session_info_for_pid "$cpid" || true)"
-      [ -z "$info" ] || IFS=$'\x1f' read -r uuid sname scwd <<<"$info"
+      [ -z "$info" ] || IFS=$'\x1f' read -r uuid sname scwd sstatus <<<"$info"
       [ -n "$uuid" ] || uuid="$(uuid_from_pid "$cpid")"
     fi
     # Settle the fallbacks BEFORE the launch directory replaces them. The
@@ -958,7 +999,7 @@ PY
     elif session_has_activity "$uuid"; then
       substantive=$((substantive + 1)); active=1
     fi
-    rows+="$sess"$'\t'"$widx"$'\t'"$wname"$'\t'"$uuid"$'\t'"$sname"$'\t'"$scwd"$'\t'"$srepo"$'\t'"$pane_title"$'\t'"$active"$'\t'"$tool"$'\n'
+    rows+="$sess"$'\t'"$widx"$'\t'"$wname"$'\t'"$uuid"$'\t'"$sname"$'\t'"$scwd"$'\t'"$srepo"$'\t'"$pane_title"$'\t'"$active"$'\t'"$tool"$'\t'"$sstatus"$'\n'
   done <<<"$panes_raw"
 
   # A save that found no agent panes is ignored, whatever the reason. Reading a
@@ -1032,8 +1073,8 @@ sessions = {}
 for line in open(rowsfile).read().splitlines():
     if not line.strip():
         continue
-    parts = (line.split("\t") + [""] * 10)[:10]
-    sess, widx, wname, uuid, name, cwd, repo, title, active, tool = parts
+    parts = (line.split("\t") + [""] * 11)[:11]
+    sess, widx, wname, uuid, name, cwd, repo, title, active, tool, status = parts
     # Strip the status prefix Claude puts on a pane title (spinner braille, "✳ ").
     title = re.sub(r"^[\s✀-➿⠀-⣿*·]+", "", title) or title
     win = sessions.setdefault(sess, {}).setdefault(widx, {
@@ -1042,7 +1083,8 @@ for line in open(rowsfile).read().splitlines():
     })
     win["panes"].append({"session_id": uuid or None, "name": name or None,
                          "cwd": cwd, "repo": repo, "title": title,
-                         "active": active == "1", "tool": tool or "claude"})
+                         "active": active == "1", "tool": tool or "claude",
+                         "status": status or None})
 
 state = {"sessions": [
     {"name": s, "windows": [w for _, w in sorted(ws.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)]}
@@ -1066,6 +1108,17 @@ PY
     rm -f "$staged"; release_snapshot_lock
     echo "saved $pane_count pane(s) in $win_count window(s) -> $primary"
     echo "  (content unchanged — no new generation)"
+    return 0
+  fi
+
+  # The snapshot keeps the fresher status, because that is what restore
+  # --continue-busy reads. A generation is not written for it: a status flips
+  # every few minutes, and a generation per flip would push the newest 30
+  # layouts out of the undo history within hours.
+  if [ -f "$primary" ] && snapshots_match_except_status "$staged" "$primary"; then
+    mv -f "$staged" "$primary"; release_snapshot_lock
+    echo "saved $pane_count pane(s) in $win_count window(s) -> $primary"
+    echo "  (only a pane status changed — no new generation)"
     return 0
   fi
 
@@ -1121,18 +1174,19 @@ live_agent_panes() {
   return 0
 }
 
-# restore_one_window <session> <window-name> <layout> <pane-row>... — build one
-# window and launch its panes. Prints the target on success.
+# restore_one_window <continue-busy> <session> <window-name> <layout> <pane-row>...
+# — build one window and launch its panes. <continue-busy> is 1 to give a pane
+# saved as busy CONTINUE_PROMPT, 0 otherwise. Prints the target on success.
 restore_one_window() {
-  local sess="$1" wname="$2" layout="$3"; shift 3
-  local target id sname cwd repo title tool idfallback launch pid first=1 pickers=0
+  local continue_busy="$1" sess="$2" wname="$3" layout="$4"; shift 4
+  local target id sname cwd repo title tool status idfallback launch pid first=1 pickers=0 continued=0
   local launched=() titles=() tools=()
 
   target="$(tmux_cmd new-window -P -F '#{session_name}:#{window_index}' -t "=$sess:" -n "${wname:-claude}")" || return 1
 
   local row
   for row in "$@"; do
-    IFS=$'\x1f' read -r id sname cwd repo title tool <<<"$row"
+    IFS=$'\x1f' read -r id sname cwd repo title tool status <<<"$row"
     # A snapshot written before panes carried a tool is a Claude-only one.
     [ -n "$tool" ] || tool="claude"
     idfallback="resuming by name instead"
@@ -1176,6 +1230,12 @@ restore_one_window() {
       fi
       if [ -n "$id" ]; then
         launch="claude --resume $(printf '%q' "$id")"
+        # Only an exact resume gets the prompt. A by-name resume opens the
+        # picker, and a prompt there would go to whichever session you pick.
+        if [ "$continue_busy" -eq 1 ] && [ "$status" = "busy" ]; then
+          launch="$launch $(printf '%q' "$CONTINUE_PROMPT")"
+          continued=$((continued + 1))
+        fi
       elif [ -n "$sname" ] || [ -n "$title" ]; then
         # by-name resume opens the /resume picker pre-filtered to this name.
         launch="claude --resume $(quote_resume_arg "${sname:-$title}")"
@@ -1231,6 +1291,7 @@ restore_one_window() {
   if [ "${#pending[@]}" -eq 0 ]; then
     local note=""
     [ "$pickers" -eq 0 ] || note=" ($pickers via the /resume picker)"
+    [ "$continued" -eq 0 ] || note="$note ($continued prompted to continue)"
     echo "  $target: ${#launched[@]} pane(s)$note"
     return 0
   fi
@@ -1240,9 +1301,10 @@ restore_one_window() {
 }
 
 cmd_restore() {
-  local only_session="" at="" flag_value
+  local only_session="" at="" flag_value continue_busy=0
   while [ $# -gt 0 ]; do
     case "$1" in
+      --continue-busy) continue_busy=1 ;;
       --at|--session)
         [ $# -ge 2 ] || die "$1 requires a value"
         case "$2" in
@@ -1264,6 +1326,10 @@ cmd_restore() {
   if [ -n "$at" ] && ! printf '%s' "$at" | grep -qE '^[0-9]{8}-[0-9]{6}$'; then
     die "--at expects a YYYYMMDD-HHMMSS generation timestamp, got '$at' — try: tmux-agent-panes list"
   fi
+  # A save that changes only a status writes no generation, so a generation
+  # keeps the statuses from when it was written, which can be days old.
+  [ -z "$at" ] || [ "$continue_busy" -eq 0 ] \
+    || die "--continue-busy cannot be combined with --at: a generation's pane statuses can be days old"
   local file="$SNAP_DIR/$STATE_NAME.json"
   [ -z "$at" ] || file="$SNAP_DIR/$STATE_NAME.$at.json"
   [ -f "$file" ] || die "no snapshot${at:+ at generation $at} ($file) — nothing has been saved yet"
@@ -1315,7 +1381,8 @@ for sess in d.get("sessions", []):
         # before codex panes existed is Claude-only.
         rows = ["\x1f".join([(p.get(k) or "").replace("\x1f", " ")
                              for k in ("session_id", "name", "cwd", "repo", "title")]
-                            + [(p.get("tool") or "claude").replace("\x1f", " ")]) for p in keep]
+                            + [(p.get("tool") or "claude").replace("\x1f", " "),
+                               (p.get("status") or "").replace("\x1f", " ")]) for p in keep]
         lines.append("\x1e".join([sess["name"], win.get("index", ""), win.get("name", ""),
                                   win.get("layout", ""), *rows]))
 
@@ -1365,7 +1432,7 @@ PY
     fi
     [ -n "$first_sess" ] || first_sess="$sess"
 
-    if restore_one_window "$sess" "$wname" "$layout" "${panes[@]}"; then
+    if restore_one_window "$continue_busy" "$sess" "$wname" "$layout" "${panes[@]}"; then
       built=$((built + 1))
     else
       failed=$((failed + 1))
@@ -1494,6 +1561,11 @@ def tree(sessions, common):
                 # thing you cannot read off the name or the id.
                 if (p.get("tool") or "claude") != "claude":
                     tag = f"  [{p['tool']}]" + tag
+                # Panes saved as busy. restore --continue-busy prompts the busy
+                # panes of the current snapshot only, because it refuses --at,
+                # and skips one that resumes by name through the picker.
+                if p.get("status") == "busy":
+                    tag += "  (busy)"
                 print(f"{pad}{'└─' if plast else '├─'} {sid:8}  "
                       f"{p.get('name') or p.get('title') or ''}{tag}")
                 cwd = p.get("cwd", "")
