@@ -6,9 +6,10 @@
 #   tmux-agent-panes list [--all]          show what is saved
 #   tmux-agent-panes doctor                check that snapshotting is working
 #
-# bin/tmux-claude-panes is a symlink to this script. It is the name every
-# workspace's installed SessionStart hook and running daemon still call, and it
-# keeps working until that workspace re-runs setup.
+# bin/tmux-claude-panes, the old name, is a shim that prints a notice and runs
+# this script. It is the name a workspace's SessionStart hook and running daemon
+# still call until that workspace re-runs setup, and it is deleted after
+# 2026-10-30.
 #
 # restore opts: --session <name>        rebuild just this session
 #               --at <yyyymmdd-HHMMSS>  restore a timestamped generation
@@ -43,9 +44,11 @@
 # KEEP_GENERATIONS.
 # A save is SKIPPED when every agent pane holds a fresh, empty session
 # (no transcript with a user message yet — fresh sessions get an
-# auto-generated registry name, so the name is no emptiness signal). This
-# stops the auto-started claude after a workspace reboot from clobbering the
-# pre-crash snapshot before you can restore it.
+# auto-generated registry name, so the name is no emptiness signal) or a
+# session it cannot identify. This stops the auto-started claude after a
+# workspace reboot from clobbering the pre-crash snapshot before you can
+# restore it. A claude that started a second or two ago has not written its
+# registry entry yet, so it reads as unidentified rather than as empty.
 #
 # A save that finds NO agent panes is IGNORED, on every server: it leaves the
 # snapshot exactly as it was. That zero almost always means the panes have not
@@ -386,6 +389,8 @@ session_info_for_pid() {
   local pid="$1" f="$REGISTRY_DIR/$1.json" start
   [ -f "$f" ] || return 1
   start="$(proc_start_of "$pid")"
+  # No start time means no such process: the registry file outlived it.
+  [ -n "$start" ] || return 1
   "$PY_BIN" - "$f" "$pid" "$start" "$UNAME" <<'PY'
 import json, sys
 f, pid, start, uname = sys.argv[1:5]
@@ -911,7 +916,7 @@ for session in state.get("sessions", []):
 PY
 )"
 
-  local rows="" total=0 unresolved=0 substantive=0 isolated=0
+  local rows="" total=0 unresolved=0 unidentified=0 substantive=0 isolated=0
   local sess widx wname pane_id pane_pid pane_path pane_title agent cpid tool uuid sname scwd sstatus info active lcwd lcwd_rc live_cwd srepo
   while IFS=$'\t' read -r sess widx wname pane_id pane_pid pane_path pane_title; do
     [ -n "$pane_pid" ] || continue
@@ -991,9 +996,17 @@ PY
         echo "  warn: pane $pane_id ('$pane_title') has no recoverable session id or name — restore will use its pane title as a /resume filter (or open fresh)" >&2
       fi
     fi
+    # A pane whose session id would not resolve is recorded, but it does not
+    # count toward `substantive`, so on its own it cannot carry a save past the
+    # fresh-session skip below. A claude that started a second or two ago is
+    # such a pane, because it has not written its registry entry yet, and
+    # counting it would let that one pane, which restore cannot resume, replace
+    # the whole snapshot. An unidentified pane is no evidence that anything is
+    # worth keeping, which is the same call the no-agent-panes skip below makes.
+    # `active` stays 1 because nothing shows the session was never prompted.
     active=0
     if [ -z "$uuid" ]; then
-      substantive=$((substantive + 1)); active=1
+      unidentified=$((unidentified + 1)); active=1
     elif [ "$tool" = "codex" ]; then
       if codex_session_has_activity "$uuid"; then substantive=$((substantive + 1)); active=1; fi
     elif session_has_activity "$uuid"; then
@@ -1022,11 +1035,16 @@ PY
     return 0
   fi
 
-  # Every pane is a brand-new, never-prompted session. That is what a workspace
-  # looks like just after a reboot has auto-started one, and recording it would
-  # replace the snapshot you are about to restore from.
+  # Every pane is a brand-new, never-prompted session or one this save could not
+  # identify. That is what a workspace looks like just after a reboot has
+  # auto-started one, and recording it would replace the snapshot you are about
+  # to restore from.
   if [ "$total" -gt 0 ] && [ "$substantive" -eq 0 ]; then
-    echo "skip: all $total agent pane(s) are fresh, empty sessions — leaving the snapshot untouched"
+    if [ "$unidentified" -gt 0 ]; then
+      echo "skip: $unidentified of $total agent pane(s) could not be identified, and none holds a prompted session — leaving the snapshot untouched"
+    else
+      echo "skip: all $total agent pane(s) are fresh, empty sessions — leaving the snapshot untouched"
+    fi
     return 0
   fi
 
@@ -1647,15 +1665,18 @@ cmd_doctor() {
   # worktree while PATH points at the main checkout resolves to a different
   # path but the same script, which is routine and not worth a warning.
   # Both names are checked, because the old one is what a hook installed before
-  # the rename still runs, and a stale copy under it shadows the same way.
-  local name onpath
+  # the rename still runs, and a stale copy under it shadows the same way. The
+  # old name is a shim, so it is compared with the shim beside this script.
+  local name onpath want
   for name in tmux-agent-panes tmux-claude-panes; do
+    want="$self"
+    [ "$name" = tmux-agent-panes ] || want="$(dirname "$self")/$name"
     onpath="$(type -P "$name" 2>/dev/null || true)"
     if [ -z "$onpath" ]; then
       say_info "$name is not on PATH (running by explicit path is fine)"
-    elif [ "$onpath" -ef "$self" ] 2>/dev/null; then
-      say_ok "PATH resolves $name to this same script"
-    elif cmp -s "$onpath" "$self" 2>/dev/null; then
+    elif [ "$onpath" -ef "$want" ] 2>/dev/null; then
+      say_ok "PATH resolves $name to this checkout's copy"
+    elif cmp -s "$onpath" "$want" 2>/dev/null; then
       say_info "PATH resolves $name to an identical copy at $onpath"
     else
       say_warn "PATH resolves $name to a copy with DIFFERENT content: $onpath"
@@ -1672,10 +1693,16 @@ cmd_doctor() {
            "$PWD/.claude/settings.json" \
            "$HOME/.claude/settings.local.json"; do
     [ -f "$s" ] || continue
-    # Either name counts: a workspace set up before the rename still has a hook
-    # calling the tmux-claude-panes symlink, and that hook works.
-    if grep -qE 'tmux-agent-panes|tmux-claude-panes' "$s" 2>/dev/null; then
+    # Either name counts as installed: a workspace set up before the rename still
+    # has a hook calling the tmux-claude-panes shim, and that hook works. It is a
+    # warning, though, because the shim is deleted after 2026-10-30, and from then
+    # on the hook's `[ -x "$f" ]` test skips the save without an error. Re-running
+    # workspace setup rewrites the hook to the new name.
+    if grep -q 'tmux-agent-panes' "$s" 2>/dev/null; then
       hook_found=1; say_ok "save hook installed in ${s/#$HOME/\~}"
+    elif grep -q 'tmux-claude-panes' "$s" 2>/dev/null; then
+      hook_found=1
+      say_warn "save hook in ${s/#$HOME/\~} still calls tmux-claude-panes, which is deleted after 2026-10-30 — re-run workspace setup"
     fi
   done
   [ "$hook_found" -eq 1 ] || say_info "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
@@ -1752,8 +1779,10 @@ cmd_doctor() {
     say_info "no snapshot directory yet ($SNAP_DIR) — nothing has been saved"
   else
     # Live sessions are resolved through session_info_for_pid rather than a bare
-    # /proc check, so a registry file left behind by a dead process whose PID was
-    # reused is not counted as live — the same guard `save` already relies on.
+    # /proc check, so a registry file left behind by a process that has exited,
+    # whether or not its PID was since reused, is not counted as live — the same
+    # guard `save` already relies on. A workspace restart leaves one such file
+    # for every Claude that was running.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
     local live_in_tmux="" live_outside="" rf pid info sid name cxpid cxinfo
