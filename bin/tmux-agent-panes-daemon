@@ -26,11 +26,10 @@
 # the hook turned out to have. The cost is latency: a closed pane is recorded
 # within one interval rather than within seconds.
 #
-# One instance, guarded by a pidfile. The sleep runs in the background and the
-# loop `wait`s on it, so a stop is answered promptly rather than after the rest
-# of an interval.
-# The pidfile's identity check reads
-# `ps` rather than /proc, for the portability reason pid_is_daemon explains.
+# One instance, guarded by a pidfile whose identity is checked with `ps`
+# rather than /proc, for the portability reason pid_is_daemon explains. The
+# sleep runs in the background and the loop `wait`s on it, so a stop is
+# answered promptly rather than after the rest of an interval.
 
 set -uo pipefail
 
@@ -61,11 +60,10 @@ PIDFILE="${HOME}/.local/share/tmux-claude-panes/daemon.pid"
 LOGFILE="${HOME}/.local/share/tmux-claude-panes/daemon.log"
 OPTOUT_MARKER="${HOME}/.claude/no-tmux-claude-panes"
 
-# Resolved once so the daemon keeps working if the checkout moves underneath it.
-TOOL=""
-for d in "$HOME/src/tmux-agent-panes"; do
-  if [ -x "$d/bin/tmux-agent-panes" ]; then TOOL="$d/bin/tmux-agent-panes"; break; fi
-done
+# Resolved once, at start: the copy beside this script, or else whichever one is
+# on PATH.
+TOOL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tmux-agent-panes"
+[ -x "$TOOL" ] || TOOL="$(command -v tmux-agent-panes 2>/dev/null || true)"
 
 # `timeout` is GNU coreutils. macOS ships neither, and installs it as `gtimeout`
 # when someone adds coreutils by hand. Resolved once here rather than assumed at
@@ -165,7 +163,7 @@ TMUX_SERVER_SEEN=""
 # used to loop windows and call `save <name>` per window, because a snapshot was
 # one file per window; now there is a single snapshot and `save` takes no name.
 run_cycle() {
-  [ -n "$TOOL" ] || { log "no tmux-claude-panes on this machine — nothing to do"; return 0; }
+  [ -n "$TOOL" ] || { log "no tmux-agent-panes found beside this script or on PATH — nothing to do"; return 0; }
   command -v tmux >/dev/null 2>&1 || { log "tmux is not on PATH — nothing to snapshot"; return 0; }
   if [ -e "$OPTOUT_MARKER" ]; then
     log "opted out ($OPTOUT_MARKER present) — skipping"
@@ -255,7 +253,7 @@ start_daemon() {
     return 0
   fi
   if [ -z "$TOOL" ]; then
-    echo "No tmux-claude-panes checkout found — not starting."
+    echo "No tmux-agent-panes found beside this script or on PATH — not starting."
     return 0
   fi
   # Same shape as the two declines above: a machine without a bounded-run

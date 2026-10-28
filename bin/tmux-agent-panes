@@ -6,11 +6,6 @@
 #   tmux-agent-panes list [--all]          show what is saved
 #   tmux-agent-panes doctor                check that snapshotting is working
 #
-# bin/tmux-claude-panes, the old name, is a shim that prints a notice and runs
-# this script. It is the name a workspace's SessionStart hook and running daemon
-# still call until that workspace re-runs setup, and it is deleted after
-# 2026-10-30.
-#
 # restore opts: --session <name>        rebuild just this session
 #               --at <yyyymmdd-HHMMSS>  restore a timestamped generation
 #               --continue-busy         prompt the sessions saved mid-task to continue
@@ -63,8 +58,8 @@
 # replaces them. An older state stays reachable either way, because
 # `list --all` shows the generations and `restore --at` puts one back.
 #
-# A pane running claude against a private CLAUDE_CONFIG_DIR — one way to keep a session
-# isolated from your everyday one — is never snapshotted. Its transcript
+# A pane running claude against a private CLAUDE_CONFIG_DIR — one way to keep a
+# session isolated from your everyday one — is never snapshotted. Its transcript
 # lives outside the directory this tool reads, so a restore could only relaunch
 # it as an ordinary claude, in the directory the isolated work was happening in.
 #
@@ -293,8 +288,8 @@ pid_in_tmux() {
 # is one way to keep a session isolated from your everyday one. That
 # session's transcript and registry entry live under its own CLAUDE_CONFIG_DIR,
 # so this tool — which reads only the default one — cannot resolve its id and
-# would restore the pane as an ordinary `claude`, on the engineer's personal
-# subscription, in the directory the isolated work was happening in. Skipping
+# would restore the pane as an ordinary `claude`, under the default config and
+# its account, in the directory the isolated work was happening in. Skipping
 # the pane is the conservative half of that trade: one that does not come back
 # beats one that comes back on the wrong key.
 #
@@ -1659,64 +1654,54 @@ cmd_doctor() {
   if command -v tmux >/dev/null 2>&1; then say_ok "tmux present"
   else say_warn "tmux missing"; fi
 
-  # 2. Shadowing. Another copy earlier on PATH is silent and was a real problem
-  # while this tool lived in a personal dotfiles repo as well as here.
+  # 2. Shadowing. Another copy earlier on PATH is silent, and was a real problem
+  # while this tool lived in two places at once.
   # Only a copy whose CONTENT differs is a problem. Running this from a git
   # worktree while PATH points at the main checkout resolves to a different
   # path but the same script, which is routine and not worth a warning.
-  # Both names are checked, because the old one is what a hook installed before
-  # the rename still runs, and a stale copy under it shadows the same way. The
-  # old name is a shim, so it is compared with the shim beside this script.
-  local name onpath want
-  for name in tmux-agent-panes tmux-claude-panes; do
-    want="$self"
-    [ "$name" = tmux-agent-panes ] || want="$(dirname "$self")/$name"
-    onpath="$(type -P "$name" 2>/dev/null || true)"
-    if [ -z "$onpath" ]; then
-      say_info "$name is not on PATH (running by explicit path is fine)"
-    elif [ "$onpath" -ef "$want" ] 2>/dev/null; then
-      say_ok "PATH resolves $name to this checkout's copy"
-    elif cmp -s "$onpath" "$want" 2>/dev/null; then
-      say_info "PATH resolves $name to an identical copy at $onpath"
-    else
-      say_warn "PATH resolves $name to a copy with DIFFERENT content: $onpath"
-      say_info "  that one, not this, is what your shell runs"
-      say_info "  (the hook is unaffected — it resolves its own copy from the checkout"
-      say_info "   roots in the settings template, never from PATH)"
-    fi
-  done
+  local onpath
+  onpath="$(type -P tmux-agent-panes 2>/dev/null || true)"
+  if [ -z "$onpath" ]; then
+    say_info "tmux-agent-panes is not on PATH (running by explicit path is fine)"
+  elif [ "$onpath" -ef "$self" ] 2>/dev/null; then
+    say_ok "PATH resolves tmux-agent-panes to this same script"
+  elif cmp -s "$onpath" "$self" 2>/dev/null; then
+    say_info "PATH resolves tmux-agent-panes to an identical copy at $onpath"
+  else
+    say_warn "PATH resolves tmux-agent-panes to a copy with DIFFERENT content: $onpath"
+    say_info "  that one, not this, is what your shell runs"
+    say_info "  (a hook that calls this script by its full path is unaffected)"
+  fi
 
-  # 3. Is the save hook wired up at all? Checked across the settings files that
-  # can carry it, since the shared one and a personal one live in different places.
+  # 3. Is the save hook wired up at all? Checked in the user settings file and
+  # in the settings of the project you run doctor from, the two places a
+  # SessionStart hook usually lives. A hook in some other project's settings
+  # only fires there, and is not looked for.
   local hook_found=0 s
-  for s in "$HOME/.claude/settings.json" "$PWD/.claude/settings.local.json" \
-           "$PWD/.claude/settings.json" \
-           "$HOME/.claude/settings.local.json"; do
+  for s in "$HOME/.claude/settings.json" "$PWD/.claude/settings.json" \
+           "$PWD/.claude/settings.local.json"; do
     [ -f "$s" ] || continue
-    # Either name counts as installed: a workspace set up before the rename still
-    # has a hook calling the tmux-claude-panes shim, and that hook works. It is a
-    # warning, though, because the shim is deleted after 2026-10-30, and from then
-    # on the hook's `[ -x "$f" ]` test skips the save without an error. Re-running
-    # workspace setup rewrites the hook to the new name.
     if grep -q 'tmux-agent-panes' "$s" 2>/dev/null; then
       hook_found=1; say_ok "save hook installed in ${s/#$HOME/\~}"
-    elif grep -q 'tmux-claude-panes' "$s" 2>/dev/null; then
-      hook_found=1
-      say_warn "save hook in ${s/#$HOME/\~} still calls tmux-claude-panes, which is deleted after 2026-10-30 — re-run workspace setup"
     fi
   done
   [ "$hook_found" -eq 1 ] || say_info "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
 
-  # Codex has a save trigger of its own, in the hook script the Codex
-  # config installs — usually a symlink into the checkout, which grep follows.
-  # Only asked about on a machine that has Codex at all.
-  local codex_home="${CODEX_HOME:-$HOME/.codex}" codex_hook
+  # Codex has a save trigger of its own, a SessionStart entry in its hooks.json.
+  # That entry can run `save` directly or call a script that does, so the
+  # scripts under hooks/ are searched too, following symlinks. Only asked about
+  # on a machine that has Codex at all.
+  local codex_home="${CODEX_HOME:-$HOME/.codex}" codex_hook=""
   if [ -d "$codex_home" ]; then
-    codex_hook="$codex_home/hooks/tmux-agent-panes-save.sh"
-    if [ -f "$codex_hook" ] && grep -q 'tmux-agent-panes' "$codex_hook" 2>/dev/null; then
+    if grep -q 'tmux-agent-panes' "$codex_home/hooks.json" 2>/dev/null; then
+      codex_hook="$codex_home/hooks.json"
+    elif [ -d "$codex_home/hooks" ]; then
+      codex_hook="$(grep -R -l 'tmux-agent-panes' "$codex_home/hooks" 2>/dev/null | head -1 || true)"
+    fi
+    if [ -n "$codex_hook" ]; then
       say_ok "Codex save trigger installed in ${codex_hook/#$HOME/\~}"
     else
-      say_warn "Codex SessionStart save trigger not installed (${codex_hook/#$HOME/\~}) — a codex pane is then snapshotted only by the timer"
+      say_warn "Codex SessionStart save trigger not installed (${codex_home/#$HOME/\~}/hooks.json) — a codex pane is then snapshotted only by the timer"
     fi
   fi
 
@@ -1735,9 +1720,8 @@ cmd_doctor() {
   fi
   case "$daemon_args" in *tmux-agent-panes-daemon\ _run*) : ;; *) daemon_pid="" ;; esac
   # A live process with the right argv is still not a working timer. The
-  # workspace pod shares its PID namespace across containers while giving each
-  # its own /tmp, so a daemon started in a sidecar
-  # answers `kill -0` and `ps` from here while
+  # Kubernetes pod shares its PID namespace across containers while giving each
+  # its own /tmp, so a daemon started in a sidecar answers `kill -0` and `ps` from here while
   # being unable to reach the tmux server this container runs. One of those
   # snapshotted nothing for days under an `ok timer running` from this very
   # check. Mount namespaces tell the two apart. An unreadable link has to read as
@@ -1750,15 +1734,9 @@ cmd_doctor() {
   fi
   if [ -n "$daemon_pid" ] && [ -n "$ns_self" ] && [ -n "$ns_daemon" ] && [ "$ns_self" != "$ns_daemon" ]; then
     say_warn "timer running (pid $daemon_pid) in ANOTHER container — it cannot reach this container's tmux server, so nothing is being snapshotted on a timer"
-    # Resolved against the checkout roots rather than printed repo-relative: doctor
-    # runs from wherever the engineer is standing, and the daemon is not on PATH, so
-    # a relative path is exactly what a confused reader cannot use. Same root list
-    # the daemon uses to resolve its own tool; the bare path is the last resort.
-    local daemon_cmd="bin/tmux-agent-panes-daemon"
-    local d
-    for d in "$HOME/src/tmux-agent-panes"; do
-      if [ -x "$d/$daemon_cmd" ]; then daemon_cmd="$d/$daemon_cmd"; break; fi
-    done
+    # An absolute path rather than a bare name: doctor runs from wherever you
+    # are standing, and the daemon need not be on PATH. It sits beside this script.
+    local daemon_cmd; daemon_cmd="$(dirname "$self")/tmux-agent-panes-daemon"
     printf '          replace it: %s start\n' "$daemon_cmd"
   elif [ -n "$daemon_pid" ]; then
     say_ok "timer running (pid $daemon_pid) — a closed pane is recorded within its interval"

@@ -1,0 +1,139 @@
+# tmux-agent-panes
+
+Snapshot every [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) and [Codex CLI](https://github.com/openai/codex) pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.
+
+Rebuilding a window of agent panes by hand means splitting each pane, remembering which session belonged where, and finding that session in the `/resume` picker. `tmux-agent-panes` does that for you.
+
+```
+tmux-agent-panes save                # snapshot the whole tmux state
+tmux-agent-panes list [--all]        # what is saved, and its generations
+tmux-agent-panes restore             # put it all back
+tmux-agent-panes doctor              # check that snapshotting is working
+```
+
+## Requirements
+
+- bash (3.2 or later, so the macOS system bash works), tmux, and `python3` on `PATH`
+- Linux or macOS
+- For the timer: `timeout` (GNU coreutils) or `gtimeout`
+
+## Install
+
+Clone this repository and put its `bin/` on your `PATH`:
+
+```bash
+git clone https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
+export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell profile
+```
+
+Snapshots then stay current in two ways: a save hook when a session starts, and a timer that notices panes you close.
+
+### Save when a Claude Code session starts
+
+Add a `SessionStart` hook to `~/.claude/settings.json`, using the full path to your clone:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -n \"$TMUX\" ] || exit 0; [ -e \"$HOME/.claude/no-tmux-claude-panes\" ] && exit 0; \"$HOME/src/tmux-agent-panes/bin/tmux-agent-panes\" save >/dev/null 2>&1; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Two details of that hook matter:
+
+- **It has no `matcher`.** An omitted matcher fires on every kind of session start, including `/clear`. Clearing mints a new session id mid-process, so a hook limited to `"startup"` would leave the snapshot pointing at a session that no longer exists.
+- **It calls the tool and then exits 0**, rather than `exec`-ing it. `save` exits non-zero for ordinary reasons, such as a window with no agent pane in it, and the hook should never fail a session start. The cost is that a broken save has no symptom, which is what `doctor` is for.
+
+The hook runs `save` in the foreground, so a save waiting on another save's lock can hold it for up to its timeout.
+
+### Save when a Codex session starts
+
+Codex reads hooks from `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), in the same shape. Run the save in the background there, because Codex reads a hook's output until the hook's stdout closes:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -n \"$TMUX\" ] || exit 0; [ -e \"$HOME/.claude/no-tmux-claude-panes\" ] && exit 0; ( \"$HOME/src/tmux-agent-panes/bin/tmux-agent-panes\" save >/dev/null 2>&1 </dev/null & ); exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### Start the timer
+
+A session-start hook can't see a pane go away, so on its own it would leave a closed pane in the snapshot until another session started. `bin/tmux-agent-panes-daemon` re-saves the whole tmux state every 5 minutes:
+
+```bash
+tmux-agent-panes-daemon start      # also: stop, status, restart
+```
+
+Start it from wherever your machine runs things at login, such as a shell profile. One instance runs at a time, guarded by a pidfile at `~/.local/share/tmux-claude-panes/daemon.pid`, and it logs to `daemon.log` beside it. Set `TMUX_CLAUDE_PANES_SYNC_INTERVAL` to change the interval, in whole seconds.
+
+**The timer has to run in the same container as the tmux server.** It reaches tmux through a socket under `/tmp`. A Kubernetes pod gives each container its own `/tmp` while sharing the home volume and the PID namespace, so a daemon started in a sidecar looks alive to `ps` but can never see the server. `start` replaces a daemon it finds in another container, and `status` and `doctor` report the mismatch.
+
+A tmux `window-layout-changed` hook was tried first, because it fires the moment a pane closes. It was withdrawn: a save per layout change is triggered by the thing it reacts to, so a burst of window activity started an unbounded number of concurrent saves, enough to exhaust a container's memory. A timer is one process, at a rate that doesn't depend on what tmux is doing. The cost is that a closed pane is recorded within one interval rather than within seconds.
+
+### Turn it off
+
+`touch ~/.claude/no-tmux-claude-panes`. The hooks above and the timer all check for that file first.
+
+## How it works
+
+**One snapshot describes the whole state:** every tmux session that holds agent panes, its windows, and the panes in them. `save` replaces it and `restore` puts it back, so the two are inverses, and a window you closed is absent from the next snapshot. `restore` behaves the same in tmux or out. Outside tmux it attaches afterwards. Inside it doesn't, because tmux refuses a nested attach, so you end up with one extra pane, the one you ran it from.
+
+Narrow a restore with `--session <name>` for one session, or `--at <timestamp>` for an older generation.
+
+**A session that is already running is never resumed twice.** `restore` compares by session id against every agent session live in a tmux pane and subtracts them first, because two `claude --resume` on one id means two processes writing one transcript. A window whose panes are all live is skipped.
+
+**A partly-live window gets its missing panes in a new window, not beside the survivors.** This rough edge is deliberate. Two situations look the same: a pane whose agent failed to launch, which you'd want back beside the others, and a pane you closed in the last few minutes before the snapshot caught up, which you don't want back at all. Nothing tells them apart, so a new window is the option that stays visible and is easy to undo either way.
+
+**How a pane is matched to a session.** `save` walks each pane's process tree, breadth first, to the shallowest process named exactly `claude` or `codex`, so a Claude pane that runs `codex exec` underneath still counts as Claude.
+
+- For Claude, `save` reads that process's entry in `~/.claude/sessions/<pid>.json`, which holds the session id it is using now. That's why `/clear` doesn't confuse it.
+- Codex keeps no session registry, so `save` reads the rollout transcript the `codex` process holds open, under `~/.codex/sessions/YYYY/MM/DD/`. The session id comes from its `session_meta` line, so a Codex session with sub-agents comes back as the parent session. `restore` runs `codex resume <uuid>`, or a bare `codex` when the rollout no longer exists.
+
+**Which directory a pane comes back in.** The registry says where a session is now, and a session can move, for example into a git worktree with `EnterWorktree`. So `save` records where the session was launched, from the first entry of its transcript. Launch from a main checkout and enter a worktree per session, and the pane comes back in the checkout. Launch inside a worktree, and it comes back there. `save` also records the checkout each directory belongs to, so a pane whose directory has since been deleted opens in that checkout and says so.
+
+One case the rule doesn't reach: a session cleared after it moved starts a fresh transcript whose first entry already names the worktree, so that pane is restored in the worktree.
+
+**Generations.** Every content change except a pane's status also writes a timestamped copy beside the snapshot. They are the undo for a `save` you didn't want: `list --all` prints each one, and `restore --at <timestamp>` rebuilds from one. The newest 30 are kept. The cap is a count rather than an age on purpose, because an age cutoff deletes old generations exactly when you have few, after time away from the machine.
+
+**A save just after a restart leaves the snapshot alone.** A save is skipped when every agent pane holds a fresh, empty session, or a session it can't identify yet, and a save that finds no agent panes at all is ignored. Those are what a reboot looks like before you have restored: a shell plugin or terminal profile starts tmux, and maybe an empty `claude`, and recording that would replace the snapshot you were about to restore from. The trade-off is that the snapshot never shrinks to empty. To clear it on purpose, delete `~/.claude/tmux-snapshots/state.json`. The generations beside it stay.
+
+**`--continue-busy` prompts the sessions that were mid-task.** `save` records each Claude pane's status: `busy`, `idle`, `waiting` or `shell`. `restore --continue-busy` resumes a pane saved as `busy` with a first message that says the machine restarted, and asks the session to check files, git, and anything outside the machine before it redoes a step. It's off by default, because a restart can land in the middle of a tool call, and a session can still repeat a step with effects outside the machine. A save whose only change is a status writes no generation, so `--continue-busy` can't be combined with `--at`.
+
+**Restore tells you when a pane didn't come up.** Each pane is rebuilt by typing its launch command into a fresh shell, so anything in your shell config that intercepts `claude` or `codex` can refuse the launch. `restore` waits a few seconds, reports `restored N of M pane(s)`, and names the panes with no agent process. A session id with no transcript falls back to the `/resume` picker instead of an error.
+
+**A pane running claude with a private `CLAUDE_CONFIG_DIR` is not snapshotted, on Linux.** Its transcript and registry entry live outside the directories this tool reads, so a restore could only relaunch it as an ordinary `claude`. The check reads the process environment from `/proc`, so it doesn't apply on macOS, where such a pane is snapshotted like any other.
+
+## When something looks wrong
+
+Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has no symptom until a restore comes back empty. `doctor` reports whether the hooks are installed, whether the timer is running where it can reach tmux, whether every live agent session appears in the snapshot, how many generations have accumulated, whether a dead save left a lock behind, and whether a different copy of the script earlier on your `PATH` is what your shell runs.
+
+Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they record session ids, directories and conversation titles. They are machine-local on purpose: a session id only resolves against that machine's transcripts.
+
+The tool depends on Claude Code and Codex internals that are not a public contract: the `~/.claude/sessions/<pid>.json` registry, the `~/.claude/projects/*/<uuid>.jsonl` transcript layout, and the Codex rollout files. A release of either can change them. `doctor` reporting that no live session appears in the snapshot is what that breakage looks like from outside.
+
+## License
+
+[MIT](LICENSE)
