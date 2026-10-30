@@ -1915,7 +1915,16 @@ PY
       say_ok "no leftover lock directories"
     else
       say_warn "$locks leftover lock dir(s) — a save died holding one; the next save reclaims after ${LOCK_STALE_SECONDS}s"
-      find "$SNAP_DIR" -maxdepth 1 -name '*.lock' -type d -printf '          %f (age %Ts)\n' 2>/dev/null | head -3
+      # A loop rather than `find -printf`, which BSD find lacks, and with no
+      # pipe into `head`: under pipefail either one ends doctor here.
+      local lk lk_age shown=0
+      for lk in "$SNAP_DIR"/*.lock; do
+        [ -d "$lk" ] || continue
+        [ "$shown" -lt 3 ] || break
+        lk_age="$(age_seconds "$lk")"
+        printf '          %s (age %ss)\n' "${lk##*/}" "${lk_age:-?}"
+        shown=$((shown + 1))
+      done
     fi
   fi
 
