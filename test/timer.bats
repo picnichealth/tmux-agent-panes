@@ -17,7 +17,9 @@ teardown() { cleanup; }
   [ "$status" -eq 0 ]
   tx kill-pane -t "work:pair.1"
   wait_until 15 bash -c "[ \"\$(grep -c '\"session_id\"' '$(snapshot)')\" -eq 1 ]"
-  assert_contains "$(daemon_log)" "saved 1 pane(s)"
+  # The timer logs a save's outcome after the save returns, so the snapshot
+  # can change a moment before the log line appears.
+  wait_until 10 log_has "saved 1 pane(s)"
 }
 
 @test "a second start leaves the one timer running" {
@@ -81,3 +83,5 @@ teardown() { cleanup; }
 
 timers_running() { pgrep -f "$DAEMON _run" | wc -l | tr -d ' '; }
 no_timer_running() { [ "$(timers_running)" -eq 0 ]; }
+
+log_has() { daemon_log | grep -qF "$1"; }
