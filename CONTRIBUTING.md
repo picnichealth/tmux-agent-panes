@@ -2,6 +2,8 @@
 
 Issues and pull requests are welcome. For a larger change, open an issue first, so we can agree on the approach before you write it.
 
+Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
+
 ## Before you open a pull request
 
 - **Say in the pull request how you tested the change.** Test in a throwaway tmux server, never against your own: set `TMUX_CLAUDE_PANES_SOCKET` to a server name of your own choosing and `TMUX_CLAUDE_PANES_DIR` to an empty directory, so the tool can't reach your real server or snapshots.
