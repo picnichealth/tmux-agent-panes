@@ -732,8 +732,19 @@ acquire_snapshot_lock() {
       # immediately re-creates it as its own, and the second then removes
       # *that* one and proceeds — putting two savers in the critical section
       # at once, which is the lost update the lock exists to prevent.
-      # `rename` resolves that race, because it succeeds for exactly one
-      # claimant; every other waiter's source path is already gone.
+      # `rename` resolves that race, because when two waiters rename the same
+      # abandoned directory, only one rename succeeds.
+      #
+      # It does not close every race. Between this waiter measuring the age
+      # and renaming, another waiter can claim the abandoned lock and take a
+      # fresh one with `mkdir`. The rename here then moves that fresh lock,
+      # and both saves run at once. The owner stamp keeps the other save's
+      # release from deleting this one's lock, but not the overlap itself.
+      # The race needs two things. A save has to have died holding the lock,
+      # which only a SIGKILL or a crash does, because the EXIT trap releases
+      # the lock on any other exit. Then two waiters have to reach the
+      # abandoned lock within a few milliseconds of each other.
+      #
       # `rm -r`, not `rmdir`: the lock directory holds an owner stamp, so it is
       # not empty.
       if mv "$lock" "$lock.stale.$$" 2>/dev/null; then

@@ -302,7 +302,10 @@ start_daemon() {
 # is atomic on Linux and macOS alike, where flock is not portable. A start holds
 # the lock for about a second, so one still there after a couple of minutes
 # (`-mmin +1` rounds up) was left by a start that was killed, and is claimed by
-# renaming it, as the snapshot lock does.
+# renaming it, as the snapshot lock does. That has the snapshot lock's limit
+# too, described at acquire_snapshot_lock in the tool: a start that renames the
+# lock just after another start re-took it moves the fresh lock, and both
+# starts go ahead.
 STARTLOCK="${PIDFILE}.starting"
 acquire_start_lock() {
   local waited=0
