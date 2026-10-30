@@ -20,8 +20,11 @@ isolate() {
   # function that would run instead of the stub.
   unset BASH_ENV ENV
   unset -f claude codex 2>/dev/null || true
-  unset TMUX_CLAUDE_PANES_DIR TMUX_CLAUDE_SESSIONS_DIR TMUX_CLAUDE_PROJECTS_DIR
-  unset TMUX_CODEX_SESSIONS_DIR CODEX_HOME CLAUDE_CONFIG_DIR TMUX_CLAUDE_PANES_SYNC_INTERVAL
+  # Every one of the tool's own settings, matched by prefix, so neither a
+  # developer's settings nor one added to the tool later changes what a test sees.
+  local var
+  for var in $(compgen -v | grep -E '^TMUX_(CLAUDE|CODEX)_'); do unset "$var"; done
+  unset CODEX_HOME CLAUDE_CONFIG_DIR
   export HOME="$BATS_TEST_TMPDIR/home"
   export XDG_CONFIG_HOME="$HOME/.config"
   # A short path of its own: a unix socket path is limited to about 100
@@ -35,9 +38,11 @@ isolate() {
 
   mkdir -p "$HOME/.claude/sessions" "$HOME/.claude/projects/-fixture" "$HOME/.stub/sleepers"
   # Panes run a shell that reads no rc file, so nothing reorders PATH ahead of
-  # the stubs. Any tmux server started under this HOME reads this config,
-  # including one that `restore` starts.
-  printf 'set -g default-command "bash --norc --noprofile"\n' > "$HOME/.tmux.conf"
+  # the stubs. default-shell is set too, because it runs every command a test
+  # gives a pane, and a system tmux config could otherwise pick a shell that
+  # reads startup files. Any tmux server started under this HOME reads this
+  # config, including one that `restore` starts.
+  printf 'set -g default-shell /bin/bash\nset -g default-command "bash --norc --noprofile"\n' > "$HOME/.tmux.conf"
   # A process named `claude` or `codex` has to be a binary with that file
   # name, because a script's process name is its interpreter's.
   cp "$(command -v sleep)" "$HOME/.stub/sleepers/claude"
@@ -57,13 +62,34 @@ isolate() {
   fi
 }
 
+# A process's command line followed by its environment. macOS spells the
+# environment option -E; its -e selects every process instead.
+command_and_env() {
+  if [ "$(uname)" = Darwin ]; then
+    ps -E -ww -p "$1" -o command= 2>/dev/null
+  else
+    ps eww -p "$1" -o command= 2>/dev/null
+  fi
+}
+
 # Every timer started by this test, found by the HOME in its environment rather
-# than by its path: a real timer could be running from this same checkout.
+# than by its path: a real timer could be running from this same checkout. A
+# timer's forked subshells carry its arguments until they exec, so a process
+# whose parent also matches is one of those, and is left out.
+test_timer_pids() {
+  local all pid ppid
+  all=" $(pgrep -f "tmux-agent-panes-daemon _run" 2>/dev/null | tr '\n' ' ') "
+  for pid in $all; do
+    command_and_env "$pid" | grep -q "HOME=$HOME " || continue
+    ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+    case "$all" in *" $ppid "*) continue ;; esac
+    echo "$pid"
+  done
+}
+
 kill_test_timers() {
   local pid
-  for pid in $(pgrep -f "tmux-agent-panes-daemon _run" 2>/dev/null); do
-    ps eww -p "$pid" -o command= 2>/dev/null | grep -q "HOME=$HOME " && kill "$pid" 2>/dev/null
-  done
+  for pid in $(test_timer_pids); do kill "$pid" 2>/dev/null; done
   return 0
 }
 
@@ -100,6 +126,13 @@ wait_until() {
     [ "$(date +%s)" -lt "$end" ] || return 1
     sleep 0.1
   done
+}
+
+# True once tmux reports the process running in pane $1 as $2. That is the
+# binary named after the CLI, which a stub execs as its last step, and it is
+# what save goes by to identify a pane.
+pane_runs() {
+  [ "$(tx display-message -p -t "$1" '#{pane_current_command}' 2>/dev/null)" = "$2" ]
 }
 
 # A Claude transcript: written before the session starts, as the real CLI's

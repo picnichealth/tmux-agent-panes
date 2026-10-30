@@ -81,7 +81,7 @@ teardown() { cleanup; }
   wait_until 10 no_timer_running
 }
 
-timers_running() { pgrep -f "$DAEMON _run" | wc -l | tr -d ' '; }
+timers_running() { test_timer_pids | wc -l | tr -d ' '; }
 no_timer_running() { [ "$(timers_running)" -eq 0 ]; }
 
 log_has() { daemon_log | grep -qF "$1"; }

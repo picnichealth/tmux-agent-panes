@@ -27,8 +27,7 @@ teardown() { cleanup; }
 
 @test "save skips a state where every agent pane is a fresh, empty session" {
   tx new-window -d -t work -n fresh "claude"
-  wait_until 10 bash -c 'ls "$HOME"/.claude/sessions/*.json >/dev/null 2>&1'
-  sleep 0.5
+  wait_until 10 pane_runs work:fresh claude
 
   run tap save
   [ "$status" -eq 0 ]
@@ -79,7 +78,7 @@ teardown() { cleanup; }
   # the moments after a restart auto-starts claude.
   tx kill-window -t work:kept
   tx new-window -d -t work -n starting "$HOME/.stub/sleepers/claude 900"
-  sleep 0.5
+  wait_until 10 pane_runs work:starting claude
   run tap save
   assert_contains "$output" "skip: 1 of 1 agent pane(s) could not be identified"
   [ "$(file_hash "$(snapshot)")" = "$before" ]
