@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# A stand-in for the Codex CLI, used only by the test suite. Like the real CLI,
+# it holds its session's rollout file open, which is how tmux-agent-panes finds
+# a Codex session:
+#
+#   codex                 a fresh session, with a new rollout and no prompt yet
+#   codex resume <id>     resumes <id>, if its rollout exists
+#
+# Every launch is logged to ~/stub-launches.log as "<cwd> :: codex <arguments>".
+set -u
+[ "${TAP_TEST:-}" = 1 ] || { echo "test stub codex: run only by the test suite" >&2; exit 64; }
+
+printf '%s :: codex %s\n' "$PWD" "$*" >> "$HOME/stub-launches.log"
+sessions="${CODEX_HOME:-$HOME/.codex}/sessions"
+
+if [ "$#" -eq 0 ]; then
+  id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  mkdir -p "$sessions/2026/01/01"
+  rollout="$sessions/2026/01/01/rollout-2026-01-01T00-00-00-$id.jsonl"
+  printf '{"type":"session_meta","payload":{"session_id":"%s","id":"%s","cwd":"%s"}}\n' \
+    "$id" "$id" "$PWD" > "$rollout"
+elif [ "$1" = "resume" ] && [ "$#" -ge 2 ]; then
+  rollout=""
+  for f in "$sessions"/*/*/*/rollout-*-"$2".jsonl; do
+    [ -e "$f" ] && { rollout="$f"; break; }
+  done
+  [ -n "$rollout" ] || { echo "test stub codex: no rollout for $2" >&2; exit 1; }
+else
+  echo "test stub codex: unsupported arguments: $*" >&2
+  exit 2
+fi
+
+exec 3<"$rollout"
+exec "$HOME/.stub/sleepers/codex" 900

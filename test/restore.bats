@@ -1,0 +1,156 @@
+#!/usr/bin/env bats
+# What `restore` rebuilds, and how it reports what it couldn't.
+
+load helpers
+
+setup() { isolate; start_server; }
+teardown() { cleanup; }
+
+# Two prompted sessions side by side in one window, saved.
+save_pair() {
+  A="$(new_uuid)"; B="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  claude_window pair "$A"
+  claude_split pair "$B"
+  tap save >/dev/null
+}
+
+launches() { cat "$HOME/stub-launches.log"; }
+
+@test "restore rebuilds the saved window after the server is gone" {
+  save_pair
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "restored 1 window(s)"
+  assert_contains "$output" "attach with: tmux -L $SOCK attach -t work"
+  [ "$(tx list-panes -t work:pair | wc -l | tr -d ' ')" -eq 2 ]
+  assert_contains "$(launches)" "--resume $A"
+  assert_contains "$(launches)" "--resume $B"
+}
+
+@test "a save after a restore records the same sessions as before" {
+  save_pair
+  before="$(snapshot_panes | sort)"
+  tx kill-server
+  tap restore >/dev/null
+  clear_settling
+
+  run tap save
+  [ "$status" -eq 0 ]
+  [ "$(snapshot_panes | sort)" = "$before" ]
+}
+
+@test "a session that is already running is never resumed twice" {
+  save_pair
+  tx kill-server
+  tap restore >/dev/null
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "already restored — all 2 session(s) in the snapshot are running"
+  [ ! -s "$HOME/stub-launches.log" ]
+  [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
+}
+
+@test "a partly running window gets only its missing pane, in a new window" {
+  save_pair
+  tx kill-server
+  tap restore >/dev/null
+  tx kill-pane -t "work:pair.1"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
+  # Both windows carry the saved name, each with one pane.
+  [ "$(tx list-windows -t work -F '#{window_name} #{window_panes}')" = "$(printf 'pair 1\npair 1')" ]
+}
+
+@test "a session with no transcript is resumed by name" {
+  save_pair
+  name="$(snapshot_panes | awk -v id="$A" '$2 == id {print $3}')"
+  rm "$HOME/.claude/projects/-fixture/$A.jsonl"
+  tx kill-server
+
+  run tap restore
+  assert_contains "$output" "has no transcript for session $A — resuming by name instead"
+  assert_contains "$(launches)" "--resume $name"
+}
+
+@test "a pane whose directory is gone opens in its checkout" {
+  make_checkout
+  A="$(new_uuid)"; write_transcript "$A" "$CHECKOUT"
+  claude_window moved "$A" "$CHECKOUT"
+  tap save >/dev/null
+  python3 - "$(snapshot)" "$BATS_TEST_TMPDIR/never-existed" <<'PY'
+import json, sys
+path, gone = sys.argv[1:3]
+d = json.load(open(path))
+for s in d["sessions"]:
+    for w in s["windows"]:
+        for p in w["panes"]:
+            p["cwd"] = gone
+json.dump(d, open(path, "w"), indent=2)
+PY
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  assert_contains "$output" "is gone — opening in"
+  launched_in="$(sed -n 's/ :: .*//p' "$HOME/stub-launches.log" | head -1)"
+  [ "$(cd "$launched_in" && pwd -P)" = "$(cd "$CHECKOUT" && pwd -P)" ]
+}
+
+@test "restore reports a pane whose agent did not start" {
+  save_pair
+  echo "$B" > "$HOME/stub-fail-ids"
+  tx kill-server
+
+  run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "1 of 2 pane(s) came up; no agent in:"
+  assert_contains "$output" "1 failed"
+}
+
+@test "--continue-busy prompts only the session saved as busy" {
+  A="$(new_uuid)"; B="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  claude_window pair "$A"
+  claude_split pair "$B"
+  set_registry_field "$A" status busy
+  tap save >/dev/null
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore --continue-busy
+  [ "$status" -eq 0 ]
+  busy="$(grep -- "--resume $A" "$HOME/stub-launches.log")"
+  idle="$(grep -- "--resume $B" "$HOME/stub-launches.log")"
+  assert_contains "$busy" "--resume $A The workspace restarted"
+  [ "${idle##* :: }" = "--resume $B" ]
+}
+
+@test "--continue-busy cannot be combined with --at" {
+  run tap restore --at 20260101-000000 --continue-busy
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "--continue-busy cannot be combined with --at"
+}
+
+@test "restore --at rebuilds an older generation" {
+  save_pair
+  first="$(ls "$(SNAPSHOT_DIR)" | grep '\.[0-9]\{8\}-[0-9]\{6\}\.json$' | head -1 | sed 's/^state\.//; s/\.json$//')"
+  tx kill-pane -t "work:pair.1"
+  sleep 1
+  tap save >/dev/null
+  [ "$(snapshot_panes | wc -l | tr -d ' ')" -eq 1 ]
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore --at "$first"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 2 ]
+}

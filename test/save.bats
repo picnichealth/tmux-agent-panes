@@ -1,0 +1,155 @@
+#!/usr/bin/env bats
+# What `save` records, and when it leaves the snapshot alone.
+
+load helpers
+
+setup() { isolate; start_server; }
+teardown() { cleanup; }
+
+@test "save records each prompted Claude pane with its session id and name" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window pair "$a"
+  claude_split pair "$b"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "saved 2 pane(s) in 1 window(s)"
+  panes="$(snapshot_panes)"
+  assert_contains "$panes" "claude $a"
+  assert_contains "$panes" "claude $b"
+
+  run tap list
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "${a:0:8}"
+  assert_contains "$output" "${b:0:8}"
+}
+
+@test "save skips a state where every agent pane is a fresh, empty session" {
+  tx new-window -d -t work -n fresh "claude"
+  wait_until 10 bash -c 'ls "$HOME"/.claude/sessions/*.json >/dev/null 2>&1'
+  sleep 0.5
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "skip: all 1 agent pane(s) are fresh, empty sessions"
+  [ ! -e "$(snapshot)" ]
+}
+
+@test "closing a pane is recorded by the next save" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window pair "$a"
+  claude_split pair "$b"
+  tap save
+  [ "$(snapshot_panes | wc -l | tr -d ' ')" -eq 2 ]
+
+  tx kill-pane -t "work:pair.1"
+  run tap save
+  [ "$status" -eq 0 ]
+  [ "$(snapshot_panes | wc -l | tr -d ' ')" -eq 1 ]
+}
+
+@test "a save that finds no agent panes leaves the snapshot alone" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window kept "$a"
+  tap save
+  before="$(file_hash "$(snapshot)")"
+
+  tx kill-window -t work:kept
+  run tap save
+  assert_contains "$output" "skip: no agent panes — leaving the snapshot untouched"
+  [ "$(file_hash "$(snapshot)")" = "$before" ]
+
+  # The reboot case: a fresh server that never held the pane.
+  tx kill-server
+  start_server
+  run tap save
+  assert_contains "$output" "skip: no agent panes — leaving the snapshot untouched"
+  [ "$(file_hash "$(snapshot)")" = "$before" ]
+}
+
+@test "a save that cannot identify any pane leaves the snapshot alone" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window kept "$a"
+  tap save
+  before="$(file_hash "$(snapshot)")"
+
+  # A process named claude with no registry entry: what a pane looks like in
+  # the moments after a restart auto-starts claude.
+  tx kill-window -t work:kept
+  tx new-window -d -t work -n starting "$HOME/.stub/sleepers/claude 900"
+  sleep 0.5
+  run tap save
+  assert_contains "$output" "skip: 1 of 1 agent pane(s) could not be identified"
+  [ "$(file_hash "$(snapshot)")" = "$before" ]
+}
+
+@test "a pane is saved in the directory its session was launched in" {
+  make_checkout
+  a="$(new_uuid)"
+  # Launched in the checkout, then moved into a worktree.
+  write_transcript "$a" "$CHECKOUT" prompted "$WORKTREE"
+  claude_window moved "$a" "$WORKTREE"
+  set_registry_field "$a" cwd "$WORKTREE"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" "$CHECKOUT" <<'PY'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+p = d["sessions"][0]["windows"][0]["panes"][0]
+want = os.path.realpath(sys.argv[2])
+assert os.path.realpath(p["cwd"]) == want, p
+assert os.path.realpath(p["repo"]) == want, p
+PY
+}
+
+@test "retention keeps the newest 30 generations" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window gen "$a"
+  for i in $(seq 1 35); do
+    tx select-pane -t work:gen -T "title-$i"
+    tap save >/dev/null
+  done
+  [ "$(generation_count)" -eq 30 ]
+}
+
+@test "a save whose only change is a pane's status writes no generation" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window status "$a"
+  tap save
+  before="$(generation_count)"
+
+  set_registry_field "$a" status busy
+  run tap save
+  [ "$status" -eq 0 ]
+  [ "$(generation_count)" -eq "$before" ]
+  assert_contains "$(snapshot_panes)" " busy"
+}
+
+@test "list prints the current tree, and --all prints every generation" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window listed "$a"
+  tap save
+  tx select-pane -t work:listed -T renamed
+  tap save
+
+  run tap list
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "work"
+  assert_contains "$output" "generation"
+  run tap list --all
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | grep -c '^generation ')" -eq 2 ]
+}
+
+@test "a pane whose claude runs with a private CLAUDE_CONFIG_DIR is not saved (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  tx new-window -d -t work -n private "CLAUDE_CONFIG_DIR=$BATS_TEST_TMPDIR/private claude --resume $a"
+  wait_until 10 claude_running "$a"
+
+  run tap save
+  assert_contains "$output" "skip: the only claude pane(s) run against a private CLAUDE_CONFIG_DIR"
+}
