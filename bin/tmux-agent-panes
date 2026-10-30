@@ -359,8 +359,8 @@ cmdline_of() {
 #
 # The SHALLOWEST match wins, which is why both names are matched in one BFS
 # rather than in two passes. A claude pane's tree can contain a codex process —
-# a review tool can run `codex exec` as a descendant of claude — and a pass that
-# looked for codex first would resume that pane as Codex.
+# a Claude skill that runs `codex exec` puts one there — and a pass that looked
+# for codex first would resume that pane as Codex.
 agent_pid_for_pane() {
   local frontier="$1" next pid name
   while [ -n "$frontier" ]; do
@@ -473,10 +473,6 @@ uuid_from_pid() {
   cmdline_of "$1" | grep -oE "$UUID_RE" | head -1 || true
 }
 
-# A session counts as "active" once its transcript exists and contains a user
-# message. Fresh, never-prompted sessions have no transcript file at all
-# (verified empirically 2026-07-13), so this is the emptiness signal for the
-# skip-save rule. grep -m1 exits at the first match, so large files are cheap.
 # True when session id $1 has a transcript on this machine.
 #
 # `restore` needs this because `claude --resume <id>` fails hard on an id with
@@ -493,6 +489,10 @@ session_has_transcript() {
   [ -n "$(compgen -G "$PROJECTS_DIR/*/$1.jsonl" 2>/dev/null | head -1 || true)" ]
 }
 
+# A session counts as "active" once its transcript exists and contains a user
+# message. Fresh, never-prompted sessions have no transcript file at all
+# (verified empirically 2026-07-13), so this is the emptiness signal for the
+# skip-save rule. grep -m1 exits at the first match, so large files are cheap.
 session_has_activity() {
   local f
   f="$(compgen -G "$PROJECTS_DIR/*/$1.jsonl" 2>/dev/null | head -1 || true)"

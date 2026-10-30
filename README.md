@@ -53,7 +53,7 @@ Add a `SessionStart` hook to `~/.claude/settings.json`, using the full path to y
 Two details of that hook matter:
 
 - **It has no `matcher`.** An omitted matcher fires on every kind of session start, including `/clear`. Clearing mints a new session id mid-process, so a hook limited to `"startup"` would leave the snapshot pointing at a session that no longer exists.
-- **It calls the tool and then exits 0**, rather than `exec`-ing it. `save` exits non-zero for ordinary reasons, such as a window with no agent pane in it, and the hook should never fail a session start. The cost is that a broken save has no symptom, which is what `doctor` is for.
+- **It calls the tool and then exits 0**, rather than `exec`-ing it. `save` exits non-zero for ordinary reasons, such as timing out while another save holds the snapshot lock, and the hook should never fail a session start. The cost is that a broken save has no symptom, which is what `doctor` is for.
 
 The hook runs `save` in the foreground, so a save waiting on another save's lock can hold it for up to its timeout.
 

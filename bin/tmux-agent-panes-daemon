@@ -242,13 +242,13 @@ start_daemon() {
   # the same restriction rather than under the workspace's 022 default.
   umask 077
   if [ -e "$OPTOUT_MARKER" ]; then
-    # Exit 0 on purpose: workspace setup auto-runs `start`, and an opted-out
-    # workspace declining is success, not failure.
+    # Exit 0 on purpose: a login script may run `start` every time, and an
+    # opted-out machine declining is success, not failure.
     echo "tmux-claude-panes is disabled on this workspace ($OPTOUT_MARKER) — not starting."
     return 0
   fi
-  # A workspace with no tmux is a normal state, not a broken one — exit 0 so
-  # setup does not report a failure for a machine that simply does not use it.
+  # A machine with no tmux is a normal state, not a broken one — exit 0 so a
+  # login script does not report a failure for a machine that does not use it.
   if ! command -v tmux >/dev/null 2>&1; then
     echo "tmux is not installed — nothing to snapshot, not starting."
     return 0
