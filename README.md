@@ -136,8 +136,10 @@ The tool depends on Claude Code and Codex internals that are not a public contra
 
 ## Testing
 
+The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later.
+
 ```bash
-bats test/                 # the whole suite, with bats-core 1.14 or later
+bats test/                 # the whole suite
 bats --filter restore test/
 test/run-in-docker         # the same, inside a Linux container
 ```
