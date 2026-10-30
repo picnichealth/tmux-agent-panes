@@ -145,12 +145,13 @@ is_running_here() {
 # The socket has to be selected the same way the tool selects it, or the probe
 # and the save ask two different servers: the tool routes every tmux call
 # through `tmux -L "$TMUX_CLAUDE_PANES_SOCKET"` when that variable is set, which
-# is what a test run does to point the timer at a throwaway server.
+# is what a test run does to point the timer at a throwaway server. It passes
+# -u like the tool's tmux_cmd, so the two make the same kind of client call.
 tmux_server_visible() {
   if [ -n "${TMUX_CLAUDE_PANES_SOCKET:-}" ]; then
-    tmux -L "$TMUX_CLAUDE_PANES_SOCKET" list-panes -a >/dev/null 2>&1
+    tmux -u -L "$TMUX_CLAUDE_PANES_SOCKET" list-panes -a >/dev/null 2>&1
   else
-    tmux list-panes -a >/dev/null 2>&1
+    tmux -u list-panes -a >/dev/null 2>&1
   fi
 }
 

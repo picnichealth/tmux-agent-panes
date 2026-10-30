@@ -178,11 +178,18 @@ die() { echo "tmux-agent-panes: $*" >&2; exit 1; }
 # Bounding a save's runtime belongs at the call site that needs it — the
 # periodic daemon wraps each save in `timeout` — not in a wrapper that renames
 # a command other callers rely on.
+#
+# Every call passes -u. Without a UTF-8 locale (LANG and LC_ALL unset, or C),
+# tmux replaces each tab and each non-ASCII character in a client's output with
+# `_`. The listings below separate their fields with tabs, so every field after
+# the first would run together and save would find no panes. -u tells tmux the
+# client handles UTF-8, which is all it changes for a command whose output is
+# read by this script.
 tmux_cmd() {
   if [ -n "$TMUX_SOCKET" ]; then
-    tmux -L "$TMUX_SOCKET" "$@"
+    tmux -u -L "$TMUX_SOCKET" "$@"
   else
-    tmux "$@"
+    tmux -u "$@"
   fi
 }
 
@@ -1509,17 +1516,18 @@ cmd_restore() {
     return 0
   fi
   # `exec` replaces the shell, so it takes the real command rather than the
-  # tmux_cmd wrapper — a shell function cannot be exec'd. The socket flag is
-  # therefore spelled out here.
+  # tmux_cmd wrapper — a shell function cannot be exec'd. The socket flag and
+  # tmux_cmd's -u are therefore spelled out here. On attach, -u also has tmux
+  # draw to the terminal in UTF-8 when the locale does not name it.
   local socket_flag=""
   [ -z "$TMUX_SOCKET" ] || socket_flag=" -L $TMUX_SOCKET"
   if [ -t 1 ]; then
     [ "$failed" -eq 0 ] || echo "$summary" >&2
     echo "attaching to $first_sess"
     if [ -n "$TMUX_SOCKET" ]; then
-      exec tmux -L "$TMUX_SOCKET" attach -t "=$first_sess"
+      exec tmux -u -L "$TMUX_SOCKET" attach -t "=$first_sess"
     fi
-    exec tmux attach -t "=$first_sess"
+    exec tmux -u attach -t "=$first_sess"
   fi
   echo "$summary — attach with: tmux${socket_flag} attach -t $first_sess"
   [ "$failed" -eq 0 ] || return 1
