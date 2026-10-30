@@ -136,8 +136,6 @@ SNAP_DIR="${TMUX_CLAUDE_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
 # directory without writing into the live registry.
 REGISTRY_DIR="${TMUX_CLAUDE_SESSIONS_DIR:-$HOME/.claude/sessions}"
 # Same reason, for the transcripts that decide whether a session is active.
-# Tests need this rather than an overridden HOME, because `python3` here is a
-# pyenv shim that hangs when HOME points somewhere without a pyenv setup.
 PROJECTS_DIR="${TMUX_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
 # Where Codex writes its rollout transcripts, which are to a codex pane what the
 # registry and the transcript together are to a claude one. Overridable for the
