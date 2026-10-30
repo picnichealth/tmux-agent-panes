@@ -1702,6 +1702,10 @@ cmd_doctor() {
   say_ok()   { printf '  ok    %s\n' "$*"; }
   say_warn() { printf '  WARN  %s\n' "$*"; problems=$((problems + 1)); }
   say_info() { printf '  --    %s\n' "$*"; }
+  # The `~` that stands in for $HOME in the paths below comes from a variable.
+  # Written into the replacement as `\~`, bash 3.2 prints the backslash too,
+  # and a bare `~` is expanded back to $HOME by later versions.
+  local tilde='~'
 
   local self; self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
   echo "tmux-agent-panes doctor"
@@ -1742,7 +1746,7 @@ cmd_doctor() {
            "$PWD/.claude/settings.local.json"; do
     [ -f "$s" ] || continue
     if grep -q 'tmux-agent-panes' "$s" 2>/dev/null; then
-      hook_found=1; say_ok "save hook installed in ${s/#$HOME/\~}"
+      hook_found=1; say_ok "save hook installed in ${s/#$HOME/$tilde}"
     fi
   done
   [ "$hook_found" -eq 1 ] || say_info "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
@@ -1759,9 +1763,9 @@ cmd_doctor() {
       codex_hook="$(grep -R -l 'tmux-agent-panes' "$codex_home/hooks" 2>/dev/null | head -1 || true)"
     fi
     if [ -n "$codex_hook" ]; then
-      say_ok "Codex save trigger installed in ${codex_hook/#$HOME/\~}"
+      say_ok "Codex save trigger installed in ${codex_hook/#$HOME/$tilde}"
     else
-      say_warn "Codex SessionStart save trigger not installed (${codex_home/#$HOME/\~}/hooks.json) — a codex pane is then snapshotted only by the timer"
+      say_warn "Codex SessionStart save trigger not installed (${codex_home/#$HOME/$tilde}/hooks.json) — a codex pane is then snapshotted only by the timer"
     fi
   fi
 
