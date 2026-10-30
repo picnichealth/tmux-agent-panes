@@ -49,10 +49,12 @@ isolate() {
     echo "isolation failed: a bare tmux command reached a server" >&2
     return 1
   fi
-  [ "$(type -t claude)" = file ] && [ "$(command -v claude)" = "$REPO/test/stubs/claude" ] || {
-    echo "isolation failed: claude resolves to $(command -v claude)" >&2; return 1; }
-  [ "$(type -t codex)" = file ] && [ "$(command -v codex)" = "$REPO/test/stubs/codex" ] || {
-    echo "isolation failed: codex resolves to $(command -v codex)" >&2; return 1; }
+  if [ "$(type -t claude)" != file ] || [ "$(command -v claude)" != "$REPO/test/stubs/claude" ]; then
+    echo "isolation failed: claude resolves to $(command -v claude)" >&2; return 1
+  fi
+  if [ "$(type -t codex)" != file ] || [ "$(command -v codex)" != "$REPO/test/stubs/codex" ]; then
+    echo "isolation failed: codex resolves to $(command -v codex)" >&2; return 1
+  fi
 }
 
 # Every timer started by this test, found by the HOME in its environment rather
