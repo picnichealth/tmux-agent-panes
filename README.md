@@ -134,6 +134,10 @@ Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they reco
 
 The tool depends on Claude Code and Codex internals that are not a public contract: the `~/.claude/sessions/<pid>.json` registry, the `~/.claude/projects/*/<uuid>.jsonl` transcript layout, and the Codex rollout files. A release of either can change them. `doctor` reporting that no live session appears in the snapshot is what that breakage looks like from outside.
 
+## Maintenance
+
+Maintained by PicnicAI engineers for their own use. Issues and pull requests are welcome, with no promised response time.
+
 ## License
 
 [MIT](LICENSE)
