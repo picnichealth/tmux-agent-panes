@@ -77,6 +77,23 @@ done
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
+# Every cycle logs a line, including a save that found nothing new, so at the
+# default interval the log gains about 288 entries a day. Past twice this many
+# lines, the daemon cuts it back to the newest LOG_KEEP_LINES. Copying the tail
+# back over the file, rather than renaming a new file into place, keeps the file
+# the daemon's stdout appends to: a renamed-in file would never be written again.
+# Only the daemon writes to the log once it runs, and it trims between cycles, so
+# no line is lost to the copy.
+LOG_KEEP_LINES=5000
+trim_log() {
+  local lines
+  lines="$(wc -l < "$LOGFILE" 2>/dev/null)" || return 0
+  [ "$((lines))" -gt "$((LOG_KEEP_LINES * 2))" ] || return 0
+  tail -n "$LOG_KEEP_LINES" "$LOGFILE" > "$LOGFILE.trim" 2>/dev/null &&
+    cat "$LOGFILE.trim" > "$LOGFILE"
+  rm -f "$LOGFILE.trim"
+}
+
 # ─── Liveness ────────────────────────────────────────────────────────────────
 
 # Identity, not just existence: the pidfile lives on the persistent home volume,
@@ -226,6 +243,7 @@ run_daemon() {
   # to a full interval and every stop would escalate to SIGKILL.
   while true; do
     run_cycle
+    trim_log
     sleep "$INTERVAL" &
     SLEEP_PID=$!
     wait "$SLEEP_PID"
