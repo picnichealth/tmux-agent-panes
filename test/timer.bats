@@ -65,3 +65,19 @@ teardown() { cleanup; }
   run "$DAEMON" status
   assert_contains "$output" "Daemon is running"
 }
+
+@test "starts made at the same moment leave one timer" {
+  # A shell profile that starts the timer runs once per terminal, so several
+  # terminals opening together start it concurrently.
+  for i in 1 2 3 4 5 6; do
+    TMUX_CLAUDE_PANES_SYNC_INTERVAL=5 "$DAEMON" start >/dev/null 2>&1 &
+  done
+  wait
+  [ "$(timers_running)" -eq 1 ]
+
+  "$DAEMON" stop >/dev/null
+  wait_until 10 no_timer_running
+}
+
+timers_running() { pgrep -f "$DAEMON _run" | wc -l | tr -d ' '; }
+no_timer_running() { [ "$(timers_running)" -eq 0 ]; }

@@ -64,3 +64,20 @@ teardown() { cleanup; }
   run tap doctor
   assert_contains "$output" "in ANOTHER container"
 }
+
+@test "doctor reports a leftover lock with its real age" {
+  mkdir -p "$(SNAPSHOT_DIR)/state.lock"
+  python3 -c 'import os, sys, time; t = time.time() - 120; os.utime(sys.argv[1], (t, t))' \
+    "$(SNAPSHOT_DIR)/state.lock"
+
+  run tap doctor
+  assert_contains "$output" "leftover lock dir(s)"
+  age="$(printf '%s\n' "$output" | sed -n 's/.*state\.lock (age \([0-9]*\)s).*/\1/p')"
+  # Separate lines: in a bats test, only the last command of an && chain can
+  # fail the test.
+  [ -n "$age" ]
+  [ "$age" -ge 100 ]
+  [ "$age" -lt 1000 ]
+  # doctor got as far as its summary.
+  assert_contains "$output" "problem(s) found"
+}

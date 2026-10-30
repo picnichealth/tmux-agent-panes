@@ -154,3 +154,25 @@ PY
   [ "$status" -eq 0 ]
   [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 2 ]
 }
+
+@test "a window of eight panes is restored whole into a fresh session" {
+  # A fresh detached session is 80x24, the size restore gets after a reboot.
+  # Splitting in half each time used to run out of room at the seventh pane.
+  ids=()
+  for i in 1 2 3 4 5 6 7 8; do
+    id="$(new_uuid)"; ids+=("$id"); write_transcript "$id" "$HOME"
+    if [ "$i" -eq 1 ]; then claude_window wide "$id"; else claude_split wide "$id"; fi
+    tx select-layout -t work:wide tiled
+  done
+  tap save >/dev/null
+  [ "$(snapshot_panes | wc -l | tr -d ' ')" -eq 8 ]
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(tx list-panes -t work:wide | wc -l | tr -d ' ')" -eq 8 ]
+  for id in "${ids[@]}"; do
+    [ "$(grep -c -- "--resume $id" "$HOME/stub-launches.log")" -eq 1 ]
+  done
+}

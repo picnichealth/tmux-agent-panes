@@ -55,9 +55,20 @@ isolate() {
     echo "isolation failed: codex resolves to $(command -v codex)" >&2; return 1; }
 }
 
+# Every timer started by this test, found by the HOME in its environment rather
+# than by its path: a real timer could be running from this same checkout.
+kill_test_timers() {
+  local pid
+  for pid in $(pgrep -f "tmux-agent-panes-daemon _run" 2>/dev/null); do
+    ps eww -p "$pid" -o command= 2>/dev/null | grep -q "HOME=$HOME " && kill "$pid" 2>/dev/null
+  done
+  return 0
+}
+
 cleanup() {
   [ -n "${TMUX_TMPDIR:-}" ] || return 0
   "$DAEMON" stop >/dev/null 2>&1 || true
+  kill_test_timers
   tmux -L "$SOCK" kill-server >/dev/null 2>&1 || true
   pkill -f "$HOME/.stub/sleepers/" >/dev/null 2>&1 || true
   [ -z "${STANDIN:-}" ] || kill "$STANDIN" >/dev/null 2>&1 || true

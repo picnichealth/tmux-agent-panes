@@ -1,0 +1,60 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BATS_VERSION: v1.14.0
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tmux (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      # coreutils provides gtimeout, which the timer needs on macOS.
+      - name: Install tmux and coreutils (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tmux coreutils
+
+      - name: Install bats-core
+        run: |
+          git clone --depth 1 --branch "$BATS_VERSION" https://github.com/bats-core/bats-core.git "$RUNNER_TEMP/bats-src"
+          "$RUNNER_TEMP/bats-src/install.sh" "$RUNNER_TEMP/bats"
+          echo "$RUNNER_TEMP/bats/bin" >> "$GITHUB_PATH"
+
+      - name: Versions
+        run: |
+          bats --version
+          tmux -V
+          bash --version | head -1
+          python3 --version
+
+      - name: Run the suite
+        run: bats --print-output-on-failure --timing test/
+
+      # `#!/usr/bin/env bash` finds whichever bash is first on PATH, which on a
+      # macOS runner need not be the system's bash 3.2. Put 3.2 first and run
+      # again, because the scripts promise to work under it.
+      - name: Run the suite under bash 3.2 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "$RUNNER_TEMP/bash32"
+          ln -sf /bin/bash "$RUNNER_TEMP/bash32/bash"
+          export PATH="$RUNNER_TEMP/bash32:$PATH"
+          bash --version | head -1
+          bats --print-output-on-failure --timing test/
