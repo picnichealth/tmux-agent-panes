@@ -157,7 +157,9 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time 
 - that `claude --resume <id>`, `claude --resume <name>` and `codex resume <id>` bring back the conversation
 - what a fresh, never-prompted session leaves on disk
 
-`doctor` reporting that a live session appears in no snapshot is the usual sign that one of these changed. When you upgrade either CLI, save and restore a window of real sessions by hand.
+`doctor` reporting that a live session appears in no snapshot is the usual sign that one of these changed.
+
+**After you upgrade either CLI, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check.
 
 Two tests also need an unprivileged mount namespace (`unshare -r --mount`), and skip themselves where it isn't allowed. One more is Linux-only, because its check reads `/proc`.
 
