@@ -1564,8 +1564,8 @@ cmd_list() {
   while IFS= read -r g; do [ -n "$g" ] || continue; gens+=("$g"); done \
     < <(compgen -G "$SNAP_DIR/$STATE_NAME$GEN_GLOB" 2>/dev/null | sort -r || true)
 
-  # One python3 spawn renders the whole listing. python3 here is a pyenv shim
-  # costing ~136ms against ~9ms for the interpreter it execs, so a spawn per
+  # One python3 spawn renders the whole listing. Where python3 is a pyenv shim,
+  # it costs ~136ms against ~9ms for the interpreter it execs, so a spawn per
   # generation is nearly all shim: that shape took 15.5s over 100 generations.
   # The empty-array guard is for bash 3.2, where "${gens[@]}" on an empty array
   # is an unbound-variable error under `set -u`.
