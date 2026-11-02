@@ -6,6 +6,15 @@ load helpers
 setup() { isolate; }
 teardown() { cleanup; }
 
+# The release workflow compares this output with the tag, so its shape is part
+# of the release process.
+@test "--version prints the tool's name and a semantic version" {
+  run tap --version
+  [ "$status" -eq 0 ]
+  semver='^tmux-agent-panes [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+  [[ "$output" =~ $semver ]]
+}
+
 @test "--help after a subcommand prints usage and doesn't run the subcommand" {
   run tap save --help
   [ "$status" -eq 0 ]
