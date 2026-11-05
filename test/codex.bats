@@ -1,5 +1,6 @@
 #!/usr/bin/env bats
-# Codex panes: found by the rollout file the process holds open.
+# Codex panes: found by the rollout file the process holds open, or, when a
+# shared server runs the session, by the name in the pane's title.
 
 load helpers
 
@@ -64,4 +65,119 @@ launches() { cat "$HOME/stub-launches.log"; }
   assert_contains "$output" "saved 1 pane(s)"
   assert_contains "$(snapshot_panes)" "codex $parent"
   refute_contains "$(snapshot_panes)" "$sub"
+}
+
+@test "a Codex client is matched to the server's session by directory and name" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "Fix the tests | project"
+  wait_until 10 codex_running
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "codex $id"
+}
+
+@test "a spinner in the title doesn't stop the match" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "⠋ Fix the tests | project"
+
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $id"
+}
+
+@test "two Codex clients in one directory each get their own session" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  ra="$(write_rollout "$a" "$HOME")"; rb="$(write_rollout "$b" "$HOME")"
+  write_thread "$a" "First task" "$HOME"
+  write_thread "$b" "Second task" "$HOME"
+  start_codex_server "$ra" "$rb"
+  codex_client_pane one "First task | project"
+  codex_client_pane two "Second task | project"
+
+  tap save >/dev/null
+  panes="$(snapshot_panes)"
+  assert_contains "$panes" "codex $a"
+  assert_contains "$panes" "codex $b"
+}
+
+@test "two open sessions with one name and directory are left unidentified" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  ra="$(write_rollout "$a" "$HOME")"; rb="$(write_rollout "$b" "$HOME")"
+  write_thread "$a" "Same name" "$HOME"
+  write_thread "$b" "Same name" "$HOME"
+  start_codex_server "$ra" "$rb"
+  codex_client_pane cx "Same name | project"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+  assert_contains "$output" "leaving the snapshot untouched"
+}
+
+@test "a session the server doesn't have open is not matched by name" {
+  old="$(new_uuid)"; write_rollout "$old" "$HOME" >/dev/null
+  write_thread "$old" "Fix the tests" "$HOME"
+  start_codex_server
+  codex_client_pane cx "Fix the tests | project"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+}
+
+@test "a session in another directory is not matched by name" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" /tmp)"
+  write_thread "$id" "Fix the tests" /tmp
+  start_codex_server "$rollout"
+  codex_client_pane cx "Fix the tests | project"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+}
+
+@test "a sub-agent's thread is not matched by name" {
+  parent="$(new_uuid)"; child="$(new_uuid)"
+  rp="$(write_rollout "$parent" "$HOME")"; rc="$(write_rollout "$child" "$HOME" "$parent")"
+  write_thread "$parent" "Parent task" "$HOME"
+  write_thread "$child" "Child task" "$HOME" "$parent"
+  start_codex_server "$rp" "$rc"
+  codex_client_pane cx "Child task | project"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+}
+
+@test "a resumed Codex client Codex hasn't named yet is found by its command line" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  start_codex_server "$rollout"
+  codex_client_pane cx "project" "resume $id"
+
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $id"
+}
+
+@test "restore doesn't resume a session a live Codex client already has" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "Fix the tests | project"
+  tap save >/dev/null
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  refute_contains "$(launches)" "codex resume"
+}
+
+@test "doctor counts a live Codex client's session" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "Fix the tests | project"
+  tap save >/dev/null
+
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
 }
