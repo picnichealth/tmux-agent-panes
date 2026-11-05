@@ -17,7 +17,13 @@ printf '%s :: codex %s\n' "$PWD" "$*" >> "$HOME/stub-launches.log"
 sessions="${CODEX_HOME:-$HOME/.codex}/sessions"
 
 if [ "${TAP_CODEX_CLIENT:-}" = 1 ]; then
-  exec -a "codex $*" "$HOME/.stub/sleepers/codex" 900
+  [ "${1:-}" = "resume" ] || exec "$HOME/.stub/sleepers/codex" 900
+  # sleep takes no second argument on macOS, so this is a copy of tail, following
+  # an empty file whose path holds the id. `exec -a` would put the id in argv[0],
+  # but macOS ps reports argv[0] as the process's name, which then isn't `codex`.
+  mkdir -p "$HOME/.stub/resumed"
+  : > "$HOME/.stub/resumed/$2"
+  exec "$HOME/.stub/sleepers/tail/codex" -f "$HOME/.stub/resumed/$2"
 fi
 
 if [ "$#" -eq 0 ]; then
