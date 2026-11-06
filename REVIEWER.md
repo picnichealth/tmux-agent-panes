@@ -1,0 +1,46 @@
+# Review Bot guidance: tmux-agent-panes
+
+These rules apply to every pull request in this repository.
+
+## Private information
+
+This repository is meant to be public, and PicnicAI maintains it alongside private systems. Treat anything that exposes private information as a blocking finding, on every surface a pull request publishes: code, comments, tests, fixtures, documentation, commit messages, the pull request's title and description, and review comments. Commit messages and pull request text stay readable after the code merges, so review them as carefully as the diff.
+
+Flag these:
+
+- **Private code and systems:** the name or path of a private repository, internal service, hostname, cluster, or development environment.
+- **Private work tracking:** a ticket ID, or a link to an issue tracker, chat, internal document, dashboard, or agent session.
+- **People:** a work email address, or a person's name outside a commit's authorship. Commits use GitHub `noreply` addresses.
+- **Customers and the business:** anything about patients, studies, sponsors, customers, or unreleased plans.
+- **Credentials:** tokens, keys, private notification topics, or anything that grants access.
+- **Real local data:** a real home directory, session ID, transcript, pane title, or snapshot in a fixture or an example. Use invented values.
+
+These are public, so don't flag them: the `picnichealth` GitHub organization and this repository's URLs, the copyright line in `LICENSE`, the contact in `CODE_OF_CONDUCT.md`, and the Maintenance section of the README.
+
+When you report one of these, give the file and line and describe the kind of information. Don't repeat the private text, because the review comment is published too. Don't add private examples to this file for the same reason.
+
+## Real tmux servers
+
+- The tool can be pointed at a test server, and a call that misses that setting reaches the developer's real server. Flag any tmux call that doesn't go through `tmux_cmd`, and any function named `tmux`, which would shadow the override a caller set.
+- Flag a test or script that could reach a real tmux server, real snapshots, or a running timer. Tests isolate themselves first, and a check on real sessions runs on a tmux server and snapshot directory of its own.
+
+## Identifying sessions
+
+- Restoring the wrong conversation is worse than opening a fresh one. Flag any lookup that guesses when more than one session could match. It should record no id and warn.
+- A session must not be resumed twice. A change to how panes are identified has to reach all of `save`, `restore`'s check for sessions already running, and `doctor`.
+- The tool reads Claude Code and Codex internals that aren't a public contract. When a change depends on a new one, check that it fails toward no id, and that the README's list of what the suite doesn't cover names it.
+
+## Portability
+
+- Scripts run under bash 3.2, which macOS ships. Flag `mapfile`, and an array expanded under `set -u` with no guard for the empty case.
+- Flag code that works on only one of Linux and macOS. `/proc` reads go behind the existing shims, and `ps`, `sed`, `find`, and `stat` differ between the two.
+
+## Scripts
+
+- Every runnable script prints usage and exits on `-h` or `--help` before it does anything, wherever the flag appears among its arguments.
+- A new script belongs in the shellcheck workflow, and in the command in `CONTRIBUTING.md`, which has to match it.
+
+## Documentation
+
+- Flag documentation the change made false.
+- The README says what the tool does and how to run it. Reasoning for one function belongs in a comment at that code. Flag incident history and ticket or pull request numbers in either place.
