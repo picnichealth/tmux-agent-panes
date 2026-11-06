@@ -438,7 +438,7 @@ PY
 #   the session and holds the rollout open. That is exact, so it is tried first.
 # - A pane restored by this tool has the id in its argv. That goes stale after
 #   /new, so it is the last resort, for a session Codex hasn't named yet, and
-#   codex_session_by_name fails with 2 when the title shows that it has gone stale.
+#   codex_session_by_name fails with 2 when that id can't be trusted.
 codex_session_for_pid() {
   local info uuid="" rc=0
   info="$(codex_session_from_open_files "$1")" || info=""
@@ -464,15 +464,17 @@ codex_session_for_pid() {
 # the next save finds it. A `tui.terminal_title` setting that drops the session's
 # name from the title leaves nothing to match.
 #
-# $3 is the session id in the client's argv, if it has one. When that session has
-# a name and the title doesn't show it, the client has moved on to another session
-# and the id is stale, so this fails with 2 rather than 1.
+# $3 is the session id in the client's argv, if it has one. That id can be stale,
+# so this fails with 2 rather than 1 when it can't be trusted: when that session
+# has a name and the title doesn't show it, because the client has moved on to
+# another session, when the name is ambiguous, and when the lookup can't run,
+# because a change to Codex's internals is no reason to guess.
 codex_session_by_name() {
   local title="$1" cwd="$2" resumed="${3:-}" codex_home="${CODEX_HOME:-$HOME/.codex}" server id path
-  [ -n "$title" ] && [ -n "$cwd" ] || return 1
+  [ -n "$title" ] && [ -n "$cwd" ] || return 2
   server="$("$PY_BIN" -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' \
-    "$codex_home/app-server-daemon/daemon.pid" 2>/dev/null)" || return 1
-  [ "$(comm_of "$server")" = "codex" ] || return 1
+    "$codex_home/app-server-daemon/daemon.pid" 2>/dev/null)" || return 2
+  [ "$(comm_of "$server")" = "codex" ] || return 2
   id="$(open_paths_of "$server" | "$PY_BIN" -c '
 import glob, os, re, sqlite3, sys, urllib.parse
 
@@ -481,7 +483,9 @@ ids = re.findall(r"rollout-.*-([0-9a-fA-F-]{36})\.jsonl$", sys.stdin.read(), re.
 # The number in the file name is the schema version, so take the highest.
 dbs = sorted(glob.glob(os.path.join(home, "state_*.sqlite")),
              key=lambda p: [int(n) for n in re.findall(r"\d+", os.path.basename(p))])
-if not ids or not dbs:
+if not dbs:
+    sys.exit(2)
+if not ids:
     sys.exit(0)
 # The title is "<name> | <project>". A spinner comes first while a turn runs, and
 # "[ ! ] Action Required | " while Codex waits for an answer. Codex cuts a name
@@ -499,13 +503,15 @@ found = [i for i, name, thread_cwd in rows
 if len(found) == 1:
     print(found[0])
     sys.exit(0)
+if found:
+    sys.exit(2)
 named = db.execute("select name from threads where id = ?", (resumed,)).fetchone()
 if named and named[0] and as_shown(named[0]) != shown:
     sys.exit(2)
-' "$codex_home" "$title" "$cwd" "$resumed" 2>/dev/null)" || return $?
+' "$codex_home" "$title" "$cwd" "$resumed" 2>/dev/null)" || return 2
   [ -n "$id" ] || return 1
   path="$(codex_rollout_for_session "$id")"
-  [ -n "$path" ] || return 1
+  [ -n "$path" ] || return 2
   printf '%s\x1f%s\n' "$id" "$path"
 }
 

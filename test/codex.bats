@@ -151,6 +151,7 @@ launches() { cat "$HOME/stub-launches.log"; }
 
 @test "a resumed Codex client Codex hasn't named yet is found by its command line" {
   id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "" "$HOME"
   start_codex_server "$rollout"
   codex_client_pane cx "project" "resume $id"
 
@@ -292,7 +293,7 @@ launches() { cat "$HOME/stub-launches.log"; }
   assert_contains "$output" "has no recoverable codex session id"
 }
 
-@test "a restored client on the same conversation keeps its id when the name is ambiguous" {
+@test "a restored client is left unidentified when its name is ambiguous" {
   a="$(new_uuid)"; b="$(new_uuid)"
   ra="$(write_rollout "$a" "$HOME")"; rb="$(write_rollout "$b" "$HOME")"
   write_thread "$a" "Same name" "$HOME"
@@ -300,6 +301,40 @@ launches() { cat "$HOME/stub-launches.log"; }
   start_codex_server "$ra" "$rb"
   codex_client_pane cx "Same name | project" "resume $a"
 
-  tap save >/dev/null
-  assert_contains "$(snapshot_panes)" "codex $a"
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+}
+
+# A restored client that has moved on: the id in its command line is out of date,
+# and only the lookup can show that.
+restored_client_that_moved_on() {
+  old="$(new_uuid)"; ro="$(write_rollout "$old" "$HOME")"
+  write_thread "$old" "First task" "$HOME"
+  start_codex_server "$ro"
+  codex_client_pane cx "project" "resume $old"
+}
+
+@test "a command-line id isn't trusted when a query on the state database fails" {
+  restored_client_that_moved_on
+  python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("drop table thread_spawn_edges")' \
+    "$HOME/.codex/state_5.sqlite"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+}
+
+@test "a command-line id isn't trusted when there's no state database" {
+  restored_client_that_moved_on
+  rm "$HOME/.codex/state_5.sqlite"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+}
+
+@test "a command-line id isn't trusted when the server's pid file is gone" {
+  restored_client_that_moved_on
+  rm "$HOME/.codex/app-server-daemon/daemon.pid"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
 }
