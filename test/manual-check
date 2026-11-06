@@ -43,6 +43,10 @@ fi
 # the environment of whichever client started it. Starting it now, before the
 # settings below exist, stops a server this run starts from carrying them into
 # your real sessions afterwards. A server that is already running stays as it is.
+#
+# The Codex hook runs in that server, so these settings never reach it. If you
+# installed the hook and the server started inside tmux, this run's session makes
+# it save your own tmux server to your own snapshots, as any Codex session does.
 if [ "${#agents[@]}" -gt 1 ]; then
   codex app-server daemon start >/dev/null 2>&1 || true
 fi
