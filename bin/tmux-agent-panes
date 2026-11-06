@@ -2085,7 +2085,7 @@ if not live and not unidentified:
     print("  --    no live agent sessions in a tmux pane")
 elif live and not missing:
     print(f"  ok    all {len(live)} live session(s) appear in a snapshot")
-else:
+elif missing:
     print(f"  WARN  {len(missing)} of {len(live)} live session(s) are in NO snapshot:")
     for sid, name in list(missing.items())[:6]:
         print(f"          {sid[:8]}  {name}")

@@ -142,6 +142,7 @@ PY
   [ "$status" -ne 0 ]
   assert_contains "$output" "1 live Codex pane(s) have no session id"
   refute_contains "$output" "no live agent sessions"
+  refute_contains "$output" "are in NO snapshot"
 }
 
 @test "doctor reports an identified session and an unidentified Codex pane together" {
