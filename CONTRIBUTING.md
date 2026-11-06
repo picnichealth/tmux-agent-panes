@@ -27,7 +27,7 @@ Releases are cut by maintainers, from `main`:
 
 3. The release workflow checks that `tmux-agent-panes --version` reports the tag's version and that the commit is on `main`. It then runs the test suite and publishes a GitHub release. The release has notes generated from the merged pull requests, a `.tar.gz` archive, and the archive's SHA-256 checksum.
 
-A tag with a hyphen, such as `v0.2.0-rc.1`, is published as a pre-release. If the workflow refuses a tag, delete the tag with `git push origin :refs/tags/v0.2.0`, fix the cause, and tag again.
+A tag with a hyphen, such as `v0.2.0-rc.1`, is published as a pre-release. If the workflow refuses a tag, delete it on GitHub with `git push origin :refs/tags/v0.2.0` and locally with `git tag -d v0.2.0`, fix the cause, and tag again.
 
 ## AI-assisted contributions
 
