@@ -437,15 +437,17 @@ PY
 # - With `codex --no-daemon`, and in older releases, the pane's own process runs
 #   the session and holds the rollout open. That is exact, so it is tried first.
 # - A pane restored by this tool has the id in its argv. That goes stale after
-#   /new, so it is the last resort, for a session Codex hasn't named yet.
+#   /new, so it is the last resort, for a session Codex hasn't named yet, and
+#   codex_session_by_name fails with 2 when the title shows that it has gone stale.
 codex_session_for_pid() {
-  local info
+  local info uuid="" rc=0
   info="$(codex_session_from_open_files "$1")" || info=""
-  [ -n "$info" ] || info="$(codex_session_by_name "${2:-}" "${3:-}")" || info=""
   if [ -z "$info" ]; then
-    local uuid
     uuid="$(uuid_from_pid "$1" codex)"
-    [ -z "$uuid" ] || info="$uuid"$'\x1f'"$(codex_rollout_for_session "$uuid")"
+    info="$(codex_session_by_name "${2:-}" "${3:-}" "$uuid")" || rc=$?
+    if [ -z "$info" ] && [ "$rc" -ne 2 ] && [ -n "$uuid" ]; then
+      info="$uuid"$'\x1f'"$(codex_rollout_for_session "$uuid")"
+    fi
   fi
   [ -n "$info" ] || return 1
   printf '%s\n' "$info"
@@ -461,8 +463,12 @@ codex_session_for_pid() {
 # that prints nothing. A session Codex hasn't named yet also prints nothing, and
 # the next save finds it. A `tui.terminal_title` setting that drops the session's
 # name from the title leaves nothing to match.
+#
+# $3 is the session id in the client's argv, if it has one. When that session has
+# a name and the title doesn't show it, the client has moved on to another session
+# and the id is stale, so this fails with 2 rather than 1.
 codex_session_by_name() {
-  local title="$1" cwd="$2" codex_home="${CODEX_HOME:-$HOME/.codex}" server id path
+  local title="$1" cwd="$2" resumed="${3:-}" codex_home="${CODEX_HOME:-$HOME/.codex}" server id path
   [ -n "$title" ] && [ -n "$cwd" ] || return 1
   server="$("$PY_BIN" -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' \
     "$codex_home/app-server-daemon/daemon.pid" 2>/dev/null)" || return 1
@@ -470,25 +476,33 @@ codex_session_by_name() {
   id="$(open_paths_of "$server" | "$PY_BIN" -c '
 import glob, os, re, sqlite3, sys, urllib.parse
 
-home, title, cwd = sys.argv[1:4]
+home, title, cwd, resumed = sys.argv[1:5]
 ids = re.findall(r"rollout-.*-([0-9a-fA-F-]{36})\.jsonl$", sys.stdin.read(), re.M)
 # The number in the file name is the schema version, so take the highest.
 dbs = sorted(glob.glob(os.path.join(home, "state_*.sqlite")),
              key=lambda p: [int(n) for n in re.findall(r"\d+", os.path.basename(p))])
 if not ids or not dbs:
     sys.exit(0)
-# The title is "<name> | <project>", after a spinner while a turn runs.
-shown = re.sub(r"^\W+", "", title).rsplit(" | ", 1)[0]
+# The title is "<name> | <project>". A spinner comes first while a turn runs, and
+# "[ ! ] Action Required | " while Codex waits for an answer. Codex cuts a name
+# over 48 characters to 45 and "...".
+shown = re.sub(r"^\W*(Action Required \| )?\W*", "", title).rsplit(" | ", 1)[0]
+def as_shown(name):
+    return re.sub(r"^\W+", "", name if len(name) <= 48 else name[:45] + "...")
 db = sqlite3.connect("file:" + urllib.parse.quote(dbs[-1]) + "?mode=ro", uri=True)
 marks = ",".join("?" * len(ids))
 rows = db.execute(
     "select id, name, cwd from threads where id in (%s) and archived = 0 "
     "and id not in (select child_thread_id from thread_spawn_edges)" % marks, ids)
 found = [i for i, name, thread_cwd in rows
-         if name and name == shown and os.path.realpath(thread_cwd) == os.path.realpath(cwd)]
+         if name and as_shown(name) == shown and os.path.realpath(thread_cwd) == os.path.realpath(cwd)]
 if len(found) == 1:
     print(found[0])
-' "$codex_home" "$title" "$cwd" 2>/dev/null)" || return 1
+    sys.exit(0)
+named = db.execute("select name from threads where id = ?", (resumed,)).fetchone()
+if named and named[0] and as_shown(named[0]) != shown:
+    sys.exit(2)
+' "$codex_home" "$title" "$cwd" "$resumed" 2>/dev/null)" || return $?
   [ -n "$id" ] || return 1
   path="$(codex_rollout_for_session "$id")"
   [ -n "$path" ] || return 1
@@ -1936,7 +1950,7 @@ cmd_doctor() {
     # for every Claude that was running.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
-    local live_in_tmux="" live_outside="" rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
+    local live_in_tmux="" live_outside="" unidentified_codex=0 rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
     local clpane clagent clpid cltool
     for rf in "$REGISTRY_DIR"/*.json; do
       [ -f "$rf" ] || continue
@@ -1966,7 +1980,10 @@ cmd_doctor() {
       IFS=$'\t' read -r cxpid cxtool <<<"$cxagent"
       [ "$cxtool" = "codex" ] || continue
       cxinfo="$(codex_session_for_pid "$cxpid" "$cxtitle" "$cxpath" 2>/dev/null || true)"
-      [ -n "$cxinfo" ] || continue
+      if [ -z "$cxinfo" ]; then
+        unidentified_codex=$((unidentified_codex + 1))
+        continue
+      fi
       sid="${cxinfo%%$'\x1f'*}"
       live_in_tmux="${live_in_tmux}${sid}	codex"$'\n'
     done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{pane_current_path}	#{pane_title}' 2>/dev/null || true)
@@ -1996,6 +2013,7 @@ cmd_doctor() {
     # exists to report.
     local py_rc=0
     TCP_LIVE_IN_TMUX="$live_in_tmux" TCP_LIVE_OUTSIDE="$live_outside" \
+      TCP_UNIDENTIFIED_CODEX="$unidentified_codex" \
       "$PY_BIN" - "$SNAP_DIR" <<'PY' || py_rc=$?
 import glob, json, os, re, sys, time
 snap_dir = sys.argv[1]
@@ -2058,23 +2076,27 @@ def sessions(var):
 
 live, outside = sessions('TCP_LIVE_IN_TMUX'), sessions('TCP_LIVE_OUTSIDE')
 missing = {k: v for k, v in live.items() if k not in saved_ids}
+unidentified = int(os.environ.get('TCP_UNIDENTIFIED_CODEX', '0'))
 
 if outside:
     print(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
           f"those on purpose, so a snapshot is not expected to hold them")
-if not live:
+if not live and not unidentified:
     print("  --    no live agent sessions in a tmux pane")
-elif not missing:
+elif live and not missing:
     print(f"  ok    all {len(live)} live session(s) appear in a snapshot")
 else:
     print(f"  WARN  {len(missing)} of {len(live)} live session(s) are in NO snapshot:")
     for sid, name in list(missing.items())[:6]:
         print(f"          {sid[:8]}  {name}")
     print("        run `save` — or the hook and the timer are both not firing")
+if unidentified:
+    print(f"  WARN  {unidentified} live Codex pane(s) have no session id, so a restore would open a fresh codex there")
+    print("        a later save finds a session Codex hasn't named yet, and `save` warns about each pane")
 
 # An unreadable snapshot counts too. It is printed as a WARN above, and without
 # this the run could report "no problems found" directly below that line.
-sys.exit(3 if (missing or unreadable) else 0)
+sys.exit(3 if (missing or unreadable or unidentified) else 0)
 PY
     case "$py_rc" in
       0) ;;

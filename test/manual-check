@@ -2,7 +2,7 @@
 # Save and restore a window of real Claude Code and Codex sessions, to check
 # what the test suite can't: that the real CLIs still behave the way the stubs
 # in test/stubs assume. Run it after upgrading either CLI. It exits 0 when every
-# restored pane shows its conversation again.
+# restored pane shows its conversation again and a new save identifies it.
 #
 # It starts a tmux server of its own and points the tool at that server and at
 # an empty snapshot directory, so your own server and snapshots are not touched,
@@ -220,8 +220,12 @@ if [ "$panes_after" != "$panes_before" ]; then
 fi
 tx list-panes -t "$session" -F '  #{pane_id}  #{pane_current_command}' 2>/dev/null || true
 
+# After a restore, save skips and leaves the snapshot as it is for up to three
+# minutes, and that snapshot still holds the first save's ids. Without it, only a
+# new save can pass, so this waits out those minutes.
 echo "Saving the restored panes, which have to keep their sessions"
-save_until_identified 60 || result=1
+rm -f "$TMUX_CLAUDE_PANES_DIR/state.json"
+save_until_identified 200 || result=1
 
 if [ "$result" -eq 0 ]; then
   echo "PASS: every restored pane shows its conversation again, and a new save identifies it"

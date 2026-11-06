@@ -114,7 +114,7 @@ Narrow a restore with `--session <name>` for one session, or `--at <timestamp>` 
 - For Claude, `save` reads that process's entry in `~/.claude/sessions/<pid>.json`, which holds the session id it is using now. That's why `/clear` doesn't confuse it.
 - Codex keeps no session registry. By default the `codex` in a pane is a client of a shared background server, `codex app-server`, which holds every session's rollout transcript open under `~/.codex/sessions/YYYY/MM/DD/`. Nothing links a client to its session, so `save` looks in the `threads` table of `~/.codex/state_*.sqlite` for a session that the server has open, in the pane's directory, with the name Codex shows in the pane's title.
   - If two open sessions share a name and directory, `save` records no id, because resuming the wrong conversation is worse than opening a fresh one.
-  - A session Codex hasn't named yet can't be matched until a later save, unless this tool restored it, because then its id is in its command line.
+  - A session Codex hasn't named yet can't be matched until a later save, unless this tool restored it, because then its id is in its command line. That id is ignored once the title shows a different name, for example after `/new`.
   - A `tui.terminal_title` setting that leaves the session's name out of the title stops the match.
   - With `codex --no-daemon`, the pane's own process runs the session and holds the rollout open, so `save` reads the id from there, and none of these limits apply.
 - The session id comes from the rollout's `session_meta` line, so a Codex session with sub-agents comes back as the parent session. `restore` runs `codex resume <uuid>`, or a bare `codex` when the rollout no longer exists.
@@ -139,7 +139,7 @@ Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has n
 
 Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they record session ids, directories and conversation titles. They are machine-local on purpose: a session id only resolves against that machine's transcripts.
 
-The tool depends on Claude Code and Codex internals that are not a public contract: the `~/.claude/sessions/<pid>.json` registry, the `~/.claude/projects/*/<uuid>.jsonl` transcript layout, and the Codex rollout files, server and state database. A release of either can change them. `doctor` reporting that no live session appears in the snapshot is what that breakage looks like from outside.
+The tool depends on Claude Code and Codex internals that are not a public contract: the `~/.claude/sessions/<pid>.json` registry, the `~/.claude/projects/*/<uuid>.jsonl` transcript layout, and the Codex rollout files, server and state database. A release of either can change them. `doctor` reporting that no live session appears in the snapshot, or that a live Codex pane has no session id, is what that breakage looks like from outside.
 
 ## Testing
 
@@ -165,7 +165,7 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time 
 - that `claude --resume <id>`, `claude --resume <name>` and `codex resume <id>` bring back the conversation
 - what a fresh, never-prompted session leaves on disk
 
-`doctor` reporting that a live session appears in no snapshot is the usual sign that one of these changed.
+`doctor` reporting that a live session appears in no snapshot, or that a live Codex pane has no session id, is the usual sign that one of these changed.
 
 **After you upgrade either CLI, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check.
 

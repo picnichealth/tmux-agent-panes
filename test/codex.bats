@@ -181,3 +181,125 @@ launches() { cat "$HOME/stub-launches.log"; }
   run tap doctor
   assert_contains "$output" "all 1 live session(s) appear in a snapshot"
 }
+
+@test "a Codex client waiting for an answer keeps its session" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "[ ! ] Action Required | Fix the tests | project"
+
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $id"
+}
+
+@test "the blink in the Action Required title doesn't stop the match" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "[ . ] Action Required | Fix the tests | project"
+
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $id"
+}
+
+@test "restore doesn't resume a session whose client is waiting for an answer" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "Fix the tests | project"
+  tap save >/dev/null
+  tx select-pane -t work:cx -T "[ ! ] Action Required | Fix the tests | project"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  refute_contains "$(launches)" "codex resume"
+}
+
+@test "a name too long for the title is matched by what the title shows" {
+  name="Refactor the snapshot writer so that every generation is pruned"
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "$name" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "${name:0:45}... | project"
+
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $id"
+}
+
+@test "a name of exactly 48 characters isn't truncated" {
+  name="Refactor the snapshot writer so generations prun"
+  [ "${#name}" -eq 48 ]
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "$name" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "$name | project"
+
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $id"
+}
+
+@test "a name that starts with punctuation is matched" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "[WIP] fix tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "[ ! ] Action Required | [WIP] fix tests | project"
+
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $id"
+}
+
+@test "a save skipped after a restore doesn't bring back a removed snapshot" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "Fix the tests | project"
+  tap save >/dev/null
+  : > "$(SNAPSHOT_DIR)/.state.restoring"
+  rm -f "$(snapshot)"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "still settling"
+  [ ! -e "$(snapshot)" ]
+
+  clear_settling
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $id"
+}
+
+@test "a restored client on a conversation with another name isn't saved under the old id" {
+  old="$(new_uuid)"; new="$(new_uuid)"
+  ro="$(write_rollout "$old" "$HOME")"; rn="$(write_rollout "$new" "$HOME")"
+  write_thread "$old" "First task" "$HOME"
+  write_thread "$new" "Second task" "$HOME"
+  other="$(new_uuid)"; rx="$(write_rollout "$other" "$HOME")"
+  write_thread "$other" "Second task" "$HOME"
+  start_codex_server "$ro" "$rn" "$rx"
+  codex_client_pane cx "Second task | project" "resume $old"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+}
+
+@test "a restored client that started a new conversation isn't saved under the old id" {
+  old="$(new_uuid)"; ro="$(write_rollout "$old" "$HOME")"
+  write_thread "$old" "First task" "$HOME"
+  start_codex_server "$ro"
+  codex_client_pane cx "project" "resume $old"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+}
+
+@test "a restored client on the same conversation keeps its id when the name is ambiguous" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  ra="$(write_rollout "$a" "$HOME")"; rb="$(write_rollout "$b" "$HOME")"
+  write_thread "$a" "Same name" "$HOME"
+  write_thread "$b" "Same name" "$HOME"
+  start_codex_server "$ra" "$rb"
+  codex_client_pane cx "Same name | project" "resume $a"
+
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $a"
+}
