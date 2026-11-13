@@ -56,6 +56,28 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
 }
 
+# A process named claude with no registry entry and the session id in its
+# command line. The claude stub can't stand in here, because it replaces itself
+# with sleep, which drops its arguments. A copy of tail keeps them, on Linux and
+# macOS alike.
+argv_only_claude_running() { pgrep -f "resume-$1" >/dev/null 2>&1; }
+
+@test "a running session that save found by its command line is not resumed again" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  mkdir -p "$HOME/.stub/sleepers/argv"
+  cp "$(command -v tail)" "$HOME/.stub/sleepers/argv/claude"
+  : > "$HOME/.stub/resume-$a"
+  tx new-window -d -t work -n one -c "$HOME" "$HOME/.stub/sleepers/argv/claude -f $HOME/.stub/resume-$a"
+  wait_until 10 argv_only_claude_running "$a"
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "claude $a"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
 @test "a partly running window gets only its missing pane, in a new window" {
   save_pair
   tx kill-server
