@@ -305,6 +305,29 @@ launches() { cat "$HOME/stub-launches.log"; }
   assert_contains "$output" "has no recoverable codex session id"
 }
 
+@test "a restored client that moved on isn't saved under the old id when the server holds no rollouts" {
+  old="$(new_uuid)"; write_rollout "$old" "$HOME" >/dev/null
+  write_thread "$old" "First task" "$HOME"
+  start_codex_server
+  codex_client_pane cx "project" "resume $old"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+}
+
+@test "an unnamed session in another directory leaves a restored client's id alone" {
+  id="$(new_uuid)"; other="$(new_uuid)"
+  mkdir -p "$HOME/elsewhere"
+  ri="$(write_rollout "$id" "$HOME")"; ro="$(write_rollout "$other" "$HOME/elsewhere")"
+  write_thread "$id" "" "$HOME"
+  write_thread "$other" "" "$HOME/elsewhere"
+  start_codex_server "$ri" "$ro"
+  codex_client_pane cx "project" "resume $id"
+
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $id"
+}
+
 @test "a restored client is left unidentified when its name is ambiguous" {
   a="$(new_uuid)"; b="$(new_uuid)"
   ra="$(write_rollout "$a" "$HOME")"; rb="$(write_rollout "$b" "$HOME")"

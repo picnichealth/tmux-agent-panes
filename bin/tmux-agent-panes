@@ -487,8 +487,6 @@ dbs = sorted(glob.glob(os.path.join(home, "state_*.sqlite")),
              key=lambda p: [int(n) for n in re.findall(r"\d+", os.path.basename(p))])
 if not dbs:
     sys.exit(2)
-if not ids:
-    sys.exit(0)
 # The title is "<name> | <project>". A spinner comes first while a turn runs, and
 # "[ ! ] Action Required | " while Codex waits for an answer. Codex cuts a name
 # over 48 characters to 45 and "...".
@@ -496,11 +494,15 @@ shown = re.sub(r"^\W*(Action Required \| )?\W*", "", title).rsplit(" | ", 1)[0]
 def as_shown(name):
     return re.sub(r"^\W+", "", name if len(name) <= 48 else name[:45] + "...")
 db = sqlite3.connect("file:" + urllib.parse.quote(dbs[-1]) + "?mode=ro", uri=True)
-marks = ",".join("?" * len(ids))
-rows = [(i, name) for i, name, thread_cwd in db.execute(
-    "select id, name, cwd from threads where id in (%s) and archived = 0 "
-    "and id not in (select child_thread_id from thread_spawn_edges)" % marks, ids)
-    if os.path.realpath(thread_cwd) == os.path.realpath(cwd)]
+# A server that holds no rollouts leaves nothing to match by name, but the
+# checks on the command-line id below still apply.
+rows = []
+if ids:
+    marks = ",".join("?" * len(ids))
+    rows = [(i, name) for i, name, thread_cwd in db.execute(
+        "select id, name, cwd from threads where id in (%s) and archived = 0 "
+        "and id not in (select child_thread_id from thread_spawn_edges)" % marks, ids)
+        if os.path.realpath(thread_cwd) == os.path.realpath(cwd)]
 found = [i for i, name in rows if name and as_shown(name) == shown]
 if len(found) == 1:
     print(found[0])
