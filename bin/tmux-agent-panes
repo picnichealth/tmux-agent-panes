@@ -1205,8 +1205,13 @@ live_agent_panes() {
     else
       info="$(session_info_for_pid "$cpid" || true)"
     fi
-    [ -n "$info" ] || continue
     sid="${info%%$'\x1f'*}"
+    # The same fallback save uses: a Claude pane with no registry entry is
+    # identified by the id in its command line. Without it here, restore would
+    # resume a session that save recorded and that is still running.
+    if [ -z "$sid" ] && [ "$tool" != "codex" ]; then
+      sid="$(uuid_from_pid "$cpid")"
+    fi
     [ -n "$sid" ] || continue
     printf '%s\t%s\n' "$sid" "$win"
   done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{session_name}:#{window_index}' 2>/dev/null || true)
