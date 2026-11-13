@@ -25,6 +25,36 @@ teardown() { cleanup; }
   assert_contains "$output" "${b:0:8}"
 }
 
+@test "save ignores a registry entry whose procStart is another process's start" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window pair "$a"
+  claude_split pair "$b"
+  # What an entry left by an exited process looks like once its pid is reused.
+  set_registry_field "$b" procStart "$(other_proc_start "$b")"
+
+  tap save >/dev/null 2>&1
+  panes="$(snapshot_panes)"
+  assert_contains "$panes" "claude $a"
+  refute_contains "$panes" "$b"
+}
+
+@test "save takes a session id from a claude command line only after its resume flag" {
+  a="$(new_uuid)"; b="$(new_uuid)"; c="$(new_uuid)"; d="$(new_uuid)"
+  for s in "$a" "$b" "$c" "$d"; do write_transcript "$s" "$HOME"; done
+  claude_window registered "$a"
+  argv_claude_window flagged --resume "$b"
+  argv_claude_window config --mcp-config "$HOME/$c.json"
+  argv_claude_window forked --resume "$d" --fork-session
+
+  tap save >/dev/null 2>&1
+  panes="$(snapshot_panes)"
+  assert_contains "$panes" "claude $a"
+  assert_contains "$panes" "claude $b"
+  refute_contains "$panes" "$c"
+  refute_contains "$panes" "$d"
+}
+
 @test "save skips a state where every agent pane is a fresh, empty session" {
   tx new-window -d -t work -n fresh "claude"
   wait_until 10 pane_runs work:fresh claude

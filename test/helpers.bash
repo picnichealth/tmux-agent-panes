@@ -181,6 +181,36 @@ claude_split() {
   wait_until 10 claude_running "$sid"
 }
 
+# Open window $1 running a process named claude that has no registry entry,
+# with the remaining arguments as its command line. That is how a session looks
+# to save before Claude Code writes its entry. The claude stub can't stand in,
+# because it replaces itself with sleep, which drops its arguments. A copy of
+# bash keeps them, on Linux and macOS alike.
+argv_claude_window() {
+  local window="$1"; shift
+  mkdir -p "$HOME/.stub/sleepers/argv"
+  [ -x "$HOME/.stub/sleepers/argv/claude" ] || cp /bin/bash "$HOME/.stub/sleepers/argv/claude"
+  tx new-window -d -t work -n "$window" -c "$HOME" \
+    "$HOME/.stub/sleepers/argv/claude -c 'while :; do sleep 60; done' claude $*"
+  wait_until 10 pane_runs "work:$window" claude
+}
+
+# A procStart that names a different process start than session $1's entry
+# does: one clock tick later on Linux, an hour earlier on macOS, whose check
+# allows two seconds of difference.
+other_proc_start() {
+  python3 - "$(registry_file "$1")" <<'PY'
+import calendar, json, sys, time
+v = str(json.load(open(sys.argv[1]))["procStart"])
+if v.isdigit():
+    print(int(v) + 1)
+else:
+    fmt = "%a %b %d %H:%M:%S %Y"
+    t = calendar.timegm(time.strptime(" ".join(v.split()), fmt))
+    print(time.strftime(fmt, time.gmtime(t - 3600)))
+PY
+}
+
 # The registry file of a running session.
 registry_file() {
   grep -l "\"$1\"" "$HOME"/.claude/sessions/*.json | head -1

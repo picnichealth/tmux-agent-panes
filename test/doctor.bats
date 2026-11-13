@@ -47,6 +47,14 @@ teardown() { cleanup; }
   assert_contains "$output" "${b:0:8}"
 }
 
+@test "doctor counts a Claude pane with no registry entry by its command line" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  argv_claude_window one --resume "$a"
+  tap save >/dev/null
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+}
+
 @test "doctor ignores a registry file whose process has exited" {
   sleep 0 & dead=$!; wait "$dead"
   printf '{"pid": %s, "sessionId": "ffffffff-6666-4666-8666-ffffffffffff", "name": "exited", "procStart": "1"}\n' \

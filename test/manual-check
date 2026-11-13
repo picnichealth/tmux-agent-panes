@@ -32,7 +32,7 @@ fi
 # restore attaches to the server when it runs outside tmux with a terminal for
 # its output. Unsetting TMUX makes that the same wherever this is run from, and
 # capturing restore's output below means it never attaches.
-unset TMUX TMUX_PANE
+unset TMUX TMUX_PANE BASH_ENV ENV
 if tx list-sessions >/dev/null 2>&1; then die "a tmux server named $sock is already running"; fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/tap-manual.XXXXXX")"
@@ -52,6 +52,10 @@ trap 'exit 130' INT TERM
 # your profile or rc files: a profile that starts the tmux-agent-panes timer would
 # start it with this check's settings, and the timer outlives the script. So a
 # wrapper your shell config defines around `claude` or `codex` isn't exercised.
+# `--norc --noprofile` doesn't cover everything: tmux runs each pane's command
+# through `bash -c`, a non-interactive shell, which first sources the file that
+# BASH_ENV names. The server inherits this script's environment, so BASH_ENV is
+# unset above, and ENV with it, which sh reads the same way.
 # A session with no agent in it starts the server, so that the environment check
 # below runs before any real session does.
 #
