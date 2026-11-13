@@ -164,11 +164,15 @@ is_running_here() {
 # through `tmux -L "$TMUX_CLAUDE_PANES_SOCKET"` when that variable is set, which
 # is what a test run does to point the timer at a throwaway server. It passes
 # -u like the tool's tmux_cmd, so the two make the same kind of client call.
+#
+# Bounded like the save below, because a server that has stopped answering would
+# otherwise hold the cycle, and every later save, forever. `start` refuses to run
+# without a timeout command, so TIMEOUT_BIN is set by the time this runs.
 tmux_server_visible() {
   if [ -n "${TMUX_CLAUDE_PANES_SOCKET:-}" ]; then
-    tmux -u -L "$TMUX_CLAUDE_PANES_SOCKET" list-panes -a >/dev/null 2>&1
+    "$TIMEOUT_BIN" 10 tmux -u -L "$TMUX_CLAUDE_PANES_SOCKET" list-panes -a >/dev/null 2>&1
   else
-    tmux -u list-panes -a >/dev/null 2>&1
+    "$TIMEOUT_BIN" 10 tmux -u list-panes -a >/dev/null 2>&1
   fi
 }
 
