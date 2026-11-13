@@ -47,8 +47,8 @@ isolate() {
   # name, because a script's process name is its interpreter's.
   cp "$(command -v sleep)" "$HOME/.stub/sleepers/claude"
   cp "$(command -v sleep)" "$HOME/.stub/sleepers/codex"
-  mkdir -p "$HOME/.stub/sleepers/tail"
-  cp "$(command -v tail)" "$HOME/.stub/sleepers/tail/codex"
+  mkdir -p "$HOME/.stub/sleepers/bash"
+  cp /bin/bash "$HOME/.stub/sleepers/bash/codex"
   : > "$HOME/stub-launches.log"
 
   # Refuse to go on unless the isolation holds.

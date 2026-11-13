@@ -293,6 +293,18 @@ launches() { cat "$HOME/stub-launches.log"; }
   assert_contains "$output" "has no recoverable codex session id"
 }
 
+@test "a restored client that left an unnamed conversation with /new isn't saved under the old id" {
+  old="$(new_uuid)"; new="$(new_uuid)"
+  ro="$(write_rollout "$old" "$HOME")"; rn="$(write_rollout "$new" "$HOME")"
+  write_thread "$old" "" "$HOME"
+  write_thread "$new" "" "$HOME"
+  start_codex_server "$ro" "$rn"
+  codex_client_pane cx "project" "resume $old"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+}
+
 @test "a restored client is left unidentified when its name is ambiguous" {
   a="$(new_uuid)"; b="$(new_uuid)"
   ra="$(write_rollout "$a" "$HOME")"; rb="$(write_rollout "$b" "$HOME")"

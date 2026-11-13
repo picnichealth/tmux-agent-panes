@@ -468,7 +468,9 @@ codex_session_for_pid() {
 # so this fails with 2 rather than 1 when it can't be trusted: when that session
 # has a name and the title doesn't show it, because the client has moved on to
 # another session, when the name is ambiguous, and when the lookup can't run,
-# because a change to Codex's internals is no reason to guess.
+# because a change to Codex's internals is no reason to guess. A session with no
+# name looks the same as the one /new starts, which has no name either, so its
+# id is trusted only while no other open session in the directory is unnamed.
 codex_session_by_name() {
   local title="$1" cwd="$2" resumed="${3:-}" codex_home="${CODEX_HOME:-$HOME/.codex}" server id path
   [ -n "$title" ] && [ -n "$cwd" ] || return 2
@@ -495,11 +497,11 @@ def as_shown(name):
     return re.sub(r"^\W+", "", name if len(name) <= 48 else name[:45] + "...")
 db = sqlite3.connect("file:" + urllib.parse.quote(dbs[-1]) + "?mode=ro", uri=True)
 marks = ",".join("?" * len(ids))
-rows = db.execute(
+rows = [(i, name) for i, name, thread_cwd in db.execute(
     "select id, name, cwd from threads where id in (%s) and archived = 0 "
     "and id not in (select child_thread_id from thread_spawn_edges)" % marks, ids)
-found = [i for i, name, thread_cwd in rows
-         if name and as_shown(name) == shown and os.path.realpath(thread_cwd) == os.path.realpath(cwd)]
+    if os.path.realpath(thread_cwd) == os.path.realpath(cwd)]
+found = [i for i, name in rows if name and as_shown(name) == shown]
 if len(found) == 1:
     print(found[0])
     sys.exit(0)
@@ -507,6 +509,8 @@ if found:
     sys.exit(2)
 named = db.execute("select name from threads where id = ?", (resumed,)).fetchone()
 if named and named[0] and as_shown(named[0]) != shown:
+    sys.exit(2)
+if resumed and not (named and named[0]) and any(not name and i != resumed for i, name in rows):
     sys.exit(2)
 ' "$codex_home" "$title" "$cwd" "$resumed" 2>/dev/null)" || return 2
   [ -n "$id" ] || return 1
@@ -1312,7 +1316,7 @@ quote_resume_arg() {
 
 # "sessionId<TAB>session:window" for every live agent pane on the tmux server,
 # resolved the same way `save` resolves a pane (walk the pane's process tree,
-# read the registry — or, for codex, the open rollout file — and reject a
+# read the registry — or, for codex, codex_session_for_pid — and reject a
 # PID-reuse mismatch).
 #
 # restore subtracts these, so a session that is already up is never resumed a
