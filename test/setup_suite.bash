@@ -16,8 +16,11 @@ setup_suite() {
 teardown_suite() {
   local after="$BATS_SUITE_TMPDIR/real-sessions-after"
   real_tmux_sessions > "$after"
-  if ! diff "$TAP_REAL_SESSIONS_BEFORE" "$after" >&2; then
-    echo "the sessions on your real tmux server changed while the suite ran" >&2
+  # Counts only: the names are your real sessions', and CI logs are public.
+  if ! cmp -s "$TAP_REAL_SESSIONS_BEFORE" "$after"; then
+    echo "the sessions on your real tmux server changed while the suite ran:" \
+      "$(wc -l < "$TAP_REAL_SESSIONS_BEFORE" | tr -d ' ') before," \
+      "$(wc -l < "$after" | tr -d ' ') after" >&2
     return 1
   fi
 }
