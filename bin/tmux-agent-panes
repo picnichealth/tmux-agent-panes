@@ -18,10 +18,11 @@
 #
 # restore builds each window fresh and only then reapplies its saved layout, which
 # is what reproduces the window you lost. It behaves the same whether or not you
-# are already in tmux: outside it attaches afterwards, inside it does not, because
-# tmux refuses a nested attach — you simply end up with one extra pane, the one you
-# ran it from. For putting a single session back beside what you are doing,
-# `claude --resume <id>` is more direct; `list` prints the ids.
+# are already in tmux: outside it attaches afterwards once every pane has come
+# up, inside it does not, because tmux refuses a nested attach — you simply end
+# up with one extra pane, the one you ran it from. For putting a single session
+# back beside what you are doing, `claude --resume <id>` is more direct; `list`
+# prints the ids.
 #
 # A session that already has a live Claude is never resumed twice. restore
 # subtracts, by session id, every session already running in a tmux pane: all of
@@ -432,20 +433,27 @@ PY
 # of a background session — a /fork's `claude attach`, or a conversation
 # parked in the background — reports that background session instead.
 session_info_for_pid() {
-  local pid="$1" f="$REGISTRY_DIR/$1.json" start job bgpid
-  if [ ! -f "$f" ]; then
-    # A /fork runs as a background session under the Claude daemon, and its
-    # pane runs only `claude attach <job>`, a client with no registry entry of
-    # its own. The session is the background process the client attached to.
-    job="$(attach_job_of_pid "$pid")"
-    [ -n "$job" ] || return 1
-    for bgpid in $(bg_pids_for_job "$job"); do
-      # Recursing is safe: each candidate has a registry entry, so this
-      # branch is not taken again.
-      session_info_for_pid "$bgpid" && return 0
-    done
-    return 1
-  fi
+  local job bgpid
+  registry_session_for_pid "$1" && return 0
+  # A /fork runs as a background session under the Claude daemon, and its pane
+  # runs only `claude attach <job>`, a client with no registry entry of its own.
+  # The session is the background process the client attached to. This is tried
+  # whenever no entry describes the process, not only when there is no file:
+  # an entry outlives its process, so after a restart a client can get the pid
+  # of a file that describes another one.
+  job="$(attach_job_of_pid "$1")"
+  [ -n "$job" ] || return 1
+  for bgpid in $(bg_pids_for_job "$job"); do
+    registry_session_for_pid "$bgpid" && return 0
+  done
+  return 1
+}
+
+# session_info_for_pid for a process that has a registry entry of its own,
+# following a parked conversation to its background session.
+registry_session_for_pid() {
+  local pid="$1" f="$REGISTRY_DIR/$1.json" start bgpid
+  [ -f "$f" ] || return 1
   start="$(proc_start_of "$pid")"
   # No start time means no such process: the registry file outlived it.
   [ -n "$start" ] || return 1
@@ -459,8 +467,9 @@ session_info_for_pid() {
     # conversation before the move, so the live session is the background
     # one. The stale entry is the answer only when no background process for
     # the job is running.
+    # A background entry is never followed further, so this recursion ends.
     for bgpid in $(bg_pids_for_job "$parked"); do
-      session_info_for_pid "$bgpid" && return 0
+      registry_session_for_pid "$bgpid" && return 0
     done
   fi
   printf '%s\n' "$own" | sed -n 1p
@@ -2125,7 +2134,7 @@ cmd_doctor() {
     # for every Claude that was running.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
-    local live_in_tmux="" live_outside="" unidentified_codex=0 rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
+    local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
     local clpane clagent clpid cltool
     for rf in "$REGISTRY_DIR"/*.json; do
       [ -f "$rf" ] || continue
@@ -2147,12 +2156,26 @@ cmd_doctor() {
     # for the same reason as above: it is in no pane and can never reach a
     # snapshot. As in save, only the shallowest agent in a pane counts, so a
     # `codex exec` run inside a Claude session isn't taken for a session of its
-    # own.
+    # own. Claude panes attached to a background session are found here too.
     while IFS=$'\t' read -r cxpane cxpath cxtitle; do
       [ -n "$cxpane" ] || continue
       cxagent="$(agent_pid_for_pane "$cxpane" || true)"
       [ -n "$cxagent" ] || continue
       IFS=$'\t' read -r cxpid cxtool <<<"$cxagent"
+      if [ "$cxtool" = "claude" ]; then
+        # A /fork's `claude attach` client has no registry entry of its own, so
+        # the loop over the registry never reaches it. Its background session's
+        # entry is found there, but that process runs outside tmux.
+        [ -n "$(attach_job_of_pid "$cxpid")" ] || continue
+        cxinfo="$(session_info_for_pid "$cxpid" 2>/dev/null || true)"
+        if [ -z "$cxinfo" ]; then
+          unidentified_attach=$((unidentified_attach + 1))
+          continue
+        fi
+        name="${cxinfo#*$'\x1f'}"; name="${name%%$'\x1f'*}"
+        live_in_tmux="${live_in_tmux}${cxinfo%%$'\x1f'*}	${name:-(unnamed)}"$'\n'
+        continue
+      fi
       [ "$cxtool" = "codex" ] || continue
       cxinfo="$(codex_session_for_pid "$cxpid" "$cxtitle" "$cxpath" 2>/dev/null || true)"
       if [ -z "$cxinfo" ]; then
@@ -2188,7 +2211,7 @@ cmd_doctor() {
     # exists to report.
     local py_rc=0
     TCP_LIVE_IN_TMUX="$live_in_tmux" TCP_LIVE_OUTSIDE="$live_outside" \
-      TCP_UNIDENTIFIED_CODEX="$unidentified_codex" \
+      TCP_UNIDENTIFIED_CODEX="$unidentified_codex" TCP_UNIDENTIFIED_ATTACH="$unidentified_attach" \
       "$PY_BIN" - "$SNAP_DIR" <<'PY' || py_rc=$?
 import glob, json, os, re, sys, time
 snap_dir = sys.argv[1]
@@ -2250,13 +2273,16 @@ def sessions(var):
     return out
 
 live, outside = sessions('TCP_LIVE_IN_TMUX'), sessions('TCP_LIVE_OUTSIDE')
+# A background session with a pane attached to it is in tmux through that pane.
+outside = {k: v for k, v in outside.items() if k not in live}
 missing = {k: v for k, v in live.items() if k not in saved_ids}
 unidentified = int(os.environ.get('TCP_UNIDENTIFIED_CODEX', '0'))
+unidentified_attach = int(os.environ.get('TCP_UNIDENTIFIED_ATTACH', '0'))
 
 if outside:
     print(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
           f"those on purpose, so a snapshot is not expected to hold them")
-if not live and not unidentified:
+if not live and not unidentified and not unidentified_attach:
     print("  --    no live agent sessions in a tmux pane")
 elif live and not missing:
     print(f"  ok    all {len(live)} live session(s) appear in a snapshot")
@@ -2268,10 +2294,14 @@ elif missing:
 if unidentified:
     print(f"  WARN  {unidentified} live Codex pane(s) have no session id, so a restore would open a fresh codex there")
     print("        a later save finds a session Codex hasn't named yet, and `save` warns about each pane")
+if unidentified_attach:
+    print(f"  WARN  {unidentified_attach} live Claude pane(s) attached to a background session have no session id, "
+          f"so a restore would search for them by pane title")
+    print("        the background session each one attached to is no longer running, and `save` warns about each pane")
 
 # An unreadable snapshot counts too. It is printed as a WARN above, and without
 # this the run could report "no problems found" directly below that line.
-sys.exit(3 if (missing or unreadable or unidentified) else 0)
+sys.exit(3 if (missing or unreadable or unidentified or unidentified_attach) else 0)
 PY
     case "$py_rc" in
       0) ;;
@@ -2310,9 +2340,9 @@ PY
 }
 
 # One restore, whether or not you are in tmux: it rebuilds every session, window
-# and pane the snapshot holds. Outside tmux it attaches afterwards; inside it
-# cannot, because tmux refuses a nested attach, so you end up with one extra
-# pane — the one you ran it from.
+# and pane the snapshot holds. Outside tmux it attaches afterwards, once every
+# pane has come up; inside it cannot, because tmux refuses a nested attach, so
+# you end up with one extra pane — the one you ran it from.
 #
 # Both save and restore need tmux on PATH and nothing more. Neither needs to be
 # running inside a tmux client: save walks the whole server with `list-panes -a`,

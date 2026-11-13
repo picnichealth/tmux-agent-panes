@@ -72,6 +72,27 @@ save_forked_pane() {
   assert_contains "$output" "no recoverable session id"
 }
 
+@test "an attach client is identified even when a stale registry file has its pid" {
+  A="$(new_uuid)"; JOB="${A:0:8}"
+  write_transcript "$A" "$HOME"
+  start_bg_session "$A" "$JOB"
+  tx new-window -d -t work -n forked -c "$HOME" "claude attach $JOB"
+  wait_until 10 attach_running "$JOB"
+  # A registry file outlives its process, so after a restart a new process can
+  # get the pid of a file that describes another one.
+  cpid="$(pgrep -f "claude attach $JOB" | head -1)"
+  python3 - "$HOME/.claude/sessions/$cpid.json" "$cpid" "$(new_uuid)" <<'PY'
+import json, sys
+path, pid, sid = sys.argv[1:4]
+json.dump({"pid": int(pid), "sessionId": sid, "cwd": "",
+           "procStart": "Mon Jan  1 00:00:00 2024"}, open(path, "w"))
+PY
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "claude $A"
+}
+
 @test "save follows a conversation parked in the background to its live session" {
   A="$(new_uuid)"; B="$(new_uuid)"; JOB="${B:0:8}"
   write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
