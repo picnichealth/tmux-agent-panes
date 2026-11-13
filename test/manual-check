@@ -39,22 +39,28 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/tap-manual.XXXXXX")"
 export TMUX_CLAUDE_PANES_SOCKET="$sock"
 export TMUX_CLAUDE_PANES_DIR="$work/snapshots"
 mkdir "$TMUX_CLAUDE_PANES_DIR"
+printf '%s\n' 'set -g default-shell /bin/bash' 'set -g default-command "bash --norc --noprofile"' \
+  > "$work/tmux.conf"
 # tmux can leave the socket file behind after kill-server, so remove that too.
 socket_file="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$sock"
 trap 'tx kill-server >/dev/null 2>&1 || true; rm -rf "$work"; rm -f "$socket_file"' EXIT
 trap 'exit 130' INT TERM
 
-# The server reads no config file, because a config can load plugins that save
-# a server's state on a timer, and this server's state would then replace your
-# real one's. A session with no agent in it starts the server, so that the
-# environment check below runs before any real session does.
+# The server reads its own config file, not yours, because a config can load
+# plugins that save a server's state on a timer, and this server's state would
+# then replace your real one's. That config also starts each pane's shell without
+# your profile or rc files: a profile that starts the tmux-agent-panes timer would
+# start it with this check's settings, and the timer outlives the script. So a
+# wrapper your shell config defines around `claude` or `codex` isn't exercised.
+# A session with no agent in it starts the server, so that the environment check
+# below runs before any real session does.
 #
 # That check matters because Claude Code's SessionStart hook, if you installed
 # it, runs `tmux-agent-panes save` with the session's environment. A pane that
 # lacked TMUX_CLAUDE_PANES_DIR would save this server's panes over your real
 # snapshot.
 start_server() {
-  tx -f /dev/null new-session -d -s tap-holder
+  tx -f "$work/tmux.conf" new-session -d -s tap-holder
   local var
   for var in TMUX_CLAUDE_PANES_SOCKET TMUX_CLAUDE_PANES_DIR; do
     [ "$(tx show-environment -g "$var" 2>/dev/null)" = "$var=${!var}" ] \
@@ -65,12 +71,15 @@ start_server() {
 # What a pane shows now, with its scrollback.
 pane_text() { tx capture-pane -p -J -S -300 -t "$1"; }
 
-# The panes in the session that don't show the expected answer yet.
+# The panes in the session that don't show the expected answer yet, and
+# `closed` when fewer panes are left than there are agents.
 unanswered() {
-  local p
+  local p count=0
   for p in $(tx list-panes -t "$session" -F '#{pane_id}' 2>/dev/null); do
+    count=$((count + 1))
     pane_text "$p" | grep -qF "$expect" || printf '%s ' "$p"
   done
+  [ "$count" -ge "${#agents[@]}" ] || printf 'closed '
 }
 
 # A CLI that hasn't answered after a while is usually showing a question of its
@@ -108,6 +117,10 @@ wait_for_answers() {
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
       for p in $missing; do
+        if [ "$p" = closed ]; then
+          echo "--- a pane closed before it showed $expect"
+          continue
+        fi
         echo "--- pane $p ($(tx display-message -p -t "$p" '#{pane_current_command}')) never showed $expect:"
         tx capture-pane -p -t "$p"
       done
