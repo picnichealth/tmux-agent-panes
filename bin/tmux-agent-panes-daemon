@@ -117,6 +117,13 @@ pid_is_daemon() {
   # of those would report a stopped timer as running — or, from `stop`, signal
   # something unrelated. The real daemon is always `bash <path>/...-daemon _run`.
   case "$args" in *tmux-agent-panes-daemon\ _run*) return 0 ;; esac
+  # The project was first named tmux-claude-panes, which is why the pidfile's
+  # directory still carries that name. A timer started from a copy of that
+  # version, whose script is tmux-claude-panes-daemon or
+  # tmux-claude-panes-daemon.sh, writes the same pidfile. It is matched too, so
+  # `stop` and `restart` stop it rather than delete its pidfile and start a
+  # second timer beside it.
+  case "$args" in *tmux-claude-panes-daemon\ _run* | *tmux-claude-panes-daemon.sh\ _run*) return 0 ;; esac
   return 1
 }
 
@@ -166,6 +173,7 @@ is_running_here() {
 # Bounded like the save below, because a server that has stopped answering would
 # otherwise hold the cycle, and every later save, forever. `start` refuses to run
 # without a timeout command, so TIMEOUT_BIN is set by the time this runs.
+# Exits 124, the timeout's own status, when the server doesn't answer in time.
 tmux_server_visible() {
   if [ -n "${TMUX_CLAUDE_PANES_SOCKET:-}" ]; then
     "$TIMEOUT_BIN" 10 tmux -u -L "$TMUX_CLAUDE_PANES_SOCKET" list-panes -a >/dev/null 2>&1
@@ -174,9 +182,9 @@ tmux_server_visible() {
   fi
 }
 
-# Whether the last cycle could see a server: "" before the first cycle, then yes
-# or no. Deliberately not `local` to run_cycle — it is what makes the log record
-# a change rather than a state.
+# Whether the last cycle could see a server: "" before the first cycle, then yes,
+# no, or timeout for a server that didn't answer. Deliberately not `local` to
+# run_cycle — it is what makes the log record a change rather than a state.
 TMUX_SERVER_SEEN=""
 
 # One save records the whole tmux state — every session, window and pane.
@@ -199,7 +207,15 @@ run_cycle() {
   # first cycle always counts as a transition, so a daemon that can never see a
   # server says so once, at the top of its log. A server appearing needs no line
   # of its own: the save that follows is the record.
-  if ! tmux_server_visible; then
+  local probe=0
+  tmux_server_visible || probe=$?
+  if [ "$probe" -eq 124 ]; then
+    if [ "$TMUX_SERVER_SEEN" != "timeout" ]; then
+      TMUX_SERVER_SEEN=timeout
+      log "the tmux server didn't answer within 10 seconds — skipping this cycle"
+    fi
+    return 0
+  elif [ "$probe" -ne 0 ]; then
     if [ "$TMUX_SERVER_SEEN" != "no" ]; then
       TMUX_SERVER_SEEN=no
       log "no tmux server visible from this container — nothing to snapshot"
@@ -254,35 +270,7 @@ run_daemon() {
 
 start_daemon() {
   validate_interval
-  # The snapshot the tool writes is mode 0600, because it records session ids,
-  # working directories and conversation titles. The log carries a subset of the
-  # same content — a save's warnings quote pane titles — so it is created under
-  # the same restriction rather than under the workspace's 022 default.
-  umask 077
-  if [ -e "$OPTOUT_MARKER" ]; then
-    # Exit 0 on purpose: a login script may run `start` every time, and an
-    # opted-out machine declining is success, not failure.
-    echo "tmux-claude-panes is disabled on this workspace ($OPTOUT_MARKER) — not starting."
-    return 0
-  fi
-  # A machine with no tmux is a normal state, not a broken one — exit 0 so a
-  # login script does not report a failure for a machine that does not use it.
-  if ! command -v tmux >/dev/null 2>&1; then
-    echo "tmux is not installed — nothing to snapshot, not starting."
-    return 0
-  fi
-  if [ -z "$TOOL" ]; then
-    echo "No tmux-agent-panes found beside this script or on PATH — not starting."
-    return 0
-  fi
-  # Same shape as the two declines above: a machine without a bounded-run
-  # command is a machine this daemon should not run on, not a failure of setup.
-  # Declining before the `nohup` below is the point — a check that ran after it
-  # would leave a spawned process behind.
-  if [ -z "$TIMEOUT_BIN" ]; then
-    echo "Neither 'timeout' nor 'gtimeout' is on PATH, so a save cannot be bounded — not starting."
-    return 0
-  fi
+  start_allowed || return 0
   # Concurrent starts are ordinary: a login that opens several terminals runs the
   # shell profile in each at once. Each one would otherwise find no daemon and
   # spawn its own, the pidfile would name only the last, and `stop` would leave
@@ -295,6 +283,68 @@ start_daemon() {
   start_daemon_locked || rc=$?
   rmdir "$STARTLOCK" 2>/dev/null || true
   return "$rc"
+}
+
+# Stop the timer and start it again, under the start lock, so a start or another
+# restart running at the same moment can't come between the two. Without the
+# lock, a restart's stop could remove the pidfile a concurrent start had just
+# written, and the timer that start launched would run on with no pidfile,
+# invisible to `stop` and `status`, beside the next one.
+restart_daemon() {
+  validate_interval
+  acquire_start_lock || {
+    echo "Another start has held $STARTLOCK for too long — not restarting." >&2
+    return 1
+  }
+  local rc=0
+  # Bail if the old daemon outlived `stop`: it kept its pidfile on purpose, so a
+  # start would report "already running" and restart would exit 0 having
+  # restarted nothing.
+  if stop_daemon; then
+    if start_allowed; then
+      sleep 1
+      start_daemon_locked || rc=$?
+    fi
+  else
+    rc=1
+  fi
+  rmdir "$STARTLOCK" 2>/dev/null || true
+  return "$rc"
+}
+
+# The reasons not to start at all, each printed, and each a success rather than
+# a failure. Returns 1 when the timer shouldn't start.
+start_allowed() {
+  # The snapshot the tool writes is mode 0600, because it records session ids,
+  # working directories and conversation titles. The log carries a subset of the
+  # same content — a save's warnings quote pane titles — so it is created under
+  # the same restriction rather than under the workspace's 022 default.
+  umask 077
+  if [ -e "$OPTOUT_MARKER" ]; then
+    # Exit 0 on purpose: a login script may run `start` every time, and an
+    # opted-out machine declining is success, not failure.
+    echo "tmux-claude-panes is disabled on this workspace ($OPTOUT_MARKER) — not starting."
+    return 1
+  fi
+  # A machine with no tmux is a normal state, not a broken one — exit 0 so a
+  # login script does not report a failure for a machine that does not use it.
+  if ! command -v tmux >/dev/null 2>&1; then
+    echo "tmux is not installed — nothing to snapshot, not starting."
+    return 1
+  fi
+  if [ -z "$TOOL" ]; then
+    echo "No tmux-agent-panes found beside this script or on PATH — not starting."
+    return 1
+  fi
+  # Same shape as the two declines above: a machine without a bounded-run
+  # command is a machine this daemon should not run on, not a failure of setup.
+  # Declining before the `nohup` below is the point — a check that ran after it
+  # would leave a spawned process behind.
+  if [ -z "$TIMEOUT_BIN" ]; then
+    echo "Neither 'timeout' nor 'gtimeout' is on PATH, so a save cannot be bounded — not starting."
+    return 1
+  fi
+  return 0
 }
 
 # `mkdir` as the test-and-set, for the reason the tool's snapshot lock gives: it
@@ -350,13 +400,20 @@ start_daemon_locked() {
   fi
 }
 
+# Remove the pidfile only while it still names pid $1. A start that ran in the
+# meantime has written its own timer's pid there, and removing that would hide
+# a running timer.
+remove_pidfile_of() {
+  [ "$(cat "$PIDFILE" 2>/dev/null)" != "$1" ] || rm -f "$PIDFILE"
+}
+
 stop_daemon() {
-  if ! is_running; then
+  local pid; pid=$(cat "$PIDFILE" 2>/dev/null || true)
+  if ! pid_is_daemon "$pid"; then
     echo "Daemon is not running"
-    rm -f "$PIDFILE"
+    remove_pidfile_of "$pid"
     return 0
   fi
-  local pid; pid=$(cat "$PIDFILE")
   echo "Stopping daemon (PID: $pid)..."
   kill "$pid" 2>/dev/null || true
 
@@ -364,7 +421,7 @@ stop_daemon() {
   # and the TERM trap removes the pidfile while the process is still exiting.
   for _ in $(seq 1 50); do
     if ! pid_is_daemon "$pid"; then
-      rm -f "$PIDFILE"; echo "Daemon stopped"; return 0
+      remove_pidfile_of "$pid"; echo "Daemon stopped"; return 0
     fi
     sleep 0.1
   done
@@ -373,7 +430,7 @@ stop_daemon() {
   pid_is_daemon "$pid" && kill -9 "$pid" 2>/dev/null
   for _ in $(seq 1 50); do
     if ! pid_is_daemon "$pid"; then
-      rm -f "$PIDFILE"; echo "Daemon stopped (forced)"; return 0
+      remove_pidfile_of "$pid"; echo "Daemon stopped (forced)"; return 0
     fi
     sleep 0.1
   done
@@ -404,18 +461,21 @@ status_daemon() {
 
 # ─── Main ────────────────────────────────────────────────────────────────────
 
+usage() { echo "Usage: $(basename "$0") start|stop|status|restart"; }
+
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  # Check every argument, not only $1: `start --help` would otherwise start the timer.
+  for arg in "$@"; do
+    case "$arg" in -h | --help) usage; exit 0 ;; esac
+  done
   case "${1:-}" in
     start)   start_daemon ;;
     stop)    stop_daemon ;;
     status)  status_daemon ;;
-    # Two guards, in this order. The interval is checked before anything stops,
-    # because start_daemon would otherwise reject it after the stop and leave
-    # nothing running. Then bail if the old daemon outlived `stop`: it kept its
-    # pidfile on purpose, so start_daemon would report "already running" and
-    # restart would exit 0 having restarted nothing.
-    restart) validate_interval; stop_daemon || exit 1; sleep 1; start_daemon ;;
+    # The interval is checked before anything stops, because a start would
+    # otherwise reject it after the stop and leave nothing running.
+    restart) restart_daemon ;;
     _run)    run_daemon ;;
-    *) echo "Usage: $(basename "$0") start|stop|status|restart" >&2; exit 2 ;;
+    *) usage >&2; exit 2 ;;
   esac
 fi
