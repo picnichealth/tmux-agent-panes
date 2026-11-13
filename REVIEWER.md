@@ -9,13 +9,17 @@ This repository is meant to be public, and PicnicAI maintains it alongside priva
 Flag these:
 
 - **Private code and systems:** the name or path of a private repository, internal service, hostname, cluster, or development environment.
-- **Private work tracking:** a ticket ID, or a link to an issue tracker, chat, internal document, dashboard, or agent session.
+- **Private work tracking:** a ticket ID, or a link to an issue tracker, chat, internal document, or dashboard.
 - **People:** a work email address, or a person's name outside a commit's authorship. Commits use GitHub `noreply` addresses.
 - **Customers and the business:** anything about patients, studies, sponsors, customers, or unreleased plans.
 - **Credentials:** tokens, keys, private notification topics, or anything that grants access.
-- **Real local data:** a real home directory, session ID, transcript, pane title, or snapshot in a fixture or an example. Use invented values.
+- **Real local data:** a real session ID, transcript, pane title, or snapshot in a fixture or an example. Use invented values.
 
 These are public, so don't flag them: the `picnichealth` GitHub organization and this repository's URLs, the copyright line in `LICENSE`, the contact in `CODE_OF_CONDUCT.md`, the Maintenance section of the README, and this repository's automated review comments, with their hidden markers and the labels the review adds.
+
+These are not private on their own, so don't flag them: generic file paths, such as a home directory or the layout of a checkout; the names of tools; and links to third-party services that only their owner can open, such as an agent-session link. A path, name, or link is still private when it shows something in the list above, such as an internal hostname, a private repository, or a work email.
+
+Commits that force-pushes replaced before this repository was published stay reachable on GitHub. The maintainers reviewed their contents and judged them not sensitive, so don't flag them.
 
 When you report one of these, give the file and line and describe the kind of information. Don't repeat the private text, because the review comment is published too. Don't add private examples to this file for the same reason.
 
