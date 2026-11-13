@@ -118,6 +118,25 @@ PY
   refute_contains "$(launches)" "attach ${S:0:8}"
 }
 
+@test "a background entry in a file named after another pid isn't followed" {
+  A="$(new_uuid)"; JOB="${A:0:8}"
+  write_transcript "$A" "$HOME"
+  claude_window parked "$A"
+  set_registry_field "$A" parkedJobId "$JOB"
+  # An entry that says it is the background process for the job, but names the
+  # parked pane's own process, in a file of its own.
+  pid="$(basename "$(registry_file "$A")" .json)"
+  python3 - "$HOME/.claude/sessions/1.json" "$pid" "$JOB" "$A" <<'PY'
+import json, sys
+path, pid, job, sid = sys.argv[1:5]
+json.dump({"pid": int(pid), "sessionId": sid, "kind": "bg", "jobId": job}, open(path, "w"))
+PY
+
+  run "$TIMEOUT_BIN" 20 "$TOOL" save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "claude $A"
+}
+
 @test "save follows a conversation parked in the background to its live session" {
   A="$(new_uuid)"; B="$(new_uuid)"; JOB="${B:0:8}"
   write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"

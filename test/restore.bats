@@ -188,6 +188,14 @@ PY2
   assert_contains "$(launches)" ":: --resume Foo bar"
 }
 
+@test "a pane whose title is only decorations starts a fresh claude, not an empty search" {
+  untitled_pane_restore "[done] ✳ "
+  [ "$status" -eq 0 ]
+  wait_until 10 bash -c "grep -qE ' :: \$' '$HOME/stub-launches.log'"
+  refute_contains "$(launches)" "--resume "$'\n'
+  [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
+}
+
 @test "a pane whose directory is gone opens in its checkout" {
   make_checkout
   A="$(new_uuid)"; write_transcript "$A" "$CHECKOUT"
