@@ -11,7 +11,7 @@ Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT
 - **Run shellcheck** the way the workflow does: `shellcheck -e SC2016 bin/tmux-agent-panes bin/tmux-agent-panes-daemon scripts/session-start test/helpers.bash test/setup_suite.bash test/stubs/claude test/stubs/codex test/run-in-docker test/manual-check`.
 - **Keep the scripts working under bash 3.2,** the version macOS ships. That rules out `mapfile`, and an array expanded under `set -u` needs a guard for the empty case.
 - **Keep Linux and macOS both working.** Code that reads `/proc` goes behind the existing shims, which have a branch for each platform.
-- **To try a change to the Claude Code plugin,** start Claude Code with `claude --plugin-dir .` from your clone. It loads the plugin from the clone for that session only, without installing it. `claude plugin validate --strict .` checks the manifests and `hooks/hooks.json`.
+- **To try a change to the Claude Code plugin,** start Claude Code with `claude --plugin-dir .` from your clone. It loads the plugin from the clone for that session only, without installing it. Start it outside tmux, or with the opt-out marker `~/.claude/no-tmux-claude-panes` present: inside tmux, the clone's hook saves your own tmux server to your own snapshots, and replaces your running timer with one from the clone. `claude plugin validate --strict .` checks the manifests and `hooks/hooks.json`.
 
 ## Releasing
 

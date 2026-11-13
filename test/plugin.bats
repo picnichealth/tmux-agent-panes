@@ -191,6 +191,21 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
 }
 
+@test "the hook replaces a timer started under the project's earlier name" {
+  old="$HOME/.stub/sleepers/old/tmux-claude-panes-daemon.sh"
+  mkdir -p "$(dirname "$old")" "$HOME/.local/share/tmux-claude-panes"
+  printf 'while :; do sleep 1; done\n' > "$old"
+  bash "$old" _run >/dev/null 2>&1 3>&- &
+  oldpid=$!
+  echo "$oldpid" > "$HOME/.local/share/tmux-claude-panes/daemon.pid"
+
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
+  wait_until 20 timer_runs_from "$REPO"
+  wait_until 20 no_hook_children
+  wait_until 5 bash -c "! kill -0 $oldpid 2>/dev/null || ps -p $oldpid -o stat= | grep -q Z"
+  [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
+}
+
 @test "session-start --help prints usage and does nothing" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window one "$a"

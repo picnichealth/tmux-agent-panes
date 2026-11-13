@@ -267,6 +267,43 @@ PY
   assert_contains "$output" "no SessionStart hook found"
 }
 
+@test "doctor counts a project's install from a subdirectory of its checkout" {
+  project="$BATS_TEST_TMPDIR/project"
+  mkdir -p "$project/.claude" "$project/sub"
+  git -C "$project" init -q
+  mkdir -p "$HOME/.claude/plugins"
+  printf '{"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "project", "projectPath": "%s", "version": "0.1.0"}]}}\n' \
+    "$project" > "$HOME/.claude/plugins/installed_plugins.json"
+  plugin_settings true > "$project/.claude/settings.json"
+  cd "$project/sub"
+  run tap doctor
+  assert_contains "$output" "Claude Code plugin installed (tmux-agent-panes@picnicai 0.1.0, project scope) — it saves"
+}
+
+@test "doctor counts a user install listed after another project's" {
+  mkdir -p "$HOME/.claude/plugins"
+  printf '{"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "project", "projectPath": "%s", "version": "0.1.0"}, {"scope": "user", "version": "0.1.0"}]}}\n' \
+    "$BATS_TEST_TMPDIR/elsewhere" > "$HOME/.claude/plugins/installed_plugins.json"
+  run tap doctor
+  assert_contains "$output" "Claude Code plugin installed (tmux-agent-panes@picnicai 0.1.0, user scope) — it saves"
+}
+
+@test "doctor warns about a settings file that isn't valid JSON" {
+  printf '{"hooks": \n' > "$HOME/.claude/settings.json"
+  run tap doctor
+  assert_contains "$output" "WARN  ~/.claude/settings.json is not valid JSON"
+}
+
+@test "doctor warns when the timer's script has been deleted" {
+  old="$BATS_TEST_TMPDIR/old copy"
+  mkdir -p "$old"
+  cp -R "$REPO/bin" "$old/"
+  TMUX_CLAUDE_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
+  rm -rf "$old"
+  run tap doctor
+  assert_contains "$output" "which no longer exists — every save it starts fails"
+}
+
 @test "doctor warns about a plugin enabled but not installed" {
   plugin_settings true > "$HOME/.claude/settings.json"
   run tap doctor

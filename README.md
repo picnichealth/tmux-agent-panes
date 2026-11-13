@@ -194,6 +194,7 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time 
 - that a `/fork` pane runs `claude attach <job>`, with the job on its command line, and that `claude attach <job>` reattaches to a background session that is still running
 - what Claude Code puts in front of a pane title: ✳, or a braille spinner frame while it works
 - what a fresh, never-prompted session leaves on disk
+- for the plugin, Claude Code's install record in `~/.claude/plugins/installed_plugins.json`, how `enabledPlugins` in user, project and local settings combine, that an update moves the plugin to a new directory and deletes the old one later, and that a marketplace's `url` source with a `ref` installs the plugin from that tag
 
 `doctor` reporting that a live session appears in no snapshot, or that a live Codex pane or a pane attached to a background session has no session id, is the usual sign that one of these changed.
 
