@@ -15,14 +15,16 @@ Flag these:
 - **Credentials:** tokens, keys, private notification topics, or anything that grants access.
 - **Real local data:** a real home directory, session ID, transcript, pane title, or snapshot in a fixture or an example. Use invented values.
 
-These are public, so don't flag them: the `picnichealth` GitHub organization and this repository's URLs, the copyright line in `LICENSE`, the contact in `CODE_OF_CONDUCT.md`, and the Maintenance section of the README.
+These are public, so don't flag them: the `picnichealth` GitHub organization and this repository's URLs, the copyright line in `LICENSE`, the contact in `CODE_OF_CONDUCT.md`, the Maintenance section of the README, and this repository's automated review comments, with their hidden markers and the labels the review adds.
 
 When you report one of these, give the file and line and describe the kind of information. Don't repeat the private text, because the review comment is published too. Don't add private examples to this file for the same reason.
 
 ## Real tmux servers
 
-- The tool can be pointed at a test server, and a call that misses that setting reaches the developer's real server. Flag any tmux call that doesn't go through `tmux_cmd`, and any function named `tmux`, which would shadow the override a caller set.
-- Flag a test or script that could reach a real tmux server, real snapshots, or a running timer. Tests isolate themselves first, and a check on real sessions runs on a tmux server and snapshot directory of its own.
+- The tool can be pointed at a test server, and a call that misses that setting reaches the developer's real server. Flag any tmux call in `bin/tmux-agent-panes` that doesn't go through `tmux_cmd`, and any function named `tmux`, which would shadow the override a caller set. Two calls are expected: the `exec` that attaches after a restore spells out `tmux_cmd`'s flags, because a function can't be `exec`'d, and the timer in `bin/tmux-agent-panes-daemon` selects the socket the same way in `tmux_server_visible`.
+- Flag a test or script that could reach a real tmux server, real snapshots, or a running timer. Tests isolate themselves first, and a check on real sessions runs on a tmux server and snapshot directory of its own. Two exceptions are expected:
+  - `test/setup_suite.bash` lists the sessions on the server a bare `tmux` reaches, before and after the run, to catch a test that escaped its isolation. It only reads, and prints no session names.
+  - In `test/manual-check`, the real Codex CLI runs its hooks in its shared server, outside the check's settings, so an installed Codex save hook can save the real tmux server to the real snapshots, as any Codex session does. The README says so.
 
 ## Identifying sessions
 
@@ -37,7 +39,7 @@ When you report one of these, give the file and line and describe the kind of in
 
 ## Scripts
 
-- Every runnable script prints usage and exits on `-h` or `--help` before it does anything, wherever the flag appears among its arguments.
+- Every runnable script prints usage and exits on `-h` or `--help` before it does anything, wherever the flag appears among its arguments. The stand-ins in `test/stubs/` are exempt, because only the test suite runs them.
 - A new script belongs in the shellcheck workflow, and in the command in `CONTRIBUTING.md`, which has to match it.
 
 ## Documentation
