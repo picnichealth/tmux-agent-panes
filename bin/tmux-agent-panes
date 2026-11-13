@@ -12,11 +12,8 @@
 #
 # ONE snapshot describes the whole state: every tmux session that holds agent
 # panes, its windows, and the panes in them. save replaces it, restore puts it
-# back, and the two are exact inverses. It used to be a file per window, which
-# made each file a standing claim that its window existed and gave nothing a way
-# to retract the claim — a window you closed came back on every restore, forever.
-# Recording the whole state means a window that is gone is simply absent from the
-# next snapshot.
+# back, and the two are exact inverses. Because the snapshot records the whole
+# state, a window you closed is absent from the next one and isn't rebuilt.
 #
 # restore builds each window fresh and only then reapplies its saved layout, which
 # is what reproduces the window you lost. It behaves the same whether or not you
@@ -167,9 +164,8 @@ die() { echo "tmux-agent-panes: $*" >&2; exit 1; }
 # A caller that wants this tool pointed at a private server exports a `tmux()`
 # of its own. A function of the same name defined in this script SHADOWS that,
 # and every tmux call then goes to the default server — the engineer's real
-# one. That happened: a run created sessions and installed the layout hook on
-# the live server, which then fired saves against a busy session until roughly
-# 650 of them were wedged. A differently-named wrapper cannot shadow anything,
+# one, where a test run would create sessions and fire saves. A
+# differently-named wrapper cannot shadow anything,
 # and it resolves the socket from TMUX_CLAUDE_PANES_SOCKET rather than leaving
 # isolation to whoever is calling.
 #
@@ -233,15 +229,11 @@ KEEP_GENERATIONS="${TMUX_CLAUDE_KEEP_GENERATIONS:-30}"
 
 # One snapshot, describing the whole tmux state: sessions -> windows -> panes.
 #
-# It used to be one file per window, each independently the "primary" for that
-# window. That made every file a standing claim that a window exists, and
-# nothing ever retracted the claim — so a window you closed left a file behind
-# that `restore` faithfully rebuilt, forever. Snapshots for windows gone for a
-# week were still being restored alongside live ones.
-#
-# Recording the whole state instead means a window that is gone is simply absent
-# from the next snapshot. There is nothing to retire, no way to tell a close
-# from a reboot needed, and `save` and `restore` become exact inverses.
+# A file per window would be a standing claim that its window exists, and
+# nothing would retract the claim when the window closed, so `restore` would
+# rebuild it. Recording the whole state means a window that is gone is absent
+# from the next snapshot. There is nothing to retire, no need to tell a close
+# from a reboot, and `save` and `restore` are exact inverses.
 STATE_NAME="state"
 
 
@@ -482,9 +474,9 @@ uuid_from_pid() {
 #
 # `restore` needs this because `claude --resume <id>` fails hard on an id with
 # no transcript — the pane is left sitting at a shell showing "No conversation
-# found with session ID: ...". Seen live: a snapshot held a session that never
-# persisted a transcript, and its pane came back empty instead of falling back
-# to the picker the tool already has for panes with no id at all.
+# found with session ID: ...". A snapshot can hold a session that never
+# persisted a transcript, and without this check its pane would come back empty
+# instead of falling back to the picker the tool already has for panes with no id.
 #
 # Globs across project directories rather than deriving the single directory
 # Claude would look in from the pane's cwd. That cwd-to-directory mapping is a
@@ -1376,11 +1368,9 @@ restore_plan() {
   TCP_LIVE_PANES="$2" TCP_ONLY_SESSION="$3" "$PY_BIN" - "$1" <<'PY'
 import json, os, sys
 # Only the ids are used. live_agent_panes also reports the window each live
-# session sits in, which an earlier version used to rejoin a window's missing
-# panes to the window holding its survivors. That is deliberately not done any
-# more, so the window is discarded here rather than carried unused through the
-# planner — see "A partly-live window gets its missing panes in a new window"
-# in README.md for why the rough edge is the option we kept.
+# session sits in, but a window's missing panes are deliberately not rejoined to
+# the window holding its survivors, so the window is discarded here — see "A
+# partly-live window gets its missing panes in a new window" in README.md.
 live = set()
 for line in os.environ.get("TCP_LIVE_PANES", "").splitlines():
     sid, _, _win = line.partition("\t")
@@ -1789,9 +1779,9 @@ cmd_doctor() {
   # A live process with the right argv is still not a working timer. The
   # Kubernetes pod shares its PID namespace across containers while giving each
   # its own /tmp, so a daemon started in a sidecar answers `kill -0` and `ps` from here while
-  # being unable to reach the tmux server this container runs. One of those
-  # snapshotted nothing for days under an `ok timer running` from this very
-  # check. Mount namespaces tell the two apart. An unreadable link has to read as
+  # being unable to reach the tmux server this container runs, and would save
+  # nothing while this check reported it running. Mount namespaces tell the two
+  # apart. An unreadable link has to read as
   # "same": macOS has no /proc, and warning every Mac about a healthy daemon
   # would be the worse error.
   local ns_self="" ns_daemon=""

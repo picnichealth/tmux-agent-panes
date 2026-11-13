@@ -91,7 +91,7 @@ Start it from wherever your machine runs things at login, such as a shell profil
 
 **The timer has to run in the same container as the tmux server.** It reaches tmux through a socket under `/tmp`. A Kubernetes pod gives each container its own `/tmp` while sharing the home volume and the PID namespace, so a daemon started in a sidecar looks alive to `ps` but can never see the server. `start` replaces a daemon it finds in another container, and `status` and `doctor` report the mismatch.
 
-A tmux `window-layout-changed` hook was tried first, because it fires the moment a pane closes. It was withdrawn: a save per layout change is triggered by the thing it reacts to, so a burst of window activity started an unbounded number of concurrent saves, enough to exhaust a container's memory. A timer is one process, at a rate that doesn't depend on what tmux is doing. The cost is that a closed pane is recorded within one interval rather than within seconds.
+It's a timer rather than a tmux `window-layout-changed` hook, although a hook would fire the moment a pane closes. A save per layout change is triggered by the thing it reacts to, so a burst of window activity would start an unbounded number of concurrent saves, enough to exhaust a container's memory. A timer is one process, at a rate that doesn't depend on what tmux is doing. The cost is that a closed pane is recorded within one interval rather than within seconds.
 
 ### Turn it off
 
@@ -122,7 +122,7 @@ One case the rule doesn't reach: a session cleared after it moved starts a fresh
 
 **`--continue-busy` prompts the sessions that were mid-task.** `save` records each Claude pane's status: `busy`, `idle`, `waiting` or `shell`. `restore --continue-busy` resumes a pane saved as `busy` with a first message that says the machine restarted, and asks the session to check files, git, and anything outside the machine before it redoes a step. It's off by default, because a restart can land in the middle of a tool call, and a session can still repeat a step with effects outside the machine. A save whose only change is a status writes no generation, so `--continue-busy` can't be combined with `--at`.
 
-**Restore tells you when a pane didn't come up.** Each pane is rebuilt by typing its launch command into a fresh shell, so anything in your shell config that intercepts `claude` or `codex` can refuse the launch. `restore` waits a few seconds, reports `restored N of M pane(s)`, and names the panes with no agent process. A session id with no transcript falls back to the `/resume` picker instead of an error.
+**Restore tells you when a pane didn't come up.** Each pane is rebuilt by typing its launch command into a fresh shell, so anything in your shell config that intercepts `claude` or `codex` can refuse the launch. `restore` waits a few seconds, then reports how many of each window's panes came up and names the ones with no agent process. A session id with no transcript falls back to the `/resume` picker instead of an error.
 
 **A pane running claude with a private `CLAUDE_CONFIG_DIR` is not snapshotted, on Linux.** Its transcript and registry entry live outside the directories this tool reads, so a restore could only relaunch it as an ordinary `claude`. The check reads the process environment from `/proc`, so it doesn't apply on macOS, where such a pane is snapshotted like any other.
 

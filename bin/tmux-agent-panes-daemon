@@ -13,18 +13,16 @@
 # never. Reboot inside that window and `restore` puts back the pane you
 # deliberately closed.
 #
-# The first attempt at this was a tmux `window-layout-changed` hook, which fires
-# the moment a pane closes. It was withdrawn: a hook that runs a save per layout
-# change is triggered by the very thing it reacts to, so a burst of window
-# activity spawns an unbounded number of concurrent saves. Each one held a tmux
-# client and its python3 children while queueing on the snapshot lock, and the
-# workspace container was OOM-killed repeatedly.
+# A tmux `window-layout-changed` hook would fire the moment a pane closes, but
+# a hook that runs a save per layout change is triggered by the thing it reacts
+# to, so a burst of window activity starts an unbounded number of concurrent
+# saves. Each holds a tmux client and its python3 children while it queues on
+# the snapshot lock, which can exhaust a container's memory.
 #
 # A timer has neither property. One process, guarded by a pidfile; a fixed rate
 # that does not depend on what tmux is doing; and nothing to bail out of, so it
-# cannot be blocked before it can decide to stand down — which is the second bug
-# the hook turned out to have. The cost is latency: a closed pane is recorded
-# within one interval rather than within seconds.
+# cannot be blocked before it can decide to stand down. The cost is latency: a
+# closed pane is recorded within one interval rather than within seconds.
 #
 # One instance, guarded by a pidfile whose identity is checked with `ps`
 # rather than /proc, for the portability reason pid_is_daemon explains. The
@@ -181,9 +179,7 @@ tmux_server_visible() {
 # a change rather than a state.
 TMUX_SERVER_SEEN=""
 
-# One save records the whole tmux state — every session, window and pane. It
-# used to loop windows and call `save <name>` per window, because a snapshot was
-# one file per window; now there is a single snapshot and `save` takes no name.
+# One save records the whole tmux state — every session, window and pane.
 run_cycle() {
   [ -n "$TOOL" ] || { log "no tmux-agent-panes found beside this script or on PATH — nothing to do"; return 0; }
   command -v tmux >/dev/null 2>&1 || { log "tmux is not on PATH — nothing to snapshot"; return 0; }
@@ -194,9 +190,9 @@ run_cycle() {
   # No tmux server is the normal state on a fresh workspace, not an error — but
   # it is not a state to pass over in silence either. A cycle that returns
   # without writing anything leaves a log holding nothing but "Daemon started",
-  # which reads exactly like a timer that never ran, and that is what hid a
-  # daemon started in a container with no tmux socket: it stood down on every
-  # cycle for days while `status` and `doctor` called it running.
+  # which reads exactly like a timer that never ran. A daemon started in a
+  # container with no tmux socket stands down on every cycle while `status` and
+  # `doctor` call it running, so this line is how that shows up.
   #
   # The TRANSITION is what gets logged, not the state, so a workspace that comes
   # up before its first tmux session does not pay a line every interval. The
@@ -212,9 +208,8 @@ run_cycle() {
   fi
   TMUX_SERVER_SEEN=yes
 
-  # Bounded: a save wedged against an unresponsive tmux server is how the
-  # withdrawn layout hook accumulated processes, and a cycle that never returns
-  # stops being periodic.
+  # Bounded, because a save stuck on an unresponsive tmux server would never
+  # return, and a cycle that never returns stops being periodic.
   #
   # Logged whole rather than first-line-only. `save` writes a per-pane `warn:`
   # line to stderr before anything else, so keeping only the first line reports
