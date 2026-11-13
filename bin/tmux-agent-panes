@@ -238,8 +238,8 @@ STATE_NAME="state"
 
 
 # --- platform shims -------------------------------------------------------
-# macOS has no /proc; `ps` supplies the same three facts. Linux branches are
-# the original implementations.
+# macOS has no /proc; `ps` supplies the same three facts. Linux branches read
+# /proc.
 
 # Process name. Linux /proc/<pid>/comm is the thread name, truncated to 15
 # chars; macOS `ps -o comm=` may return a path, so strip any directory to get
@@ -466,8 +466,32 @@ codex_rollout_for_session() {
   compgen -G "$CODEX_SESSIONS_DIR/*/*/*/rollout-*-$1.jsonl" 2>/dev/null | head -1 || true
 }
 
+# The session id a process was started with, read from its command line, or
+# nothing: the id after `--resume`, `-r` or `--session-id`, or after `resume` in
+# a `codex resume <id>` command line. Only those positions count, because a UUID
+# anywhere else, such as in a config file's path, names something other than the
+# session. A `--fork-session` launch runs under a new id, so it gives nothing.
 uuid_from_pid() {
-  cmdline_of "$1" | grep -oE "$UUID_RE" | head -1 || true
+  local args=() i prev=""
+  read -r -a args <<<"$(cmdline_of "$1")"
+  [ "${#args[@]}" -gt 0 ] || return 0
+  for i in "${args[@]}"; do
+    [ "$i" != "--fork-session" ] || return 0
+  done
+  for i in "${args[@]}"; do
+    case "$prev" in
+      --resume | -r | --session-id | resume)
+        if [[ "$i" =~ ^$UUID_RE$ ]]; then printf '%s\n' "$i"; return 0; fi
+        ;;
+    esac
+    case "$i" in
+      --resume=* | --session-id=*)
+        if [[ "${i#*=}" =~ ^$UUID_RE$ ]]; then printf '%s\n' "${i#*=}"; return 0; fi
+        ;;
+    esac
+    prev="$i"
+  done
+  return 0
 }
 
 # True when session id $1 has a transcript on this machine.
@@ -554,9 +578,9 @@ except Exception:
 # One case the rule does not reach: /clear mints a new session id mid-process
 # and the registry tracks it, so a session cleared AFTER it moved gets a fresh
 # transcript whose first entry already records the worktree. That pane is
-# restored into the worktree. It is a gap rather than a regression — the
-# registry cwd this replaces named the worktree too — and closing it would mean
-# following /clear's session-id chain backwards, which nothing here records.
+# restored into the worktree. The registry's cwd would name the worktree too,
+# and closing the gap would mean following /clear's session-id chain backwards,
+# which nothing here records.
 #
 # Exit status distinguishes the empty answers, because they mean different
 # things to the caller and two of them are something going wrong rather than
@@ -609,9 +633,9 @@ sanitize_field() {
 # A linked worktree and a subdirectory both report the checkout's own git dir as
 # their common one, so this maps either back to a single directory that outlives
 # them. Saved next to the cwd so `restore` has somewhere sensible to land when
-# the saved directory is gone by the time it runs — a worktree deleted after the
-# snapshot was written is the case that motivated it, and $HOME, the fallback
-# before this, is not a directory anyone wants a resumed session to open in.
+# the saved directory is gone by the time it runs, usually a worktree deleted
+# after the snapshot was written. $HOME is not a directory anyone wants a
+# resumed session to open in.
 #
 # NOT a normalization of the saved cwd: an engineer who launches claude from a
 # worktree means it, and rewriting their cwd to the main checkout would break
@@ -773,8 +797,8 @@ release_snapshot_lock() { cleanup_snapshot_lock; }
 # and unreachable via --at.
 #
 # So collisions are resolved by stepping the timestamp forward a second instead,
-# with an exclusive create to find the first free one. A plain `cp` silently
-# overwrote a same-second generation, which is exactly what a restore burst
+# with an exclusive create to find the first free one. A plain copy would
+# overwrite a same-second generation, which a burst of saves after a restore
 # produces.
 write_generation() {
   "$PY_BIN" - "$1" "$SNAP_DIR" "$2" <<'PY'
@@ -888,8 +912,8 @@ cmd_save() {
   fi
 
   # The walk below sends its errors to /dev/null, so a server that is not there
-  # reads as a server holding nothing. Neither one touches the snapshot now, so
-  # this probe no longer decides what gets recorded: it only separates a loud
+  # reads as a server holding nothing. Neither one touches the snapshot, so
+  # this probe doesn't decide what gets recorded: it only separates a loud
   # error from a quiet skip. Typing `save` on a machine with no tmux server at
   # all is a mistake worth an error, while a live server holding no agent panes
   # is an ordinary thing for the daemon to find and is reported as a skip.
@@ -991,12 +1015,10 @@ cmd_save() {
     [ -n "$srepo" ] || srepo="$(sanitize_field "$(repo_root_for_dir "$live_cwd")")"
     if [ -z "$srepo" ] && [ -n "$uuid" ] && [ -n "$prev_repos" ]; then
       srepo="$(sanitize_field "$(awk -F'\t' -v id="$uuid" '$1 == id { print $2; exit }' <<<"$prev_repos")")"
-      # A carried value clears the same bar a fresh one does. Without this the
-      # two halves of this change would work against each other: the check in
-      # repo_root_for_dir stops a <superproject>/.git/modules path from being
-      # produced, while carrying one forward out of a snapshot written before
-      # that check existed would reinstate it on every save from then on. It is
-      # also the only way a carried value can ever be dropped — re-testing lets
+      # A carried value clears the same bar a fresh one does. repo_root_for_dir
+      # refuses to produce a <superproject>/.git/modules path, and without this
+      # check an older snapshot holding one would carry it forward on every
+      # save. It is also the only way a carried value can be dropped: re-testing lets
       # a later save clear one whose directory has since stopped being a
       # checkout, instead of keeping it for as long as the pane lives.
       { [ -d "$srepo" ] && [ -e "$srepo/.git" ]; } || srepo=""
@@ -1028,12 +1050,11 @@ cmd_save() {
     rows+="$sess"$'\t'"$widx"$'\t'"$wname"$'\t'"$uuid"$'\t'"$sname"$'\t'"$scwd"$'\t'"$srepo"$'\t'"$pane_title"$'\t'"$active"$'\t'"$tool"$'\t'"$sstatus"$'\n'
   done <<<"$panes_raw"
 
-  # A save that found no agent panes is ignored, whatever the reason. Reading a
-  # zero as "you closed them all" was only ever right on the machine that had
-  # them open, and telling that apart from "this tmux server came up after a
-  # reboot and nothing has been restored into it yet" took a stamp file and two
-  # ways to be wrong. The zero that costs something is the second one, because
-  # recording it replaces the snapshot the restore was going to read.
+  # A save that found no agent panes is ignored, whatever the reason. A zero
+  # can mean you closed them all, or that this tmux server came up after a
+  # reboot and nothing has been restored into it yet, and nothing here tells
+  # those apart reliably. The zero that costs something is the second one,
+  # because recording it replaces the snapshot the restore was going to read.
   #
   # So the snapshot never shrinks to empty. Closing every agent pane on purpose
   # leaves the last non-empty snapshot in place, and the next save that finds at
@@ -1075,9 +1096,8 @@ cmd_save() {
   rm -f "$SNAP_DIR/.$STATE_NAME".*.json
   local staged="$SNAP_DIR/.$STATE_NAME.staged.$$.json"
   # Held in a script-level variable so the EXIT trap clears it. Removing it only
-  # on the success path leaked one copy of the pane-to-session map per failed
-  # save, and a save now runs every few minutes on a timer rather than only when
-  # a session starts.
+  # on the success path would leave one copy of the pane-to-session map behind
+  # per failed save, and the timer runs a save every few minutes.
   SAVE_ROWSFILE="$(mktemp)"
   local rowsfile="$SAVE_ROWSFILE"
   printf '%s' "$rows" > "$rowsfile"
@@ -1479,10 +1499,9 @@ cmd_restore() {
   local built=0 failed=0
   while IFS= read -r line; do
     [ -n "$line" ] || continue
-    # Split the whole row at once. The previous shape piped the tail through
-    # `tr` into a `while read`, and `printf '%s'` emits no trailing newline —
-    # so `read` hit EOF and the loop body never ran, silently yielding zero
-    # panes and skipping every window.
+    # Split the whole row at once. Piping the tail through `tr` into a
+    # `while read` doesn't work, because `printf '%s'` emits no trailing
+    # newline, so `read` hits EOF and the loop body never runs.
     local fields=()
     IFS=$'\x1e' read -r -a fields <<<"$line"
     [ "${#fields[@]}" -gt 4 ] || continue
@@ -1711,8 +1730,8 @@ cmd_doctor() {
   if command -v tmux >/dev/null 2>&1; then say_ok "tmux present"
   else say_warn "tmux missing"; fi
 
-  # 2. Shadowing. Another copy earlier on PATH is silent, and was a real problem
-  # while this tool lived in two places at once.
+  # 2. Shadowing. Another copy earlier on PATH runs instead of this one, and
+  # nothing says so.
   # Only a copy whose CONTENT differs is a problem. Running this from a git
   # worktree while PATH points at the main checkout resolves to a different
   # path but the same script, which is routine and not worth a warning.
@@ -1821,6 +1840,7 @@ cmd_doctor() {
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
     local live_in_tmux="" live_outside="" rf pid info sid name cxpid cxinfo
+    local clpane clagent clpid cltool
     for rf in "$REGISTRY_DIR"/*.json; do
       [ -f "$rf" ] || continue
       pid="$(basename "$rf" .json)"
@@ -1848,6 +1868,21 @@ cmd_doctor() {
       live_in_tmux="${live_in_tmux}${sid}	codex"$'\n'
     done
 
+    # A Claude process that no registry entry describes, which save and restore
+    # identify by the session id in its command line. Without this, doctor
+    # wouldn't see a session the other two record.
+    while IFS= read -r clpane; do
+      [ -n "$clpane" ] || continue
+      clagent="$(agent_pid_for_pane "$clpane" || true)"
+      [ -n "$clagent" ] || continue
+      IFS=$'\t' read -r clpid cltool <<<"$clagent"
+      [ "$cltool" = "claude" ] || continue
+      ! session_info_for_pid "$clpid" >/dev/null 2>&1 || continue
+      sid="$(uuid_from_pid "$clpid")"
+      [ -n "$sid" ] || continue
+      live_in_tmux="${live_in_tmux}${sid}	(unnamed)"$'\n'
+    done < <(tmux_cmd list-panes -a -F '#{pane_pid}' 2>/dev/null || true)
+
     # `|| py_rc=$?` matters: without it `set -e` ends the whole command at the
     # exit below, skipping the lock check and the summary in the one case doctor
     # exists to report.
@@ -1865,11 +1900,10 @@ for f in sorted(glob.glob(os.path.join(snap_dir, '*.json'))):
     else:
         primaries.append(f)
 
-# The snapshot nests sessions -> windows -> panes; a flat `panes` read here
-# found nothing and reported every live session as missing.
-# Only the state file is a snapshot. Anything else here is a leftover from the
-# per-window format, which `restore` no longer reads — report it rather than
-# counting it, so a stale file cannot look like a working snapshot.
+# The snapshot nests sessions -> windows -> panes, so a flat `panes` read finds
+# nothing. Only the state file is a snapshot. Any other file here is one that
+# `restore` doesn't read, so it is reported rather than counted, and a stale
+# file can't look like a working snapshot.
 state_file = os.path.join(snap_dir, 'state.json')
 legacy = [f for f in primaries if os.path.basename(f) != 'state.json']
 primaries = [f for f in primaries if os.path.basename(f) == 'state.json']

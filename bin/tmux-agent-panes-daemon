@@ -97,11 +97,11 @@ trim_log() {
 # Identity, not just existence: the pidfile lives on the persistent home volume,
 # so a stored pid can outlive its process and be reused by something unrelated.
 # `ps -ww -p ... -o args=` rather than /proc/<pid>/cmdline, which macOS does not
-# have. Reading /proc made this answer "not running" for every pid off Linux, and
-# every part of the lifecycle follows from that one answer: `start` spawned the
-# daemon and then reported failure, `status` and `stop` could not see it, and a
-# second `start` spawned another beside the first. `bin/tmux-agent-panes` set
-# the precedent for this form in its own `cmdline_of`. `-ww` matters: without it
+# have. Reading /proc would make this answer "not running" for every pid off
+# Linux, and every part of the lifecycle follows from that one answer: `start`
+# would spawn the daemon and then report failure, `status` and `stop` couldn't
+# see it, and a second `start` would spawn another beside the first.
+# `bin/tmux-agent-panes` uses the same form in its own `cmdline_of`. `-ww` matters: without it
 # `ps` truncates argv to the terminal width when stdout is a tty, and the script
 # name falls off the end.
 pid_is_daemon() {
