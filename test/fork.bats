@@ -71,3 +71,21 @@ save_forked_pane() {
   run tap save
   assert_contains "$output" "no recoverable session id"
 }
+
+@test "save follows a conversation parked in the background to its live session" {
+  A="$(new_uuid)"; B="$(new_uuid)"; JOB="${B:0:8}"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  claude_window parked "$A"
+  set_registry_field "$A" parkedJobId "$JOB"
+  start_bg_session "$B" "$JOB"
+
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "claude $B forked"
+
+  # With no live background process for the job, the pane's own entry is the answer.
+  kill "$BG_PID"
+  wait_until 10 bg_session_gone
+  clear_settling
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "claude $A"
+}

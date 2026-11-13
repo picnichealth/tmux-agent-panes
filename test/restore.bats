@@ -93,6 +93,71 @@ launches() { cat "$HOME/stub-launches.log"; }
   assert_contains "$(launches)" "--resume $name"
 }
 
+# A snapshot of one window, session "big", with $1 prompted sessions in it and
+# layout $2. Sets IDS.
+write_window_snapshot() {
+  local n="$1" layout="$2" i
+  IDS=()
+  for ((i = 0; i < n; i++)); do IDS+=("$(new_uuid)"); write_transcript "${IDS[$i]}" "$HOME"; done
+  python3 - "$(snapshot)" "$HOME" "$layout" "${IDS[@]}" <<'PY2'
+import json, os, sys
+path, home, layout, *ids = sys.argv[1:]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+panes = [{"session_id": i, "name": f"s{n}", "cwd": home, "repo": "", "title": f"s{n}",
+          "active": n == 0, "tool": "claude", "status": "idle"} for n, i in enumerate(ids)]
+json.dump({"sessions": [{"name": "big", "windows": [{"index": "0", "name": "big",
+           "layout": layout, "panes": panes}]}]}, open(path, "w"))
+PY2
+}
+
+# Run restore with a terminal for its output, which is when it attaches.
+restore_on_a_terminal() {
+  if [ "$(uname -s)" = Darwin ]; then
+    "$TIMEOUT_BIN" 30 script -q /dev/null "$TOOL" restore
+  else
+    "$TIMEOUT_BIN" 30 script -qec "$TOOL restore" /dev/null
+  fi
+}
+
+@test "a window is built at its saved size, even in a tiny detached session" {
+  # At 5x3 without the saved size, only four of these eight panes fit.
+  write_window_snapshot 8 "0000,178x47,0,0,1"
+  tx set -g default-size 5x3
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(tx list-panes -t big | wc -l | tr -d ' ')" -eq 8 ]
+  [ "$(wc -l < "$HOME/stub-launches.log" | tr -d ' ')" -eq 8 ]
+  # The size is set by hand only while building, then left to the client.
+  [ -z "$(tx show-options -w -v -t big window-size 2>/dev/null)" ]
+}
+
+@test "panes tmux has no room for are printed to start by hand, not typed elsewhere" {
+  write_window_snapshot 6 ""
+  tx set -g default-size 2x2
+
+  run tap restore
+  [ "$status" -ne 0 ]
+  built="$(tx list-panes -t big | wc -l | tr -d ' ')"
+  [ "$built" -lt 6 ]
+  assert_contains "$output" "tmux had no room for $((6 - built)) more pane(s); start each yourself:"
+  [ "$(grep -c 'cd .* && claude --resume' <<<"$output")" -eq $((6 - built)) ]
+  # One launch per built pane, and none typed into the pane already running.
+  [ "$(wc -l < "$HOME/stub-launches.log" | tr -d ' ')" -eq "$built" ]
+  refute_contains "$(tx capture-pane -p -t work)" "--resume"
+}
+
+@test "an incomplete restore doesn't attach, even with a terminal for its output" {
+  command -v script >/dev/null || skip "no script command"
+  write_window_snapshot 6 ""
+  tx set -g default-size 2x2
+
+  run restore_on_a_terminal
+  assert_contains "$output" "start each yourself"
+  assert_contains "$output" "attach with: tmux"
+  refute_contains "$output" "attaching to"
+}
+
 # A pane with neither an id nor a name, titled the way a status hook and
 # Claude Code decorate a title.
 untitled_pane_restore() {
