@@ -5,12 +5,22 @@
 # restored pane shows its conversation again.
 #
 # It starts a tmux server of its own and points the tool at that server and at
-# an empty snapshot directory, so your own server and snapshots are not touched.
+# an empty snapshot directory, so your own server and snapshots are not touched,
+# with one exception. Codex runs its hooks in a shared server of its own, which
+# these settings don't reach. If you installed the Codex save hook and that
+# server started inside tmux, this run's Codex session makes it save your own
+# tmux server to your own snapshots, as any Codex session does.
 # HOME is left alone, because the CLIs keep their logins under it. The sessions
 # it starts are therefore real ones: each costs one short exchange with the
 # model, and they show up in `claude --resume` and `codex resume` like any other.
 # The timer is not exercised.
 set -euo pipefail
+
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+  esac
+done
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tool="$repo/bin/tmux-agent-panes"
