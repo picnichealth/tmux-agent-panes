@@ -541,7 +541,9 @@ live_bg_job_for_session() {
   local pid job
   while IFS=$'\t' read -r pid job; do
     [ -n "$pid" ] || continue
-    session_info_for_pid "$pid" >/dev/null || continue
+    # The entry itself has to describe the live process. session_info_for_pid
+    # would also accept a client of another job that has since taken the pid.
+    registry_session_for_pid "$pid" >/dev/null || continue
     printf '%s' "$job"
     return 0
   done < <(bg_entries_for_session "$1")
@@ -2127,7 +2129,7 @@ cmd_doctor() {
   if [ ! -d "$SNAP_DIR" ]; then
     say_info "no snapshot directory yet ($SNAP_DIR) — nothing has been saved"
   else
-    # Live sessions are resolved through session_info_for_pid rather than a bare
+    # Live sessions are resolved through registry_session_for_pid rather than a bare
     # /proc check, so a registry file left behind by a process that has exited,
     # whether or not its PID was since reused, is not counted as live — the same
     # guard `save` already relies on. A workspace restart leaves one such file
@@ -2140,7 +2142,7 @@ cmd_doctor() {
       [ -f "$rf" ] || continue
       pid="$(basename "$rf" .json)"
       case "$pid" in *[!0-9]*) continue ;; esac
-      info="$(session_info_for_pid "$pid" 2>/dev/null)" || continue
+      info="$(registry_session_for_pid "$pid" 2>/dev/null)" || continue
       sid="${info%%$'\x1f'*}"
       [ -n "$sid" ] || continue
       name="${info#*$'\x1f'}"; name="${name%%$'\x1f'*}"

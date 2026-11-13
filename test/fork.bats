@@ -93,6 +93,31 @@ PY
   assert_contains "$(snapshot_panes)" "claude $A"
 }
 
+@test "a stale background entry at an attach client's pid isn't taken for a live session" {
+  save_forked_pane
+  # A background entry for session S whose process has exited, at a pid that an
+  # attach client for another, live job now holds.
+  S="$(new_uuid)"; write_transcript "$S" "$HOME"
+  cpid="$(pgrep -f "claude attach $JOB" | head -1)"
+  python3 - "$HOME/.claude/sessions/$cpid.json" "$cpid" "$S" "$(snapshot)" "$HOME" <<'PY'
+import json, sys
+path, pid, sid, snap, home = sys.argv[1:6]
+json.dump({"pid": int(pid), "sessionId": sid, "cwd": "", "kind": "bg",
+           "jobId": sid[:8], "procStart": "Mon Jan  1 00:00:00 2024",
+           "startedAt": 1}, open(path, "w"))
+d = json.load(open(snap))
+d["sessions"][0]["windows"].append({"index": "9", "name": "stale", "layout": "", "panes": [
+    {"session_id": sid, "name": "", "cwd": home, "repo": "", "title": "stale",
+     "tool": "claude", "status": "idle"}]})
+json.dump(d, open(snap, "w"))
+PY
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  assert_contains "$(launches)" ":: --resume $S"
+  refute_contains "$(launches)" "attach ${S:0:8}"
+}
+
 @test "save follows a conversation parked in the background to its live session" {
   A="$(new_uuid)"; B="$(new_uuid)"; JOB="${B:0:8}"
   write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
