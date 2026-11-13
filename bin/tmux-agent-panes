@@ -111,9 +111,9 @@
 # ---------------------------
 # Two macOS differences are handled here:
 #
-#   1. No /proc. The three places that read it are behind the comm_of /
-#      proc_start_of / cmdline_of shims below, each with a Linux branch and a
-#      Darwin branch.
+#   1. No /proc. The places that read it are behind the comm_of /
+#      proc_start_of / cmdline_of / argv_of shims below, each with a Linux
+#      branch and a Darwin branch.
 #
 #   2. procStart format. On Linux the registry's procStart is the raw jiffies
 #      value from /proc/<pid>/stat field 22, so a string compare works. On
@@ -466,21 +466,41 @@ codex_rollout_for_session() {
   compgen -G "$CODEX_SESSIONS_DIR/*/*/*/rollout-*-$1.jsonl" 2>/dev/null | head -1 || true
 }
 
+# The arguments process $1 was started with, one per element of the global
+# ARGV array. Linux keeps each argument whole, so a prompt stays one element
+# however many words or lines it has. macOS has only `ps`, which joins the
+# arguments with spaces, so there each word of a prompt is an element of its
+# own, and a flag written inside a prompt reads like a real one.
+ARGV=()
+argv_of() {
+  ARGV=()
+  local a
+  if [ "$UNAME" = "Darwin" ]; then
+    read -r -a ARGV <<<"$(ps -ww -p "$1" -o args= 2>/dev/null || true)"
+  else
+    # The braces make a missing file, from a process that has exited, a failed
+    # command that `|| true` absorbs, rather than an error that ends the script.
+    { while IFS= read -r -d '' a; do ARGV+=("$a"); done; } 2>/dev/null </proc/"$1"/cmdline || true
+  fi
+  return 0
+}
+
 # The session id a process was started with, read from its command line, or
-# nothing: the id after `--resume`, `-r` or `--session-id`, or after `resume` in
-# a `codex resume <id>` command line. Only those positions count, because a UUID
-# anywhere else, such as in a config file's path, names something other than the
-# session. A `--fork-session` launch runs under a new id, so it gives nothing.
+# nothing: the id after `--resume`, `-r` or `--session-id`. Only those positions
+# count, because a UUID anywhere else, such as in a config file's path or a
+# prompt, names something other than the session. A `--fork-session` launch
+# runs under a new id, so it gives nothing. On macOS, a prompt that contains
+# one of these flags can still be mistaken for it; see argv_of.
 uuid_from_pid() {
-  local args=() i prev=""
-  read -r -a args <<<"$(cmdline_of "$1")"
-  [ "${#args[@]}" -gt 0 ] || return 0
-  for i in "${args[@]}"; do
+  local i prev=""
+  argv_of "$1"
+  [ "${#ARGV[@]}" -gt 0 ] || return 0
+  for i in "${ARGV[@]}"; do
     [ "$i" != "--fork-session" ] || return 0
   done
-  for i in "${args[@]}"; do
+  for i in "${ARGV[@]}"; do
     case "$prev" in
-      --resume | -r | --session-id | resume)
+      --resume | -r | --session-id)
         if [[ "$i" =~ ^$UUID_RE$ ]]; then printf '%s\n' "$i"; return 0; fi
         ;;
     esac
@@ -1839,7 +1859,7 @@ cmd_doctor() {
     # for every Claude that was running.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
-    local live_in_tmux="" live_outside="" rf pid info sid name cxpid cxinfo
+    local live_in_tmux="" live_outside="" rf pid info sid name cxpane cxagent cxtool cxpid cxinfo
     local clpane clagent clpid cltool
     for rf in "$REGISTRY_DIR"/*.json; do
       [ -f "$rf" ] || continue
@@ -1856,28 +1876,39 @@ cmd_doctor() {
       fi
     done
 
-    # Codex sessions, which have no registry to enumerate: the live processes
-    # are the index, and each one's open rollout file carries its id. Only the
-    # ones inside tmux are reported, for the same reason as above — a codex
-    # started in a plain shell is in no pane and can never reach a snapshot.
-    for cxpid in $(pgrep -x codex 2>/dev/null || true); do
-      pid_in_tmux "$cxpid" || continue
+    # Codex sessions, which have no registry to enumerate, so the panes of this
+    # tmux server are the index, and each one's open rollout file carries its id.
+    # That also leaves out a codex in a plain shell, for the same reason as
+    # above: it is in no pane and can never reach a snapshot. As in save, only
+    # the shallowest agent in a pane counts, so a `codex exec` run inside a
+    # Claude session isn't taken for a session of its own.
+    while IFS= read -r cxpane; do
+      [ -n "$cxpane" ] || continue
+      cxagent="$(agent_pid_for_pane "$cxpane" || true)"
+      [ -n "$cxagent" ] || continue
+      IFS=$'\t' read -r cxpid cxtool <<<"$cxagent"
+      [ "$cxtool" = "codex" ] || continue
       cxinfo="$(codex_session_for_pid "$cxpid" 2>/dev/null || true)"
       [ -n "$cxinfo" ] || continue
       sid="${cxinfo%%$'\x1f'*}"
       live_in_tmux="${live_in_tmux}${sid}	codex"$'\n'
-    done
+    done < <(tmux_cmd list-panes -a -F '#{pane_pid}' 2>/dev/null || true)
 
-    # A Claude process that no registry entry describes, which save and restore
-    # identify by the session id in its command line. Without this, doctor
-    # wouldn't see a session the other two record.
+    # A Claude process whose registry entry gives no session id, or that no
+    # entry describes, which save and restore identify by the session id in its
+    # command line. Without this, doctor wouldn't see a session the other two
+    # record. A pane that save skips because it runs under its own
+    # CLAUDE_CONFIG_DIR is skipped here too, or doctor would report it missing
+    # from every snapshot.
     while IFS= read -r clpane; do
       [ -n "$clpane" ] || continue
       clagent="$(agent_pid_for_pane "$clpane" || true)"
       [ -n "$clagent" ] || continue
       IFS=$'\t' read -r clpid cltool <<<"$clagent"
       [ "$cltool" = "claude" ] || continue
-      ! session_info_for_pid "$clpid" >/dev/null 2>&1 || continue
+      ! pid_has_custom_claude_config "$clpid" || continue
+      info="$(session_info_for_pid "$clpid" 2>/dev/null || true)"
+      [ -z "${info%%$'\x1f'*}" ] || continue
       sid="$(uuid_from_pid "$clpid")"
       [ -n "$sid" ] || continue
       live_in_tmux="${live_in_tmux}${sid}	(unnamed)"$'\n'
@@ -2017,6 +2048,11 @@ PY
 # and nothing has to be typed — whoever saved it gets their own names back.
 main() {
   local sub="${1:-}"
+  # Check every argument, not only $1: `save --help` would otherwise overwrite the snapshot.
+  local arg
+  for arg in "$@"; do
+    case "$arg" in -h | --help) sub="--help" ;; esac
+  done
   if [ $# -gt 0 ]; then shift; fi
   case "$sub" in
     save) require_tmux save; cmd_save "$@" ;;
