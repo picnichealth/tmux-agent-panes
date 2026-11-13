@@ -17,11 +17,20 @@
 # deleted some days later. A timer started from the old directory would then
 # run a tool that no longer exists, so a timer running from any other copy is
 # replaced with this one.
+#
+# The save is limited to 60 seconds where `timeout` or `gtimeout` is installed,
+# as the timer limits its own saves, so a save that hangs doesn't stay behind.
+#
+# With TMUX_CLAUDE_PANES_NO_TIMER set to anything but an empty string, the hook
+# saves but leaves the timer alone. test/manual-check sets it in its own tmux
+# server, because the sessions there run with your real HOME, and a timer
+# started from one of them would replace yours with one that watches the
+# check's server, which the check then deletes.
 
 for arg in "$@"; do
   case "$arg" in
     -h | --help)
-      sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
   esac
@@ -69,6 +78,18 @@ ensure_timer() {
   fi
 }
 
-( "$tool" save & ) </dev/null >/dev/null 2>&1
-( ensure_timer & ) </dev/null >/dev/null 2>&1
+timeout_bin=""
+for c in timeout gtimeout; do
+  if command -v "$c" >/dev/null 2>&1; then timeout_bin="$c"; break; fi
+done
+save() {
+  if [ -n "$timeout_bin" ]; then
+    "$timeout_bin" 60 "$tool" save
+  else
+    "$tool" save
+  fi
+}
+
+( save & ) </dev/null >/dev/null 2>&1
+[ -n "${TMUX_CLAUDE_PANES_NO_TIMER:-}" ] || ( ensure_timer & ) </dev/null >/dev/null 2>&1
 exit 0

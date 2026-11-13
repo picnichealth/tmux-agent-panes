@@ -128,6 +128,46 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   wait_until 15 timer_runs_from "$REPO"
 }
 
+@test "the hook saves but starts no timer with TMUX_CLAUDE_PANES_NO_TIMER set" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_CLAUDE_PANES_NO_TIMER=1
+  [ "$HOOK_STATUS" -eq 0 ]
+  [ -z "$HOOK_OUT" ]
+  wait_until 20 grep -q "$a" "$(snapshot)"
+  wait_until 20 no_hook_children
+  [ ! -e "$HOME/.local/share/tmux-claude-panes/daemon.pid" ]
+  [ -z "$(test_timer_pids)" ]
+}
+
+@test "the hook leaves a timer from another copy running with TMUX_CLAUDE_PANES_NO_TIMER set" {
+  old="$BATS_TEST_TMPDIR/old version"
+  copy_plugin "$old"
+  "$old/bin/tmux-agent-panes-daemon" start >/dev/null
+  before="$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid")"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_CLAUDE_PANES_NO_TIMER=1
+  [ "$HOOK_STATUS" -eq 0 ]
+  wait_until 20 no_hook_children
+  sleep 2
+  [ "$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid")" = "$before" ]
+  timer_runs_from "$old"
+}
+
+@test "the hook runs its save under a 60-second timeout" {
+  bin="$BATS_TEST_TMPDIR/bin"
+  mkdir -p "$bin"
+  # A stand-in for timeout that records its arguments, then runs the command.
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/timeout.log"\nshift\nexec "$@"\n' \
+    "$BATS_TEST_TMPDIR" > "$bin/timeout"
+  chmod +x "$bin/timeout"
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_CLAUDE_PANES_NO_TIMER=1 PATH="$bin:$PATH"
+  [ "$HOOK_STATUS" -eq 0 ]
+  wait_until 20 grep -q "$a" "$(snapshot)"
+  grep -qx "60 $REPO/bin/tmux-agent-panes save" "$BATS_TEST_TMPDIR/timeout.log"
+}
+
 @test "the hook returns at once while another save holds the snapshot lock" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window one "$a"
