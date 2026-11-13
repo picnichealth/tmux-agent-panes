@@ -81,6 +81,47 @@ teardown() { cleanup; }
   wait_until 10 no_timer_running
 }
 
+@test "stop stops a timer started under the project's earlier name" {
+  # A copy of the timer from before the rename: its script has the old name,
+  # and it writes the same pidfile.
+  old="$HOME/.stub/sleepers/old/tmux-claude-panes-daemon.sh"
+  mkdir -p "$(dirname "$old")"
+  printf 'while :; do sleep 1; done\n' > "$old"
+  bash "$old" _run >/dev/null 2>&1 &
+  oldpid=$!
+  mkdir -p "$HOME/.local/share/tmux-claude-panes"
+  echo "$oldpid" > "$HOME/.local/share/tmux-claude-panes/daemon.pid"
+
+  run "$DAEMON" stop
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Daemon stopped"
+  wait_until 5 bash -c "! kill -0 $oldpid 2>/dev/null || ps -p $oldpid -o stat= | grep -q Z"
+}
+
+@test "restart waits for a start that holds the lock before stopping the timer" {
+  TMUX_CLAUDE_PANES_SYNC_INTERVAL=5 "$DAEMON" start >/dev/null
+  first="$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid")"
+  # A start in progress holds this lock.
+  mkdir "$HOME/.local/share/tmux-claude-panes/daemon.pid.starting"
+  TMUX_CLAUDE_PANES_SYNC_INTERVAL=5 "$DAEMON" restart >/dev/null 2>&1 &
+  restarter=$!
+  sleep 2
+  kill -0 "$first"
+  rmdir "$HOME/.local/share/tmux-claude-panes/daemon.pid.starting"
+  wait "$restarter"
+  [ "$(timers_running)" -eq 1 ]
+  [ "$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid")" != "$first" ]
+}
+
+@test "a tmux server that doesn't answer is logged as that, not as no server" {
+  mkdir -p "$HOME/slow-tmux"
+  printf '#!/bin/sh\nexec sleep 30\n' > "$HOME/slow-tmux/tmux"
+  chmod +x "$HOME/slow-tmux/tmux"
+  PATH="$HOME/slow-tmux:$PATH" TMUX_CLAUDE_PANES_SYNC_INTERVAL=1 "$DAEMON" start >/dev/null
+  wait_until 20 log_has "didn't answer within 10 seconds"
+  refute_contains "$(daemon_log)" "no tmux server visible"
+}
+
 timers_running() { test_timer_pids | wc -l | tr -d ' '; }
 no_timer_running() { [ "$(timers_running)" -eq 0 ]; }
 

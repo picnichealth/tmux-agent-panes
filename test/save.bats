@@ -55,6 +55,21 @@ teardown() { cleanup; }
   refute_contains "$panes" "$d"
 }
 
+@test "save doesn't take a session id from a prompt's words (Linux)" {
+  [ "$(uname)" = Linux ] || skip "macOS reads arguments from ps, which joins them with spaces"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  # A prompt that mentions a resume flag, and one that holds --fork-session on a
+  # line of its own before the real resume flag.
+  argv_claude_window mentions "'look at -r $a for me'"
+  argv_claude_window lines "'first line"$'\n'"--fork-session' --resume $b"
+
+  tap save >/dev/null 2>&1
+  panes="$(snapshot_panes)"
+  refute_contains "$panes" "$a"
+  assert_contains "$panes" "claude $b"
+}
+
 @test "save skips a state where every agent pane is a fresh, empty session" {
   tx new-window -d -t work -n fresh "claude"
   wait_until 10 pane_runs work:fresh claude

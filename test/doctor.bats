@@ -4,7 +4,7 @@
 load helpers
 
 setup() { isolate; start_server; }
-teardown() { cleanup; }
+teardown() { tmux -L tap-other kill-server >/dev/null 2>&1 || true; cleanup; }
 
 @test "doctor finds the save hooks for Claude Code and Codex" {
   mkdir -p "$HOME/.codex"
@@ -53,6 +53,46 @@ teardown() { cleanup; }
   tap save >/dev/null
   run tap doctor
   assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+}
+
+@test "doctor counts a Claude pane whose registry entry has no session id by its command line" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  argv_claude_window one --resume "$a"
+  pid="$(pgrep -f "$HOME/.stub/sleepers/argv/claude" | head -1)"
+  python3 - "$HOME/.claude/sessions/$pid.json" "$pid" "$("$REPO/test/stubs/procstart" "$pid")" <<'PY'
+import json, sys
+path, pid, start = sys.argv[1:4]
+json.dump({"pid": int(pid), "sessionId": "", "name": "", "procStart": start}, open(path, "w"))
+PY
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "claude $a"
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+}
+
+@test "doctor skips a pane that save skips for its private CLAUDE_CONFIG_DIR (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  mkdir -p "$HOME/.stub/sleepers/argv"
+  cp /bin/bash "$HOME/.stub/sleepers/argv/claude"
+  tx new-window -d -t work -n private \
+    "CLAUDE_CONFIG_DIR=$BATS_TEST_TMPDIR/private $HOME/.stub/sleepers/argv/claude -c 'while :; do sleep 60; done' claude --resume $a"
+  wait_until 10 pane_runs work:private claude
+  mkdir -p "$(SNAPSHOT_DIR)"
+  run tap doctor
+  assert_contains "$output" "no live agent sessions in a tmux pane"
+  refute_contains "$output" "${a:0:8}"
+}
+
+@test "doctor counts only Codex sessions in panes of its own tmux server" {
+  id="$(new_uuid)"; write_rollout "$id" "$HOME" >/dev/null
+  # Another tmux server on the machine, which save doesn't read either.
+  tmux -L tap-other new-session -d -s other "codex resume $id"
+  wait_until 10 codex_running
+  mkdir -p "$(SNAPSHOT_DIR)"
+  run tap doctor
+  assert_contains "$output" "no live agent sessions in a tmux pane"
+  refute_contains "$output" "${id:0:8}"
 }
 
 @test "doctor ignores a registry file whose process has exited" {
