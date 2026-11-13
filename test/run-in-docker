@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the test suite inside a Linux container, with this checkout mounted
-# read-only. Arguments are passed to bats, for example `test/save.bats` or
-# `--filter restore`.
+# read-only. Arguments are passed to bats in place of the default `test/`, for
+# example `test/save.bats` or `--filter restore test/`.
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 image=tmux-agent-panes-test
