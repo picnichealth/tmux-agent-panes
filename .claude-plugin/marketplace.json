@@ -1,0 +1,19 @@
+{
+  "name": "picnicai",
+  "owner": {
+    "name": "PicnicAI",
+    "url": "https://picnic.ai"
+  },
+  "description": "Claude Code plugins published by PicnicAI.",
+  "plugins": [
+    {
+      "name": "tmux-agent-panes",
+      "source": {
+        "source": "url",
+        "url": "https://github.com/picnichealth/tmux-agent-panes.git",
+        "ref": "v0.1.0"
+      },
+      "description": "Snapshot every Claude Code and Codex pane in tmux, and restore them after a reboot."
+    }
+  ]
+}

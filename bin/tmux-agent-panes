@@ -2017,6 +2017,61 @@ for block, label in blocks[1:]:
 PY
 }
 
+# What doctor needs to know about Claude Code's save triggers, one
+# tab-separated line each:
+#   hook <file>                 a settings file whose hooks run tmux-agent-panes
+#   enabled <file> <true|false> a settings file that turns the plugin on or off
+#   installed <id> <version> <scope>  the plugin, from Claude Code's install record
+#   unreadable <file>           a settings file that isn't valid JSON
+# Only the `hooks` key is searched for a hook, because the plugin's
+# `enabledPlugins` and `extraKnownMarketplaces` entries name this tool too.
+claude_hook_sources() {
+  "$PY_BIN" - "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$HOME/.claude/plugins}/installed_plugins.json" "$@" <<'PY'
+import json, os, sys
+
+def strings(v):
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, dict):
+        for x in v.values():
+            yield from strings(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from strings(x)
+
+def ours(key):
+    return isinstance(key, str) and key.split("@", 1)[0] == "tmux-agent-panes"
+
+installed, files = sys.argv[1], sys.argv[2:]
+for f in files:
+    if not os.path.isfile(f):
+        continue
+    try:
+        d = json.load(open(f))
+    except Exception:
+        print(f"unreadable\t{f}")
+        continue
+    if not isinstance(d, dict):
+        continue
+    if any("tmux-agent-panes" in s for s in strings(d.get("hooks"))):
+        print(f"hook\t{f}")
+    plugins = d.get("enabledPlugins")
+    if isinstance(plugins, dict):
+        for k, v in plugins.items():
+            if ours(k) and isinstance(v, bool):
+                print(f"enabled\t{f}\t{str(v).lower()}")
+try:
+    records = json.load(open(installed)).get("plugins") or {}
+except Exception:
+    records = {}
+for k, entries in records.items():
+    if ours(k) and isinstance(entries, list) and entries and isinstance(entries[0], dict):
+        e = entries[0]
+        print(f"installed\t{k}\t{e.get('version') or ''}\t{e.get('scope') or ''}")
+        break
+PY
+}
+
 cmd_doctor() {
   local problems=0
   say_ok()   { printf '  ok    %s\n' "$*"; }
@@ -2057,19 +2112,43 @@ cmd_doctor() {
     say_info "  (a hook that calls this script by its full path is unaffected)"
   fi
 
-  # 3. Is the save hook wired up at all? Checked in the user settings file and
-  # in the settings of the project you run doctor from, the two places a
-  # SessionStart hook usually lives. A hook in some other project's settings
-  # only fires there, and is not looked for.
-  local hook_found=0 s
-  for s in "$HOME/.claude/settings.json" "$PWD/.claude/settings.json" \
-           "$PWD/.claude/settings.local.json"; do
-    [ -f "$s" ] || continue
-    if grep -q 'tmux-agent-panes' "$s" 2>/dev/null; then
-      hook_found=1; say_ok "save hook installed in ${s/#$HOME/$tilde}"
-    fi
-  done
-  [ "$hook_found" -eq 1 ] || say_info "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
+  # 3. Is the save hook wired up at all? Either a hook written into a settings
+  # file, or the Claude Code plugin, which carries its own. Checked in the user
+  # settings file and in the settings of the project you run doctor from, the
+  # two places a SessionStart hook usually lives. A hook in some other
+  # project's settings only fires there, and is not looked for.
+  local hook_found=0 kind a b c plugin_installed="" plugin_scope="" plugin_enabled="" plugin_enabled_in=""
+  while IFS=$'\t' read -r kind a b c; do
+    case "$kind" in
+      hook) hook_found=1; say_ok "save hook installed in ${a/#$HOME/$tilde}" ;;
+      unreadable) say_warn "${a/#$HOME/$tilde} is not valid JSON — Claude Code ignores it, hooks and all" ;;
+      # Later files take precedence, as they do in Claude Code: local over
+      # project over user.
+      enabled) plugin_enabled="$b"; plugin_enabled_in="$a" ;;
+      installed) plugin_installed="$a${b:+ $b}${c:+, $c scope}"; plugin_scope="$c" ;;
+    esac
+  done < <(claude_hook_sources "$HOME/.claude/settings.json" "$PWD/.claude/settings.json" \
+             "$PWD/.claude/settings.local.json")
+  # An install for a project records no project doctor can match against
+  # here, so it counts only where this project's settings enable it. A user
+  # install is on unless a settings file turns it off.
+  local plugin_on=0
+  if [ -n "$plugin_installed" ] && { [ "$plugin_enabled" = true ] ||
+       { [ "$plugin_scope" = user ] && [ "$plugin_enabled" != false ]; }; }; then
+    plugin_on=1
+    say_ok "Claude Code plugin installed ($plugin_installed) — it saves when a session starts, and starts the timer"
+  elif [ -n "$plugin_installed" ] && [ "$plugin_enabled" = false ]; then
+    say_info "Claude Code plugin installed ($plugin_installed) but disabled in ${plugin_enabled_in/#$HOME/$tilde}"
+  elif [ -n "$plugin_installed" ]; then
+    say_info "Claude Code plugin installed ($plugin_installed) for another project, not enabled here"
+  elif [ "$plugin_enabled" = true ]; then
+    say_warn "Claude Code plugin enabled in ${plugin_enabled_in/#$HOME/$tilde} but not installed on this machine, so its hook doesn't run"
+  fi
+  if [ "$plugin_on" -eq 1 ] && [ "$hook_found" -eq 1 ]; then
+    say_warn "both the plugin and a save hook in a settings file are installed — every session start saves twice; remove the hook from the settings file"
+  fi
+  [ "$hook_found" -eq 1 ] || [ "$plugin_on" -eq 1 ] ||
+    say_info "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
 
   # Codex has a save trigger of its own, a SessionStart entry in its hooks.json.
   # That entry can run `save` directly or call a script that does, so the

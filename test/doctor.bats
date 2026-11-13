@@ -201,3 +201,74 @@ forked_pane() {
   assert_contains "$output" "1 live Claude pane(s) attached to a background session have no session id"
 }
 bg_gone() { ! kill -0 "$BG_PID" 2>/dev/null; }
+
+# Claude Code's records of the plugin: its install record, and the settings
+# that `/plugin marketplace add` and `/plugin install` write. The marketplace
+# entry names this tool too, and is not a hook.
+install_plugin_records() {
+  mkdir -p "$HOME/.claude/plugins"
+  cat > "$HOME/.claude/plugins/installed_plugins.json" <<JSON
+{"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "user",
+  "installPath": "$HOME/.claude/plugins/cache/picnicai/tmux-agent-panes/0.1.0",
+  "version": "0.1.0"}]}}
+JSON
+  plugin_settings true > "$HOME/.claude/settings.json"
+}
+plugin_settings() {
+  printf '{"enabledPlugins": {"tmux-agent-panes@picnicai": %s}, "extraKnownMarketplaces": {"picnicai": {"source": {"source": "github", "repo": "picnichealth/tmux-agent-panes"}}}}\n' "$1"
+}
+
+@test "doctor recognizes the plugin, and doesn't count its settings as a hook" {
+  install_plugin_records
+  run tap doctor
+  assert_contains "$output" "Claude Code plugin installed (tmux-agent-panes@picnicai 0.1.0, user scope)"
+  refute_contains "$output" "save hook installed"
+  refute_contains "$output" "no SessionStart hook found"
+  refute_contains "$output" "saves twice"
+}
+
+@test "doctor warns when both the plugin and a settings hook are installed" {
+  install_plugin_records
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+d = json.load(open(path))
+d["hooks"] = {"SessionStart": [{"hooks": [{"type": "command", "command": tool + " save"}]}]}
+json.dump(d, open(path, "w"))
+PY
+  run tap doctor
+  assert_contains "$output" "save hook installed in ~/.claude/settings.json"
+  assert_contains "$output" "Claude Code plugin installed"
+  assert_contains "$output" "WARN  both the plugin and a save hook in a settings file are installed"
+}
+
+@test "doctor reports no Claude Code save trigger when there is neither" {
+  run tap doctor
+  assert_contains "$output" "no SessionStart hook found"
+  refute_contains "$output" "Claude Code plugin"
+}
+
+@test "doctor reports a plugin disabled in project settings" {
+  install_plugin_records
+  mkdir -p "$BATS_TEST_TMPDIR/project/.claude"
+  plugin_settings false > "$BATS_TEST_TMPDIR/project/.claude/settings.json"
+  cd "$BATS_TEST_TMPDIR/project"
+  run tap doctor
+  assert_contains "$output" "but disabled in $BATS_TEST_TMPDIR/project/.claude/settings.json"
+  assert_contains "$output" "no SessionStart hook found"
+}
+
+@test "doctor doesn't count a plugin installed for another project" {
+  install_plugin_records
+  sed -i.bak 's/"scope": "user"/"scope": "project"/' "$HOME/.claude/plugins/installed_plugins.json"
+  rm "$HOME/.claude/settings.json"
+  run tap doctor
+  assert_contains "$output" "for another project, not enabled here"
+  assert_contains "$output" "no SessionStart hook found"
+}
+
+@test "doctor warns about a plugin enabled but not installed" {
+  plugin_settings true > "$HOME/.claude/settings.json"
+  run tap doctor
+  assert_contains "$output" "WARN  Claude Code plugin enabled in ~/.claude/settings.json but not installed"
+}

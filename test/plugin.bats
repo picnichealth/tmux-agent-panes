@@ -1,0 +1,220 @@
+#!/usr/bin/env bats
+# The Claude Code plugin: its manifests, and scripts/session-start, its hook.
+
+load helpers
+
+HOOK="$REPO/scripts/session-start"
+
+setup() {
+  isolate
+  start_server
+  # The hook does nothing outside tmux. Inside the test, TMUX names the test's
+  # own server, so anything that follows it reaches that server and no other.
+  TEST_TMUX="$(tx display-message -p '#{socket_path}'),0,0"
+  export TMUX_CLAUDE_PANES_SYNC_INTERVAL=300
+}
+
+teardown() {
+  # The hook leaves a save and a timer start running in the background. Let
+  # them finish before cleanup removes the directories they write to.
+  wait_until 20 no_hook_children || true
+  cleanup
+}
+
+# Processes the hook left behind in this test: the backgrounded hook itself,
+# and the save it started. Found by the HOME in their environment, as
+# test_timer_pids does, because a real save could be running from this checkout.
+hook_child_pids() {
+  local pid
+  for pid in $(pgrep -f "scripts/session-start|tmux-agent-panes save" 2>/dev/null); do
+    command_and_env "$pid" | grep -q "HOME=$HOME " && echo "$pid"
+  done
+  return 0
+}
+no_hook_children() { [ -z "$(hook_child_pids)" ]; }
+
+# Run the hook the way Claude Code does, inside tmux, and record how long it
+# took and what it printed. fd 3 is closed so that the processes it leaves in
+# the background can't hold bats open.
+run_hook() {
+  local start; start="$(date +%s)"
+  HOOK_OUT="$(TMUX="$TEST_TMUX" "$@" "$HOOK" 3>&- 2>&1)"
+  HOOK_STATUS=$?
+  HOOK_SECONDS=$(( $(date +%s) - start ))
+}
+
+# The script path of the running timer, from its process arguments.
+timer_script() {
+  local pid; pid="$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid" 2>/dev/null)" || return 1
+  ps -ww -p "$pid" -o args= 2>/dev/null
+}
+timer_runs_from() { case "$(timer_script)" in *"$1/bin/tmux-agent-panes-daemon _run") return 0 ;; esac; return 1; }
+
+# A copy of the repository's scripts in another directory, standing in for an
+# older version of the plugin.
+copy_plugin() {
+  mkdir -p "$1"
+  cp -R "$REPO/bin" "$REPO/scripts" "$1/"
+}
+
+@test "the manifests parse, and plugin.json and the marketplace's release tag have the script's version" {
+  for f in .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json; do
+    python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$REPO/$f"
+  done
+  script="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$REPO/bin/tmux-agent-panes")"
+  manifest="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$REPO/.claude-plugin/plugin.json")"
+  [ -n "$script" ]
+  [ "$manifest" = "$script" ]
+  # The marketplace installs the plugin over HTTPS from a release tag, never
+  # from main. A pre-release leaves it on the last full release.
+  run python3 -c '
+import json, sys
+m = json.load(open(sys.argv[1]))
+s = m["plugins"][0]["source"]
+print(m["name"], [p["name"] for p in m["plugins"]], s["source"], s["url"])
+print(s["ref"])' "$REPO/.claude-plugin/marketplace.json"
+  [ "${lines[0]}" = "picnicai ['tmux-agent-panes'] url https://github.com/picnichealth/tmux-agent-panes.git" ]
+  case "$script" in
+    *-*) [[ "${lines[1]}" == v[0-9]* ]] && [[ "${lines[1]}" != *-* ]] ;;
+    *) [ "${lines[1]}" = "v$script" ] ;;
+  esac
+}
+
+@test "hooks.json has one SessionStart entry, with no matcher" {
+  run python3 -c '
+import json, sys
+h = json.load(open(sys.argv[1]))["hooks"]
+print(sorted(h))
+entries = h["SessionStart"]
+print(len(entries), "matcher" in entries[0])
+c = entries[0]["hooks"]
+print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "['SessionStart']" ]
+  [ "${lines[1]}" = "1 False" ]
+  [ "${lines[2]}" = '1 "${CLAUDE_PLUGIN_ROOT}"/scripts/session-start 10' ]
+}
+
+@test "the hook does nothing outside tmux" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  run_hook env -u TMUX CLAUDE_PLUGIN_ROOT="$REPO"
+  [ "$HOOK_STATUS" -eq 0 ]
+  [ -z "$HOOK_OUT" ]
+  sleep 2
+  [ ! -e "$(snapshot)" ]
+  [ ! -e "$HOME/.local/share/tmux-claude-panes/daemon.pid" ]
+}
+
+@test "the hook does nothing with the opt-out marker" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  touch "$HOME/.claude/no-tmux-claude-panes"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
+  [ "$HOOK_STATUS" -eq 0 ]
+  [ -z "$HOOK_OUT" ]
+  sleep 2
+  [ ! -e "$(snapshot)" ]
+  [ ! -e "$HOME/.local/share/tmux-claude-panes/daemon.pid" ]
+}
+
+@test "the hook saves and starts the timer, from its own directory when CLAUDE_PLUGIN_ROOT is unset" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  run_hook env
+  [ "$HOOK_STATUS" -eq 0 ]
+  [ -z "$HOOK_OUT" ]
+  wait_until 20 grep -q "$a" "$(snapshot)"
+  wait_until 15 timer_runs_from "$REPO"
+}
+
+@test "the hook returns at once while another save holds the snapshot lock" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  mkdir -p "$(SNAPSHOT_DIR)/state.lock"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
+  rmdir "$(SNAPSHOT_DIR)/state.lock"
+  [ "$HOOK_STATUS" -eq 0 ]
+  [ -z "$HOOK_OUT" ]
+  [ "$HOOK_SECONDS" -le 2 ]
+}
+
+@test "the hook exits 0 when the save fails" {
+  root="$BATS_TEST_TMPDIR/broken"
+  copy_plugin "$root"
+  printf '#!/usr/bin/env bash\necho "save failed" >&2\nexit 1\n' > "$root/bin/tmux-agent-panes"
+  run_hook env CLAUDE_PLUGIN_ROOT="$root"
+  [ "$HOOK_STATUS" -eq 0 ]
+  [ -z "$HOOK_OUT" ]
+}
+
+@test "two hooks at once leave one timer running" {
+  ( TMUX="$TEST_TMUX" CLAUDE_PLUGIN_ROOT="$REPO" "$HOOK" 3>&- ) &
+  ( TMUX="$TEST_TMUX" CLAUDE_PLUGIN_ROOT="$REPO" "$HOOK" 3>&- ) &
+  wait
+  wait_until 15 timer_runs_from "$REPO"
+  wait_until 20 no_hook_children
+  [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
+}
+
+@test "the hook leaves a timer from its own directory running" {
+  "$DAEMON" start >/dev/null
+  before="$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid")"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
+  wait_until 20 no_hook_children
+  [ "$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid")" = "$before" ]
+  [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
+}
+
+@test "the hook replaces a timer running from another copy, without waiting for it" {
+  old="$BATS_TEST_TMPDIR/old version"
+  copy_plugin "$old"
+  "$old/bin/tmux-agent-panes-daemon" start >/dev/null
+  timer_runs_from "$old"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
+  [ "$HOOK_STATUS" -eq 0 ]
+  [ -z "$HOOK_OUT" ]
+  [ "$HOOK_SECONDS" -le 2 ]
+  wait_until 20 timer_runs_from "$REPO"
+  wait_until 20 no_hook_children
+  [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
+}
+
+@test "the hook replaces a timer whose directory has been deleted" {
+  old="$BATS_TEST_TMPDIR/old"
+  copy_plugin "$old"
+  "$old/bin/tmux-agent-panes-daemon" start >/dev/null
+  rm -rf "$old"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
+  wait_until 20 timer_runs_from "$REPO"
+  wait_until 20 no_hook_children
+  [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
+}
+
+@test "session-start --help prints usage and does nothing" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  run env TMUX="$TEST_TMUX" CLAUDE_PLUGIN_ROOT="$REPO" "$HOOK" --help
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "SessionStart hook"
+  sleep 2
+  [ ! -e "$(snapshot)" ]
+}
+
+@test "the timer keeps working after the directory a session started in is deleted" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  mkdir "$BATS_TEST_TMPDIR/worktree"
+  ( cd "$BATS_TEST_TMPDIR/worktree" &&
+    TMUX="$TEST_TMUX" TMUX_CLAUDE_PANES_SYNC_INTERVAL=1 CLAUDE_PLUGIN_ROOT="$REPO" "$HOOK" 3>&- )
+  wait_until 15 timer_runs_from "$REPO"
+  rm -rf "$BATS_TEST_TMPDIR/worktree"
+  : > "$HOME/.local/share/tmux-claude-panes/daemon.log"
+  wait_until 15 grep -q "saved\|unchanged\|no change" "$HOME/.local/share/tmux-claude-panes/daemon.log" || true
+  sleep 2
+  run cat "$HOME/.local/share/tmux-claude-panes/daemon.log"
+  refute_contains "$output" "getcwd"
+  refute_contains "$output" "shell-init"
+  refute_contains "$output" "failed"
+  [ -n "$output" ]
+}

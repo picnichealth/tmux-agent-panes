@@ -24,7 +24,8 @@ isolate() {
   # developer's settings nor one added to the tool later changes what a test sees.
   local var
   for var in $(compgen -v | grep -E '^TMUX_(CLAUDE|CODEX)_'); do unset "$var"; done
-  unset CODEX_HOME CLAUDE_CONFIG_DIR
+  # The plugin hook's root, and where doctor finds Claude Code's plugin record.
+  unset CODEX_HOME CLAUDE_CONFIG_DIR CLAUDE_PLUGIN_ROOT CLAUDE_CODE_PLUGIN_CACHE_DIR
   export HOME="$BATS_TEST_TMPDIR/home"
   export XDG_CONFIG_HOME="$HOME/.config"
   # A short path of its own: a unix socket path is limited to about 100
