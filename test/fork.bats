@@ -1,0 +1,73 @@
+#!/usr/bin/env bats
+# /fork panes: a client attached to a session running in the background.
+
+load helpers
+
+setup() { isolate; start_server; }
+teardown() { cleanup; }
+
+launches() { cat "$HOME/stub-launches.log"; }
+bg_session_gone() { ! kill -0 "$BG_PID" 2>/dev/null; }
+
+# A window running `claude attach` to a live background session, saved.
+save_forked_pane() {
+  A="$(new_uuid)"; JOB="${A:0:8}"
+  write_transcript "$A" "$HOME"
+  start_bg_session "$A" "$JOB"
+  tx new-window -d -t work -n forked -c "$HOME" "claude attach $JOB"
+  wait_until 10 attach_running "$JOB"
+  run tap save
+}
+
+@test "save records a /fork pane as the background session it is attached to" {
+  save_forked_pane
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "no recoverable session id"
+  assert_contains "$(snapshot_panes)" "claude $A"
+}
+
+@test "restore attaches to a background session that is still running" {
+  save_forked_pane
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" ":: attach $JOB"
+  refute_contains "$(launches)" "--resume"
+  assert_contains "$output" "attached to a background session"
+}
+
+@test "restore resumes a background session that is gone" {
+  save_forked_pane
+  tx kill-server
+  kill "$BG_PID"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" ":: --resume $A"
+  refute_contains "$(launches)" "attach"
+}
+
+@test "a pane attached to a running background session counts as live" {
+  save_forked_pane
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
+@test "an attach client whose background session is gone is not identified" {
+  A="$(new_uuid)"; JOB="${A:0:8}"
+  write_transcript "$A" "$HOME"
+  start_bg_session "$A" "$JOB"
+  kill "$BG_PID"
+  wait_until 10 bg_session_gone
+  tx new-window -d -t work -n forked -c "$HOME" "claude attach $JOB"
+  wait_until 10 attach_running "$JOB"
+
+  run tap save
+  assert_contains "$output" "no recoverable session id"
+}

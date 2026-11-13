@@ -49,6 +49,7 @@ isolate() {
   cp "$(command -v sleep)" "$HOME/.stub/sleepers/codex"
   mkdir -p "$HOME/.stub/sleepers/bash"
   cp /bin/bash "$HOME/.stub/sleepers/bash/codex"
+  cp /bin/bash "$HOME/.stub/sleepers/bash/claude"
   : > "$HOME/stub-launches.log"
 
   # Refuse to go on unless the isolation holds.
@@ -212,6 +213,26 @@ else:
     print(time.strftime(fmt, time.gmtime(t - 3600)))
 PY
 }
+
+# Start session $1 as a background session under job $2, the way a /fork
+# runs: a process named claude with a registry entry of kind "bg". Sets BG_PID.
+start_bg_session() {
+  "$HOME/.stub/sleepers/claude" 900 >/dev/null 2>&1 3>&- &
+  BG_PID=$!
+  wait_until 10 bg_session_ready
+  python3 - "$HOME/.claude/sessions/$BG_PID.json" "$BG_PID" "$1" "$2" \
+    "$("$REPO/test/stubs/procstart" "$BG_PID")" <<'PY'
+import json, sys, time
+path, pid, sid, job, start = sys.argv[1:6]
+json.dump({"pid": int(pid), "sessionId": sid, "name": "forked", "cwd": "",
+           "procStart": start, "kind": "bg", "jobId": job,
+           "startedAt": int(time.time() * 1000)}, open(path, "w"))
+PY
+}
+bg_session_ready() { [ "$(ps -o comm= -p "$BG_PID" | sed 's|.*/||')" = claude ]; }
+
+# True once a `claude attach $1` client is running.
+attach_running() { pgrep -f "claude attach $1" >/dev/null 2>&1; }
 
 # The registry file of a running session.
 registry_file() {

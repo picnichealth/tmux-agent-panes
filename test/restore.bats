@@ -93,6 +93,36 @@ launches() { cat "$HOME/stub-launches.log"; }
   assert_contains "$(launches)" "--resume $name"
 }
 
+# A pane with neither an id nor a name, titled the way a status hook and
+# Claude Code decorate a title.
+untitled_pane_restore() {
+  save_pair
+  python3 - "$(snapshot)" "$A" "$1" <<'PY2'
+import json, sys
+path, sid, title = sys.argv[1:4]
+d = json.load(open(path))
+for s in d["sessions"]:
+    for w in s["windows"]:
+        for p in w["panes"]:
+            if p.get("session_id") == sid:
+                p["session_id"], p["name"], p["title"] = "", "", title
+json.dump(d, open(path, "w"))
+PY2
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+  run tap restore
+}
+
+@test "a pane with only a title is searched without its status tag and glyph" {
+  untitled_pane_restore "[done] ✳ Foo bar"
+  assert_contains "$(launches)" ":: --resume Foo bar"
+}
+
+@test "a spinner frame in front of the title is left out of the search" {
+  untitled_pane_restore "[review] [done] ⠋ Foo bar"
+  assert_contains "$(launches)" ":: --resume Foo bar"
+}
+
 @test "a pane whose directory is gone opens in its checkout" {
   make_checkout
   A="$(new_uuid)"; write_transcript "$A" "$CHECKOUT"

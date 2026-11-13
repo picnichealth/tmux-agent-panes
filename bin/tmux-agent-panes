@@ -382,8 +382,20 @@ agent_pid_for_pane() {
 # registry file, or fail. Rejects a registry file left behind by a dead process
 # whose PID was reused (procStart mismatch).
 session_info_for_pid() {
-  local pid="$1" f="$REGISTRY_DIR/$1.json" start
-  [ -f "$f" ] || return 1
+  local pid="$1" f="$REGISTRY_DIR/$1.json" start job bgpid
+  if [ ! -f "$f" ]; then
+    # A /fork runs as a background session under the Claude daemon, and its
+    # pane runs only `claude attach <job>`, a client with no registry entry of
+    # its own. The session is the background process the client attached to.
+    job="$(attach_job_of_pid "$pid")"
+    [ -n "$job" ] || return 1
+    for bgpid in $(bg_pids_for_job "$job"); do
+      # Each candidate has a registry entry, so this branch isn't taken again,
+      # and the procStart check below still applies to it.
+      session_info_for_pid "$bgpid" && return 0
+    done
+    return 1
+  fi
   start="$(proc_start_of "$pid")"
   # No start time means no such process: the registry file outlived it.
   [ -n "$start" ] || return 1
@@ -422,6 +434,79 @@ if ps and start:
 print('\x1f'.join(str(d.get(k) or '').replace('\t', ' ').replace('\x1f', ' ')
                   for k in ("sessionId", "name", "cwd", "status")))
 PY
+}
+
+# The job id a `claude attach <job>` process is attached to, or nothing. Only
+# an alphanumeric job is accepted, because restore types it into a shell.
+attach_job_of_pid() {
+  cmdline_of "$1" | awk '{
+    for (i = 1; i < NF; i++)
+      if ($i == "attach" && $(i + 1) ~ /^[0-9A-Za-z]+$/) { print $(i + 1); exit }
+  }' || true
+}
+
+# PIDs of the background sessions the registry lists under job $1, newest first.
+# An entry outlives its process, so callers check each one with
+# session_info_for_pid. A job id is the start of the session id, which is the
+# fallback match for an entry that carries no jobId.
+bg_pids_for_job() {
+  [ -d "$REGISTRY_DIR" ] || return 0
+  "$PY_BIN" - "$REGISTRY_DIR" "$1" <<'PY'
+import json, os, sys
+d, job = sys.argv[1:3]
+found = []
+for name in os.listdir(d):
+    if not name.endswith(".json"):
+        continue
+    try:
+        e = json.load(open(os.path.join(d, name)))
+    except Exception:
+        continue
+    if e.get("kind") != "bg" or not str(e.get("pid") or "").isdigit():
+        continue
+    # The prefix fallback needs a full-length job id: a shorter word taken from
+    # an ordinary command line would match any session that starts with it.
+    if e.get("jobId") == job or (len(job) >= 8 and str(e.get("sessionId") or "").startswith(job)):
+        found.append((e.get("startedAt") or 0, str(e["pid"])))
+for _, pid in sorted(found, reverse=True):
+    print(pid)
+PY
+}
+
+# "<pid><TAB><job>" for each registry entry that lists session $1 as running in
+# the background. A function rather than inline in live_bg_job_for_session's
+# process substitution, for the bash 3.2 reason at snapshot_repos.
+bg_entries_for_session() {
+  "$PY_BIN" - "$REGISTRY_DIR" "$1" <<'PY'
+import json, os, re, sys
+d, sid = sys.argv[1:3]
+for name in os.listdir(d):
+    if not name.endswith(".json"):
+        continue
+    try:
+        e = json.load(open(os.path.join(d, name)))
+    except Exception:
+        continue
+    job = str(e.get("jobId") or sid[:8])
+    if (e.get("kind") == "bg" and e.get("sessionId") == sid
+            and str(e.get("pid") or "").isdigit() and re.fullmatch(r"[0-9A-Za-z]+", job)):
+        print(f"{e['pid']}\t{job}")
+PY
+}
+
+# The job id of session $1 when it is running live as a background session, or
+# nothing. restore attaches to such a session instead of resuming it, because
+# `claude --resume` would start a second process writing the same transcript.
+live_bg_job_for_session() {
+  [ -d "$REGISTRY_DIR" ] || return 0
+  local pid job
+  while IFS=$'\t' read -r pid job; do
+    [ -n "$pid" ] || continue
+    session_info_for_pid "$pid" >/dev/null || continue
+    printf '%s' "$job"
+    return 0
+  done < <(bg_entries_for_session "$1")
+  return 0
 }
 
 # Print "<uuid><US><rollout path>" for the codex PID in a pane, or nothing.
@@ -1305,6 +1390,19 @@ PY
   prune_generations "$STATE_NAME"
 }
 
+# The pane title without the decorations that aren't part of a session's name,
+# for use as a /resume filter: status tags in front, such as `[done] `, and the
+# glyph Claude Code puts before its title (✳ when idle, a braille spinner frame
+# while working). Left on, the filter matches no session, and the pane sits in
+# an empty picker.
+title_for_resume() {
+  "$PY_BIN" -c '
+import re, sys
+t = re.sub(r"^(\[[^\]]*\]\s*)+", "", sys.argv[1])
+print(re.sub(r"^[\u2733\u2800-\u28ff]\s*", "", t).strip())
+' "$1"
+}
+
 quote_resume_arg() {
   local q
   q="$(printf '%q' "$1")"
@@ -1358,8 +1456,8 @@ live_agent_panes() {
 # saved as busy CONTINUE_PROMPT, 0 otherwise. Prints the target on success.
 restore_one_window() {
   local continue_busy="$1" sess="$2" wname="$3" layout="$4"; shift 4
-  local target id sname cwd repo title tool status idfallback launch pid first=1 pickers=0 continued=0
-  local is_picker is_cont
+  local target id sname cwd repo title tool status idfallback launch job pid first=1 pickers=0 continued=0 attached=0
+  local is_picker is_cont is_attached
   local launched=() titles=() tools=() nosplit=()
 
   target="$(tmux_cmd new-window -P -F '#{session_name}:#{window_index}' -t "=$sess:" -n "${wname:-claude}")" || return 1
@@ -1371,7 +1469,7 @@ restore_one_window() {
     [ -n "$tool" ] || tool="claude"
     idfallback="resuming by name instead"
     [ "$tool" != "codex" ] || idfallback="starting a fresh codex"
-    is_picker=0 is_cont=0
+    is_picker=0 is_cont=0 is_attached=0
     # A saved directory that no longer exists is usually a deleted worktree, so
     # try the checkout it belonged to before falling back to $HOME. Snapshots
     # written before the repo field existed simply have nothing here.
@@ -1404,12 +1502,19 @@ restore_one_window() {
         launch="codex"
       fi
     else
+      job=""
+      [ -z "$id" ] || job="$(live_bg_job_for_session "$id")"
       # A well-formed id with no transcript resumes into an error, not a session.
-      if [ -n "$id" ] && ! session_has_transcript "$id"; then
+      if [ -n "$id" ] && [ -z "$job" ] && ! session_has_transcript "$id"; then
         echo "  warn: pane '${sname:-$title}' has no transcript for session $id — resuming by name instead" >&2
         id=""
       fi
-      if [ -n "$id" ]; then
+      if [ -n "$job" ]; then
+        # Still running in the background, as a /fork does: attach to it rather
+        # than start a second process on the same transcript.
+        launch="claude attach $job"
+        is_attached=1
+      elif [ -n "$id" ]; then
         launch="claude --resume $(printf '%q' "$id")"
         # Only an exact resume gets the prompt. A by-name resume opens the
         # picker, and a prompt there would go to whichever session you pick.
@@ -1419,7 +1524,7 @@ restore_one_window() {
         fi
       elif [ -n "$sname" ] || [ -n "$title" ]; then
         # by-name resume opens the /resume picker pre-filtered to this name.
-        launch="claude --resume $(quote_resume_arg "${sname:-$title}")"
+        launch="claude --resume $(quote_resume_arg "${sname:-$(title_for_resume "$title")}")"
         is_picker=1
       else
         launch="claude"
@@ -1446,7 +1551,7 @@ restore_one_window() {
     fi
     tmux_cmd select-pane -t "$pid" -T "${sname:-$title}"
     launched+=("$pid"); titles+=("${sname:-$title}"); tools+=("$tool")
-    pickers=$((pickers + is_picker)); continued=$((continued + is_cont))
+    pickers=$((pickers + is_picker)); continued=$((continued + is_cont)); attached=$((attached + is_attached))
     first=0
   done
 
@@ -1486,6 +1591,7 @@ restore_one_window() {
     local note=""
     [ "$pickers" -eq 0 ] || note=" ($pickers via the /resume picker)"
     [ "$continued" -eq 0 ] || note="$note ($continued prompted to continue)"
+    [ "$attached" -eq 0 ] || note="$note ($attached attached to a background session)"
     echo "  $target: ${#launched[@]} pane(s)$note"
     return 0
   fi
