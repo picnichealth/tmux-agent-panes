@@ -304,7 +304,8 @@ PY
 
 @test "a window of eight panes is restored whole into a fresh session" {
   # A fresh detached session is 80x24, the size restore gets after a reboot.
-  # Splitting in half each time used to run out of room at the seventh pane.
+  # Eight panes fit there only if each split re-tiles the window first: halving
+  # the newest pane on every split runs out of room at the seventh.
   ids=()
   for i in 1 2 3 4 5 6 7 8; do
     id="$(new_uuid)"; ids+=("$id"); write_transcript "$id" "$HOME"
