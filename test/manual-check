@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Save and restore a window of real Claude Code and Codex sessions, to check
+# what the test suite can't: that the real CLIs still behave the way the stubs
+# in test/stubs assume. Run it after upgrading either CLI. It exits 0 when every
+# restored pane shows its conversation again.
+#
+# It starts a tmux server of its own and points the tool at that server and at
+# an empty snapshot directory, so your own server and snapshots are not touched,
+# with one exception. Codex runs its hooks in a shared server of its own, which
+# these settings don't reach. If you installed the Codex save hook and that
+# server started inside tmux, this run's Codex session makes it save your own
+# tmux server to your own snapshots, as any Codex session does.
+# HOME is left alone, because the CLIs keep their logins under it. The sessions
+# it starts are therefore real ones: each costs one short exchange with the
+# model, and they show up in `claude --resume` and `codex resume` like any other.
+# The timer is not exercised.
+set -euo pipefail
+
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+  esac
+done
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+tool="$repo/bin/tmux-agent-panes"
+sock="tap-manual-$$"
+session=tap-check
+
+die() { echo "manual-check: $*" >&2; exit 1; }
+tx() { tmux -u -L "$sock" "$@"; }
+
+command -v tmux >/dev/null 2>&1 || die "tmux is not on PATH"
+command -v claude >/dev/null 2>&1 || die "claude is not on PATH"
+agents=(claude)
+if command -v codex >/dev/null 2>&1; then
+  agents+=(codex)
+else
+  echo "codex is not on PATH, so only claude is checked"
+fi
+
+# restore attaches to the server when it runs outside tmux with a terminal for
+# its output. Unsetting TMUX makes that the same wherever this is run from, and
+# capturing restore's output below means it never attaches.
+unset TMUX TMUX_PANE BASH_ENV ENV
+if tx list-sessions >/dev/null 2>&1; then die "a tmux server named $sock is already running"; fi
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/tap-manual.XXXXXX")"
+export TMUX_CLAUDE_PANES_SOCKET="$sock"
+export TMUX_CLAUDE_PANES_DIR="$work/snapshots"
+mkdir "$TMUX_CLAUDE_PANES_DIR"
+printf '%s\n' 'set -g default-shell /bin/bash' 'set -g default-command "bash --norc --noprofile"' \
+  > "$work/tmux.conf"
+# tmux can leave the socket file behind after kill-server, so remove that too.
+socket_file="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$sock"
+trap 'tx kill-server >/dev/null 2>&1 || true; rm -rf "$work"; rm -f "$socket_file"' EXIT
+trap 'exit 130' INT TERM
+
+# The server reads its own config file, not yours, because a config can load
+# plugins that save a server's state on a timer, and this server's state would
+# then replace your real one's. That config also starts each pane's shell without
+# your profile or rc files: a profile that starts the tmux-agent-panes timer would
+# start it with this check's settings, and the timer outlives the script. So a
+# wrapper your shell config defines around `claude` or `codex` isn't exercised.
+# `--norc --noprofile` doesn't cover everything: tmux runs each pane's command
+# through `bash -c`, a non-interactive shell, which first sources the file that
+# BASH_ENV names. The server inherits this script's environment, so BASH_ENV is
+# unset above, and ENV with it, which sh reads the same way.
+# A session with no agent in it starts the server, so that the environment check
+# below runs before any real session does.
+#
+# That check matters because Claude Code's SessionStart hook, if you installed
+# it, runs `tmux-agent-panes save` with the session's environment. A pane that
+# lacked TMUX_CLAUDE_PANES_DIR would save this server's panes over your real
+# snapshot.
+start_server() {
+  tx -f "$work/tmux.conf" new-session -d -s tap-holder
+  local var
+  for var in TMUX_CLAUDE_PANES_SOCKET TMUX_CLAUDE_PANES_DIR; do
+    [ "$(tx show-environment -g "$var" 2>/dev/null)" = "$var=${!var}" ] \
+      || die "the test server's environment lacks $var, so a real session could save to your own snapshot"
+  done
+}
+
+# What a pane shows now, with its scrollback.
+pane_text() { tx capture-pane -p -J -S -300 -t "$1"; }
+
+# The panes in the session that don't show the expected answer yet, and
+# `closed` when fewer panes are left than there are agents.
+unanswered() {
+  local p count=0
+  for p in $(tx list-panes -t "$session" -F '#{pane_id}' 2>/dev/null); do
+    count=$((count + 1))
+    pane_text "$p" | grep -qF "$expect" || printf '%s ' "$p"
+  done
+  [ "$count" -ge "${#agents[@]}" ] || printf 'closed '
+}
+
+# A CLI that hasn't answered after a while is usually showing a question of its
+# own: whether to trust the folder, whether to run hooks that are new to it, and
+# so on. The questions differ by CLI and by version, and this script doesn't
+# answer them for you. On a terminal it attaches you to the session and detaches
+# you once every pane has answered. Otherwise it says how to attach.
+hand_over() {
+  echo "A session hasn't answered yet. Its CLI is probably asking a question first."
+  if [ -t 0 ] && [ -t 1 ]; then
+    echo "Attaching you to the test session. Answer what it asks, and you'll be detached once every pane has answered."
+    sleep 2
+    ( while [ -n "$(unanswered)" ]; do sleep 1; done; tx detach-client -s "$session" >/dev/null 2>&1 ) &
+    local watcher=$!
+    tx attach -t "$session" || true
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+  else
+    echo "Answer it from another terminal: tmux -L $sock attach -t $session"
+  fi
+}
+
+# Wait until every pane in the session shows the expected answer, handing the
+# session to you when that takes longer than a reply should. After the given
+# number of seconds, prints the panes that never did and returns 1.
+wait_for_answers() {
+  local start=$SECONDS deadline=$((SECONDS + $1)) handed=0 p missing
+  while :; do
+    missing="$(unanswered)"
+    [ -n "$missing" ] || return 0
+    if [ "$handed" -eq 0 ] && [ $((SECONDS - start)) -ge 45 ]; then
+      hand_over
+      handed=1
+      deadline=$((SECONDS + $1))
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      for p in $missing; do
+        if [ "$p" = closed ]; then
+          echo "--- a pane closed before it showed $expect"
+          continue
+        fi
+        echo "--- pane $p ($(tx display-message -p -t "$p" '#{pane_current_command}')) never showed $expect:"
+        tx capture-pane -p -t "$p"
+      done
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+# The answer is a number the prompt doesn't contain, so finding it on screen
+# means the model replied, not that the prompt was echoed. It's typed nowhere:
+# tmux runs each CLI directly with the prompt as an argument, so no shell
+# parses it.
+n=$((RANDOM % 9000 + 1000))
+expect=$((n + 1))
+prompt="What is $n plus one? Reply with only the number."
+
+echo "Starting ${agents[*]} in a test tmux server ($sock), in $repo"
+start_server
+tx new-session -d -s "$session" -c "$repo" "${agents[0]}" "$prompt"
+i=1
+while [ "$i" -lt "${#agents[@]}" ]; do
+  tx split-window -h -t "$session" -c "$repo" "${agents[$i]}" "$prompt"
+  i=$((i + 1))
+done
+panes_before="$(tx list-panes -t "$session" | wc -l | tr -d ' ')"
+
+echo "Waiting for each session to answer: $prompt"
+wait_for_answers 180 || die "a session never answered, so there is nothing to save"
+
+echo "Saving"
+"$tool" save
+"$tool" list
+
+echo "Killing the test server, then restoring into a new one"
+tx kill-server
+start_server
+out="$("$tool" restore 2>&1)" || die "restore failed: $out"
+echo "$out"
+
+echo "Waiting for each restored pane to show its conversation"
+result=0
+wait_for_answers 120 || result=1
+panes_after="$(tx list-panes -t "$session" 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$panes_after" != "$panes_before" ]; then
+  echo "expected $panes_before restored panes, found $panes_after"
+  result=1
+fi
+tx list-panes -t "$session" -F '  #{pane_id}  #{pane_current_command}' 2>/dev/null || true
+
+if [ "$result" -eq 0 ]; then
+  echo "PASS: every restored pane shows its conversation again"
+else
+  echo "FAIL: see above"
+fi
+if [ -t 0 ] && [ -t 1 ]; then
+  echo "To look for yourself: TMUX= tmux -L $sock attach -t $session"
+  read -r -p "Press Enter to stop the test server and clean up. "
+fi
+exit "$result"

@@ -1,0 +1,39 @@
+#!/usr/bin/env bats
+# The tool's command line itself, apart from what any subcommand does.
+
+load helpers
+
+setup() { isolate; }
+teardown() { cleanup; }
+
+@test "--help after a subcommand prints usage and doesn't run the subcommand" {
+  run tap save --help
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "snapshot the whole tmux state"
+  [ ! -e "$HOME/.claude/tmux-snapshots/state.json" ]
+}
+
+@test "the timer prints usage for --help anywhere, and doesn't start" {
+  for args in "--help" "-h" "start --help" "restart -h"; do
+    # shellcheck disable=SC2086
+    run "$DAEMON" $args
+    [ "$status" -eq 0 ]
+    assert_contains "$output" "start|stop|status|restart"
+  done
+  [ ! -e "$HOME/.local/share/tmux-claude-panes/daemon.pid" ]
+}
+
+@test "the timer still rejects an unknown subcommand" {
+  run "$DAEMON" nonsense
+  [ "$status" -eq 2 ]
+  assert_contains "$output" "start|stop|status|restart"
+}
+
+@test "test/manual-check and test/run-in-docker print usage for --help" {
+  run "$REPO/test/manual-check" --help
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Save and restore a window of real"
+  run "$REPO/test/run-in-docker" --help
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Run the test suite inside a Linux container"
+}

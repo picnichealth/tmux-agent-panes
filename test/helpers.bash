@@ -1,0 +1,323 @@
+# shellcheck shell=bash
+# Shared setup for the test suite. Load it from each test file with
+# `load helpers`, and call `isolate` from `setup`.
+
+REPO="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+TOOL="$REPO/bin/tmux-agent-panes"
+DAEMON="$REPO/bin/tmux-agent-panes-daemon"
+SOCK=tap-test
+TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
+
+# Give the test its own HOME and tmux socket directory, so nothing it does can
+# reach the user's tmux server, snapshots, Claude Code sessions or timer.
+#
+# Unsetting TMUX matters most. Inside a tmux pane, $TMUX names the user's
+# server, and a bare `tmux` command follows it whatever TMUX_TMPDIR says.
+isolate() {
+  unset TMUX TMUX_PANE
+  # BASH_ENV names a file every non-interactive bash sources, and a pane's
+  # `bash -c "claude …"` is one. A user's rc file there can define a `claude`
+  # function that would run instead of the stub.
+  unset BASH_ENV ENV
+  unset -f claude codex 2>/dev/null || true
+  # Every one of the tool's own settings, matched by prefix, so neither a
+  # developer's settings nor one added to the tool later changes what a test sees.
+  local var
+  for var in $(compgen -v | grep -E '^TMUX_(CLAUDE|CODEX)_'); do unset "$var"; done
+  unset CODEX_HOME CLAUDE_CONFIG_DIR
+  export HOME="$BATS_TEST_TMPDIR/home"
+  export XDG_CONFIG_HOME="$HOME/.config"
+  # A short path of its own: a unix socket path is limited to about 100
+  # characters, and BATS_TEST_TMPDIR on macOS is long.
+  TMUX_TMPDIR="$(mktemp -d /tmp/tapt.XXXXXX)"
+  export TMUX_TMPDIR
+  export TMUX_CLAUDE_PANES_SOCKET="$SOCK"
+  export SHELL=/bin/bash
+  export TAP_TEST=1
+  export PATH="$REPO/test/stubs:$PATH"
+
+  mkdir -p "$HOME/.claude/sessions" "$HOME/.claude/projects/-fixture" "$HOME/.stub/sleepers"
+  # Panes run a shell that reads no rc file, so nothing reorders PATH ahead of
+  # the stubs. default-shell is set too, because it runs every command a test
+  # gives a pane, and a system tmux config could otherwise pick a shell that
+  # reads startup files. Any tmux server started under this HOME reads this
+  # config, including one that `restore` starts.
+  printf 'set -g default-shell /bin/bash\nset -g default-command "bash --norc --noprofile"\n' > "$HOME/.tmux.conf"
+  # A process named `claude` or `codex` has to be a binary with that file
+  # name, because a script's process name is its interpreter's.
+  cp "$(command -v sleep)" "$HOME/.stub/sleepers/claude"
+  cp "$(command -v sleep)" "$HOME/.stub/sleepers/codex"
+  : > "$HOME/stub-launches.log"
+
+  # Refuse to go on unless the isolation holds.
+  if tmux list-sessions >/dev/null 2>&1; then
+    echo "isolation failed: a bare tmux command reached a server" >&2
+    return 1
+  fi
+  if [ "$(type -t claude)" != file ] || [ "$(command -v claude)" != "$REPO/test/stubs/claude" ]; then
+    echo "isolation failed: claude resolves to $(command -v claude)" >&2; return 1
+  fi
+  if [ "$(type -t codex)" != file ] || [ "$(command -v codex)" != "$REPO/test/stubs/codex" ]; then
+    echo "isolation failed: codex resolves to $(command -v codex)" >&2; return 1
+  fi
+}
+
+# A process's command line followed by its environment. macOS spells the
+# environment option -E; its -e selects every process instead.
+command_and_env() {
+  if [ "$(uname)" = Darwin ]; then
+    ps -E -ww -p "$1" -o command= 2>/dev/null
+  else
+    ps eww -p "$1" -o command= 2>/dev/null
+  fi
+}
+
+# Every timer started by this test, found by the HOME in its environment rather
+# than by its path: a real timer could be running from this same checkout. A
+# timer's forked subshells carry its arguments until they exec, so a process
+# whose parent also matches is one of those, and is left out.
+test_timer_pids() {
+  local all pid ppid
+  all=" $(pgrep -f "tmux-agent-panes-daemon _run" 2>/dev/null | tr '\n' ' ') "
+  for pid in $all; do
+    command_and_env "$pid" | grep -q "HOME=$HOME " || continue
+    ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+    case "$all" in *" $ppid "*) continue ;; esac
+    echo "$pid"
+  done
+}
+
+kill_test_timers() {
+  local pid
+  for pid in $(test_timer_pids); do kill "$pid" 2>/dev/null; done
+  return 0
+}
+
+cleanup() {
+  [ -n "${TMUX_TMPDIR:-}" ] || return 0
+  "$DAEMON" stop >/dev/null 2>&1 || true
+  kill_test_timers
+  tmux -L "$SOCK" kill-server >/dev/null 2>&1 || true
+  pkill -f "$HOME/.stub/sleepers/" >/dev/null 2>&1 || true
+  [ -z "${STANDIN:-}" ] || kill "$STANDIN" >/dev/null 2>&1 || true
+  rm -rf "$TMUX_TMPDIR"
+}
+
+# The test's tmux server, by its socket name.
+tx() { tmux -L "$SOCK" "$@"; }
+
+# Run the tool with a time limit, so a hang fails the test instead of the run.
+tap() {
+  if [ -n "$TIMEOUT_BIN" ]; then "$TIMEOUT_BIN" 60 "$TOOL" "$@"; else "$TOOL" "$@"; fi
+}
+
+new_uuid() { python3 -c 'import uuid; print(uuid.uuid4())'; }
+
+# Start the test's server with one plain shell window, which holds no agent.
+start_server() {
+  tx new-session -d -s work -n placeholder
+}
+
+# Poll until a command succeeds, for up to $1 seconds.
+wait_until() {
+  local limit="$1"; shift
+  local end=$(( $(date +%s) + limit ))
+  until "$@"; do
+    [ "$(date +%s)" -lt "$end" ] || return 1
+    sleep 0.1
+  done
+}
+
+# True once tmux reports the process running in pane $1 as $2. That is the
+# binary named after the CLI, which a stub execs as its last step, and it is
+# what save goes by to identify a pane.
+pane_runs() {
+  [ "$(tx display-message -p -t "$1" '#{pane_current_command}' 2>/dev/null)" = "$2" ]
+}
+
+# A Claude transcript: written before the session starts, as the real CLI's
+# first entry is. With "prompted" it carries a user message, so the session
+# counts as active. A third argument adds a later entry in another directory,
+# for a session that moved after it launched.
+write_transcript() {
+  local sid="$1" cwd="$2" prompted="${3:-prompted}" moved_to="${4:-}"
+  python3 - "$HOME/.claude/projects/-fixture/$sid.jsonl" "$cwd" "$prompted" "$moved_to" <<'PY'
+import json, sys
+path, cwd, prompted, moved_to = sys.argv[1:5]
+with open(path, "w") as f:
+    kind = "user" if prompted == "prompted" else "summary"
+    f.write(json.dumps({"type": kind, "cwd": cwd,
+                        "message": {"role": "user", "content": "hello"}}) + "\n")
+    if moved_to:
+        f.write(json.dumps({"type": "assistant", "cwd": moved_to,
+                            "message": {"role": "assistant", "content": "moved"}}) + "\n")
+PY
+}
+
+# True once the stub for a session has registered and become `claude`.
+claude_running() {
+  local sid="$1" f pid
+  for f in "$HOME"/.claude/sessions/*.json; do
+    [ -f "$f" ] || continue
+    grep -q "\"$sid\"" "$f" || continue
+    pid="$(basename "$f" .json)"
+    [ "$(ps -p "$pid" -o comm= 2>/dev/null | sed 's|.*/||')" = claude ] && return 0
+  done
+  return 1
+}
+
+# Open a window running a resumed Claude session, and wait until it is up.
+# Usage: claude_window <window> <session id> [directory]
+claude_window() {
+  local window="$1" sid="$2" cwd="${3:-$HOME}"
+  tx new-window -d -t work -n "$window" -c "$cwd" "claude --resume $sid"
+  wait_until 10 claude_running "$sid"
+}
+
+# Split a window with another resumed Claude session, and wait until it is up.
+claude_split() {
+  local window="$1" sid="$2" cwd="${3:-$HOME}"
+  tx split-window -d -t "work:$window" -c "$cwd" "claude --resume $sid"
+  wait_until 10 claude_running "$sid"
+}
+
+# Open window $1 running a process named claude that has no registry entry,
+# with the remaining arguments as its command line. That is how a session looks
+# to save before Claude Code writes its entry. The claude stub can't stand in,
+# because it replaces itself with sleep, which drops its arguments. A copy of
+# bash keeps them, on Linux and macOS alike.
+argv_claude_window() {
+  local window="$1"; shift
+  mkdir -p "$HOME/.stub/sleepers/argv"
+  [ -x "$HOME/.stub/sleepers/argv/claude" ] || cp /bin/bash "$HOME/.stub/sleepers/argv/claude"
+  tx new-window -d -t work -n "$window" -c "$HOME" \
+    "$HOME/.stub/sleepers/argv/claude -c 'while :; do sleep 60; done' claude $*"
+  wait_until 10 pane_runs "work:$window" claude
+}
+
+# A procStart that names a different process start than session $1's entry
+# does: one clock tick later on Linux, an hour earlier on macOS, whose check
+# allows two seconds of difference.
+other_proc_start() {
+  python3 - "$(registry_file "$1")" <<'PY'
+import calendar, json, sys, time
+v = str(json.load(open(sys.argv[1]))["procStart"])
+if v.isdigit():
+    print(int(v) + 1)
+else:
+    fmt = "%a %b %d %H:%M:%S %Y"
+    t = calendar.timegm(time.strptime(" ".join(v.split()), fmt))
+    print(time.strftime(fmt, time.gmtime(t - 3600)))
+PY
+}
+
+# The registry file of a running session.
+registry_file() {
+  grep -l "\"$1\"" "$HOME"/.claude/sessions/*.json | head -1
+}
+
+# Change one field of a session's registry entry.
+set_registry_field() {
+  python3 - "$(registry_file "$1")" "$2" "$3" <<'PY'
+import json, sys
+path, key, value = sys.argv[1:4]
+d = json.load(open(path)); d[key] = value; json.dump(d, open(path, "w"))
+PY
+}
+
+SNAPSHOT_DIR() { echo "$HOME/.claude/tmux-snapshots"; }
+snapshot() { echo "$HOME/.claude/tmux-snapshots/state.json"; }
+
+# One line per saved pane: "<tool> <session id> <name> <cwd> <status>".
+snapshot_panes() {
+  python3 - "$(snapshot)" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for s in d["sessions"]:
+    for w in s["windows"]:
+        for p in w["panes"]:
+            print(p.get("tool") or "claude", p.get("session_id"), p.get("name"),
+                  p.get("cwd"), p.get("status"))
+PY
+}
+
+generation_count() {
+  local f n=0
+  for f in "$(SNAPSHOT_DIR)"/state.[0-9]*-[0-9]*.json; do
+    [ -e "$f" ] && n=$((n + 1))
+  done
+  echo "$n"
+}
+
+# A save run right after a restore is skipped while the restore settles.
+# Tests that restore and then save clear that marker first.
+clear_settling() { rm -f "$(SNAPSHOT_DIR)/.state.restoring"; }
+
+file_hash() {
+  if command -v md5sum >/dev/null 2>&1; then md5sum < "$1"; else md5 -q "$1"; fi
+}
+
+# A git checkout, and a directory beside it standing in for a worktree.
+make_checkout() {
+  CHECKOUT="$BATS_TEST_TMPDIR/checkout"
+  WORKTREE="$BATS_TEST_TMPDIR/checkout-worktrees/feature"
+  mkdir -p "$CHECKOUT" "$WORKTREE"
+  git -C "$CHECKOUT" init -q
+}
+
+assert_contains() {
+  case "$1" in
+    *"$2"*) return 0 ;;
+  esac
+  printf 'expected to find:\n  %s\nin:\n%s\n' "$2" "$1" >&2
+  return 1
+}
+
+refute_contains() {
+  case "$1" in
+    *"$2"*) printf 'expected not to find:\n  %s\nin:\n%s\n' "$2" "$1" >&2; return 1 ;;
+  esac
+}
+
+# A Codex rollout under ~/.codex/sessions, with a user message so the session
+# counts as prompted. With a parent id, it is a sub-agent's rollout.
+# Prints the rollout's path.
+write_rollout() {
+  local id="$1" cwd="$2" parent="${3:-}" dir="$HOME/.codex/sessions/2026/01/01" owner
+  mkdir -p "$dir"
+  owner="${parent:-$id}"
+  local f="$dir/rollout-2026-01-01T00-00-00-$id.jsonl"
+  python3 - "$f" "$id" "$owner" "$cwd" "$parent" <<'PY'
+import json, sys
+path, id_, owner, cwd, parent = sys.argv[1:6]
+meta = {"session_id": owner, "id": id_, "cwd": cwd}
+if parent:
+    meta.update({"parent_thread_id": parent, "thread_source": "subagent"})
+with open(path, "w") as f:
+    f.write(json.dumps({"type": "session_meta", "payload": meta}) + "\n")
+    f.write(json.dumps({"type": "response_item",
+                        "payload": {"type": "message", "role": "user"}}) + "\n")
+PY
+  echo "$f"
+}
+
+codex_running() { pgrep -f "$HOME/.stub/sleepers/codex" >/dev/null 2>&1; }
+
+daemon_log() { cat "$HOME/.local/share/tmux-claude-panes/daemon.log" 2>/dev/null; }
+
+# Whether this machine lets an unprivileged user make a mount namespace.
+can_unshare() {
+  [ "$(uname)" = Linux ] && command -v unshare >/dev/null 2>&1 &&
+    unshare -r --mount --propagation unchanged true 2>/dev/null
+}
+
+# Start a stand-in for a timer running in another container: a process whose
+# arguments match the timer's, in a mount namespace of its own. Sets STANDIN.
+start_standin_timer() {
+  mkdir -p "$HOME/.local/share/tmux-claude-panes"
+  unshare -r --mount --propagation unchanged \
+    bash -c 'exec -a "bash /elsewhere/tmux-agent-panes-daemon _run" sleep 600' &
+  STANDIN=$!
+  echo "$STANDIN" > "$HOME/.local/share/tmux-claude-panes/daemon.pid"
+  wait_until 5 bash -c "ps -p $STANDIN -o args= | grep -q 'tmux-agent-panes-daemon _run'"
+}

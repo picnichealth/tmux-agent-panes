@@ -1,0 +1,131 @@
+#!/usr/bin/env bats
+# tmux-agent-panes doctor, the health check.
+
+load helpers
+
+setup() { isolate; start_server; }
+teardown() { tmux -L tap-other kill-server >/dev/null 2>&1 || true; cleanup; }
+
+@test "doctor finds the save hooks for Claude Code and Codex" {
+  mkdir -p "$HOME/.codex"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" | tee "$HOME/.claude/settings.json" > "$HOME/.codex/hooks.json"
+
+  run tap doctor
+  assert_contains "$output" "save hook installed in ~/.claude/settings.json"
+  assert_contains "$output" "Codex save trigger installed in ~/.codex/hooks.json"
+}
+
+@test "doctor warns when the Codex save hook is missing" {
+  mkdir -p "$HOME/.codex"
+  run tap doctor
+  assert_contains "$output" "Codex SessionStart save trigger not installed"
+}
+
+@test "doctor reports a running timer" {
+  TMUX_CLAUDE_PANES_SYNC_INTERVAL=5 "$DAEMON" start >/dev/null
+  run tap doctor
+  assert_contains "$output" "timer running"
+}
+
+@test "doctor reports every live session as saved" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+}
+
+@test "doctor warns about a live session that is in no snapshot" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  claude_window two "$b"
+  run tap doctor
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "${b:0:8}"
+}
+
+@test "doctor counts a Claude pane with no registry entry by its command line" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  argv_claude_window one --resume "$a"
+  tap save >/dev/null
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+}
+
+@test "doctor counts a Claude pane whose registry entry has no session id by its command line" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  argv_claude_window one --resume "$a"
+  pid="$(pgrep -f "$HOME/.stub/sleepers/argv/claude" | head -1)"
+  python3 - "$HOME/.claude/sessions/$pid.json" "$pid" "$("$REPO/test/stubs/procstart" "$pid")" <<'PY'
+import json, sys
+path, pid, start = sys.argv[1:4]
+json.dump({"pid": int(pid), "sessionId": "", "name": "", "procStart": start}, open(path, "w"))
+PY
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "claude $a"
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+}
+
+@test "doctor skips a pane that save skips for its private CLAUDE_CONFIG_DIR (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  mkdir -p "$HOME/.stub/sleepers/argv"
+  cp /bin/bash "$HOME/.stub/sleepers/argv/claude"
+  tx new-window -d -t work -n private \
+    "CLAUDE_CONFIG_DIR=$BATS_TEST_TMPDIR/private $HOME/.stub/sleepers/argv/claude -c 'while :; do sleep 60; done' claude --resume $a"
+  wait_until 10 pane_runs work:private claude
+  mkdir -p "$(SNAPSHOT_DIR)"
+  run tap doctor
+  assert_contains "$output" "no live agent sessions in a tmux pane"
+  refute_contains "$output" "${a:0:8}"
+}
+
+@test "doctor counts only Codex sessions in panes of its own tmux server" {
+  id="$(new_uuid)"; write_rollout "$id" "$HOME" >/dev/null
+  # Another tmux server on the machine, which save doesn't read either.
+  tmux -L tap-other new-session -d -s other "codex resume $id"
+  wait_until 10 codex_running
+  mkdir -p "$(SNAPSHOT_DIR)"
+  run tap doctor
+  assert_contains "$output" "no live agent sessions in a tmux pane"
+  refute_contains "$output" "${id:0:8}"
+}
+
+@test "doctor ignores a registry file whose process has exited" {
+  sleep 0 & dead=$!; wait "$dead"
+  printf '{"pid": %s, "sessionId": "ffffffff-6666-4666-8666-ffffffffffff", "name": "exited", "procStart": "1"}\n' \
+    "$dead" > "$HOME/.claude/sessions/$dead.json"
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  tap save >/dev/null 2>&1 || true
+
+  run tap doctor
+  refute_contains "$output" "ffffffff"
+}
+
+@test "doctor reports a timer in another container (Linux)" {
+  can_unshare || skip "this machine doesn't allow an unprivileged mount namespace"
+  start_standin_timer
+  run tap doctor
+  assert_contains "$output" "in ANOTHER container"
+}
+
+@test "doctor reports a leftover lock with its real age" {
+  mkdir -p "$(SNAPSHOT_DIR)/state.lock"
+  python3 -c 'import os, sys, time; t = time.time() - 120; os.utime(sys.argv[1], (t, t))' \
+    "$(SNAPSHOT_DIR)/state.lock"
+
+  run tap doctor
+  assert_contains "$output" "leftover lock dir(s)"
+  age="$(printf '%s\n' "$output" | sed -n 's/.*state\.lock (age \([0-9]*\)s).*/\1/p')"
+  # Separate lines: in a bats test, only the last command of an && chain can
+  # fail the test.
+  [ -n "$age" ]
+  [ "$age" -ge 100 ]
+  [ "$age" -lt 1000 ]
+  # doctor got as far as its summary.
+  assert_contains "$output" "problem(s) found"
+}

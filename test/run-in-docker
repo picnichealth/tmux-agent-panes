@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Run the test suite inside a Linux container, with this checkout mounted
+# read-only. Arguments are passed to bats in place of the default `test/`, for
+# example `test/save.bats` or `--filter restore test/`.
+set -euo pipefail
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+  esac
+done
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+image=tmux-agent-panes-test
+docker build --quiet --tag "$image" --file "$repo/test/Dockerfile" "$repo/test" >/dev/null
+exec docker run --rm --volume "$repo:/src:ro" "$image" "${@:-test/}"

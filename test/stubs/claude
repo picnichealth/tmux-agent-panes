@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# A stand-in for the Claude Code CLI, used only by the test suite. It never
+# talks to a model. It behaves like a session closely enough for
+# tmux-agent-panes to save and restore it:
+#
+#   claude                   a fresh session: registered, with no transcript
+#   claude --resume <id>     resumes <id>, if its transcript exists
+#   claude --resume <name>   resumes the registered session with that name,
+#                            standing in for the /resume picker
+#
+# Like the real CLI, it registers itself in ~/.claude/sessions/<pid>.json, and
+# then replaces itself with a process named `claude` (a copy of sleep). `exec`
+# keeps the pid and start time, so the registry entry stays valid.
+#
+# Every launch is logged to ~/stub-launches.log as "<cwd> :: <arguments>". A
+# session id listed in ~/stub-fail-ids makes the launch fail, the way a shell
+# config that intercepts `claude` can.
+set -u
+[ "${TAP_TEST:-}" = 1 ] || { echo "test stub claude: run only by the test suite" >&2; exit 64; }
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+printf '%s :: %s\n' "$PWD" "$*" >> "$HOME/stub-launches.log"
+
+sid="" name=""
+if [ "$#" -eq 0 ]; then
+  sid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  name="fresh-${sid%%-*}"
+elif [ "$1" = "--resume" ] && [ "$#" -ge 2 ]; then
+  if [[ "$2" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+    sid="$2"
+    if ! ls "$HOME"/.claude/projects/*/"$sid".jsonl >/dev/null 2>&1; then
+      echo "No conversation found with session ID: $sid" >&2
+      exit 1
+    fi
+  else
+    name="$2"
+    sid="$(python3 - "$HOME/.claude/sessions" "$name" <<'PY'
+import glob, json, os, sys, uuid
+for f in glob.glob(os.path.join(sys.argv[1], "*.json")):
+    try:
+        d = json.load(open(f))
+    except Exception:
+        continue
+    if d.get("name") == sys.argv[2] and d.get("sessionId"):
+        print(d["sessionId"]); break
+else:
+    print(uuid.uuid4())
+PY
+)"
+  fi
+else
+  echo "test stub claude: unsupported arguments: $*" >&2
+  exit 2
+fi
+
+if [ -f "$HOME/stub-fail-ids" ] && grep -qx "$sid" "$HOME/stub-fail-ids"; then
+  echo "test stub claude: launch refused for $sid" >&2
+  exit 1
+fi
+
+# The real CLI gives every session a display name, generated when none is set.
+[ -n "$name" ] || name="session-${sid%%-*}"
+
+mkdir -p "$HOME/.claude/sessions"
+python3 - "$HOME/.claude/sessions/$$.json" "$$" "$sid" "$name" "$PWD" "$("$here/procstart" $$)" \
+  "${STUB_STATUS:-idle}" <<'PY'
+import json, sys
+path, pid, sid, name, cwd, start, status = sys.argv[1:8]
+json.dump({"pid": int(pid), "sessionId": sid, "name": name or None, "cwd": cwd,
+           "procStart": start, "status": status}, open(path, "w"))
+PY
+exec "$HOME/.stub/sleepers/claude" 900

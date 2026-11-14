@@ -134,6 +134,35 @@ Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they reco
 
 The tool depends on Claude Code and Codex internals that are not a public contract: the `~/.claude/sessions/<pid>.json` registry, the `~/.claude/projects/*/<uuid>.jsonl` transcript layout, and the Codex rollout files. A release of either can change them. `doctor` reporting that no live session appears in the snapshot is what that breakage looks like from outside.
 
+## Testing
+
+The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later.
+
+```bash
+bats test/                 # the whole suite
+bats --filter restore test/
+test/run-in-docker         # the same, inside a Linux container
+```
+
+The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time under the system bash 3.2.
+
+**Each test isolates itself, so the suite is safe to run on your own machine.** Before anything runs, a test unsets `TMUX`, points `HOME` and `TMUX_TMPDIR` at fresh directories, gives the tool its own tmux socket name, and unsets `BASH_ENV`, which could otherwise load a `claude` shell function into a pane. It then refuses to continue unless a bare `tmux` command reaches no server, and unless `claude` and `codex` resolve to the test stand-ins. Every file the tool keeps is under `HOME`, so the snapshots, registry, transcripts, rollouts and timer a test uses are its own. The suite also records the sessions on the tmux server that a bare `tmux` command reaches from where you start it, which is the one `TMUX` names inside tmux and the default server outside it, and fails if they differ at the end. It doesn't check servers on other sockets.
+
+**No test runs the real Claude Code or Codex CLI.** `test/stubs/claude` and `test/stubs/codex` stand in for them. The `claude` stub registers itself in `~/.claude/sessions/<pid>.json` and then becomes a process named `claude`, as a resumed session does. The `codex` stub holds its session's rollout file open. Both log what they were asked to run, which is how the tests see what `restore` typed.
+
+**What the suite doesn't cover** is the real CLIs' behavior. The stubs encode what Claude Code and Codex do today, so a release that changes any of the following can break the tool while every test still passes:
+
+- the fields in Claude Code's session registry, and when it writes them
+- where transcripts and rollouts are written, and what their first lines contain
+- that `claude --resume <id>`, `claude --resume <name>` and `codex resume <id>` bring back the conversation
+- what a fresh, never-prompted session leaves on disk
+
+`doctor` reporting that a live session appears in no snapshot is the usual sign that one of these changed.
+
+**After you upgrade either CLI, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check.
+
+Two tests also need an unprivileged mount namespace (`unshare -r --mount`), and skip themselves where it isn't allowed. One more is Linux-only, because its check reads `/proc`.
+
 ## Maintenance
 
 Maintained by PicnicAI engineers for their own use. Issues and pull requests are welcome, with no promised response time.
