@@ -2,7 +2,7 @@
 # Save and restore a window of real Claude Code and Codex sessions, to check
 # what the test suite can't: that the real CLIs still behave the way the stubs
 # in test/stubs assume. Run it after upgrading either CLI. It exits 0 when every
-# restored pane shows its conversation again.
+# restored pane shows its conversation again and a new save identifies it.
 #
 # It starts a tmux server of its own and points the tool at that server and at
 # an empty snapshot directory, so your own server and snapshots are not touched,
@@ -37,6 +37,18 @@ if command -v codex >/dev/null 2>&1; then
   agents+=(codex)
 else
   echo "codex is not on PATH, so only claude is checked"
+fi
+
+# Codex runs its sessions in a shared server, which outlives this script and keeps
+# the environment of whichever client started it. Starting it now, before the
+# settings below exist, stops a server this run starts from carrying them into
+# your real sessions afterwards. A server that is already running stays as it is.
+#
+# The Codex hook runs in that server, so these settings never reach it. If you
+# installed the hook and the server started inside tmux, this run's session makes
+# it save your own tmux server to your own snapshots, as any Codex session does.
+if [ "${#agents[@]}" -gt 1 ]; then
+  codex app-server daemon start >/dev/null 2>&1 || true
 fi
 
 # restore attaches to the server when it runs outside tmux with a terminal for
@@ -144,6 +156,33 @@ wait_for_answers() {
   done
 }
 
+# How many panes the snapshot holds with a session id. A pane without one can only
+# come back as a fresh session.
+identified() {
+  python3 - "$TMUX_CLAUDE_PANES_DIR/state.json" <<'PY' 2>/dev/null || echo 0
+import json, sys
+state = json.load(open(sys.argv[1]))
+print(sum(1 for s in state["sessions"] for w in s["windows"] for p in w["panes"]
+          if p.get("session_id")))
+PY
+}
+
+# Save until every pane has a session id, or until the given number of seconds
+# pass. Codex names a session a moment after its first answer, and until then a
+# save can't identify the pane.
+save_until_identified() {
+  local deadline=$((SECONDS + $1))
+  while :; do
+    "$tool" save >/dev/null 2>&1 || true
+    [ "$(identified)" != "$panes_before" ] || return 0
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 2
+  done
+  "$tool" save || true
+  echo "expected $panes_before panes with a session id, found $(identified)"
+  return 1
+}
+
 # The answer is a number the prompt doesn't contain, so finding it on screen
 # means the model replied, not that the prompt was echoed. It's typed nowhere:
 # tmux runs each CLI directly with the prompt as an argument, so no shell
@@ -166,7 +205,8 @@ echo "Waiting for each session to answer: $prompt"
 wait_for_answers 180 || die "a session never answered, so there is nothing to save"
 
 echo "Saving"
-"$tool" save
+result=0
+save_until_identified 60 || result=1
 "$tool" list
 
 echo "Killing the test server, then restoring into a new one"
@@ -176,7 +216,6 @@ out="$("$tool" restore 2>&1)" || die "restore failed: $out"
 echo "$out"
 
 echo "Waiting for each restored pane to show its conversation"
-result=0
 wait_for_answers 120 || result=1
 panes_after="$(tx list-panes -t "$session" 2>/dev/null | wc -l | tr -d ' ')"
 if [ "$panes_after" != "$panes_before" ]; then
@@ -185,8 +224,15 @@ if [ "$panes_after" != "$panes_before" ]; then
 fi
 tx list-panes -t "$session" -F '  #{pane_id}  #{pane_current_command}' 2>/dev/null || true
 
+# After a restore, save skips and leaves the snapshot as it is for up to three
+# minutes, and that snapshot still holds the first save's ids. Without it, only a
+# new save can pass, so this waits out those minutes.
+echo "Saving the restored panes, which have to keep their sessions"
+rm -f "$TMUX_CLAUDE_PANES_DIR/state.json"
+save_until_identified 200 || result=1
+
 if [ "$result" -eq 0 ]; then
-  echo "PASS: every restored pane shows its conversation again"
+  echo "PASS: every restored pane shows its conversation again, and a new save identifies it"
 else
   echo "FAIL: see above"
 fi

@@ -83,11 +83,11 @@
 # worktree.
 #
 # A Codex pane is identified and resumed differently, because Codex keeps no
-# session registry. The process whose comm is exactly `codex` holds its rollout
-# transcript open at ~/.codex/sessions/YYYY/MM/DD/rollout-<when>-<uuid>.jsonl,
-# and the uuid at the end of that basename is the session id — so save reads the
-# process's open files, and the first line of the rollout supplies the launch
-# directory. restore runs `codex resume <uuid>`, or a bare `codex` when the
+# session registry. Its session id is the uuid at the end of the rollout
+# transcript's name, ~/.codex/sessions/YYYY/MM/DD/rollout-<when>-<uuid>.jsonl,
+# and the first line of the rollout supplies the launch directory. Finding which
+# rollout belongs to a pane depends on who runs the session: see
+# codex_session_for_pid. restore runs `codex resume <uuid>`, or a bare `codex` when the
 # rollout is no longer on this machine: Codex has no name-based picker to fall
 # back to the way Claude does.
 #
@@ -324,9 +324,8 @@ pid_has_custom_claude_config() {
   return 1
 }
 
-# Every path a process has open. Only used to find a codex rollout file, which
-# is the one place a codex session id can be read from — Codex's argv carries no
-# id for a fresh launch.
+# Every path a process has open. Only used to find codex rollout files, because
+# Codex's argv carries no session id for a fresh launch.
 open_paths_of() {
   if [ "$UNAME" = "Darwin" ]; then
     lsof -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p' || true
@@ -425,12 +424,107 @@ print('\x1f'.join(str(d.get(k) or '').replace('\t', ' ').replace('\x1f', ' ')
 PY
 }
 
-# Print "<uuid><US><rollout path>" for a live codex PID, or nothing.
+# Print "<uuid><US><rollout path>" for the codex PID in a pane, or nothing.
+# $2 and $3 are the pane's title and current directory.
 #
-# The rollout file the process holds open is the only reliable source of a codex
-# session id: a fresh `codex` launch carries none in its argv. The process also
-# holds a lock file named after the same uuid, which is deliberately not read —
-# one signal is enough, and the rollout is the one restore needs anyway.
+# Where the session runs decides what can be read:
+#
+# - By default the `codex` in a pane is only a client of a shared background
+#   server, `codex app-server`, and that server holds every session's rollout
+#   open. Nothing connects a client to its session: not its open files or
+#   environment, not Codex's logs, not the app-server protocol. So the pane is
+#   matched by the name Codex shows in its title. See codex_session_by_name.
+# - With `codex --no-daemon`, and in older releases, the pane's own process runs
+#   the session and holds the rollout open. That is exact, so it is tried first.
+# - A pane restored by this tool has the id in its argv. That goes stale after
+#   /new, so it is the last resort, for a session Codex hasn't named yet, and
+#   codex_session_by_name fails with 2 when that id can't be trusted.
+codex_session_for_pid() {
+  local info uuid="" rc=0
+  info="$(codex_session_from_open_files "$1")" || info=""
+  if [ -z "$info" ]; then
+    uuid="$(uuid_from_pid "$1" codex)"
+    info="$(codex_session_by_name "${2:-}" "${3:-}" "$uuid")" || rc=$?
+    if [ -z "$info" ] && [ "$rc" -ne 2 ] && [ -n "$uuid" ]; then
+      info="$uuid"$'\x1f'"$(codex_rollout_for_session "$uuid")"
+    fi
+  fi
+  [ -n "$info" ] || return 1
+  printf '%s\n' "$info"
+}
+
+# Print "<uuid><US><rollout path>" for the one session that the Codex server has
+# open, in directory $2, under the name shown in pane title $1, or nothing.
+#
+# The server's open rollouts limit this to live sessions, so an old session with
+# the same name doesn't match. They include sessions whose pane has closed, so
+# the name has to match too. Two open sessions with one name and directory could
+# be either, and resuming the wrong conversation is worse than a fresh one, so
+# that prints nothing. A session Codex hasn't named yet also prints nothing, and
+# the next save finds it. A `tui.terminal_title` setting that drops the session's
+# name from the title leaves nothing to match.
+#
+# $3 is the session id in the client's argv, if it has one. That id can be stale,
+# so this fails with 2 rather than 1 when it can't be trusted: when that session
+# has a name and the title doesn't show it, because the client has moved on to
+# another session, when the name is ambiguous, and when the lookup can't run,
+# because a change to Codex's internals is no reason to guess. A session with no
+# name looks the same as the one /new starts, which has no name either, so its
+# id is trusted only while no other open session in the directory is unnamed.
+codex_session_by_name() {
+  local title="$1" cwd="$2" resumed="${3:-}" codex_home="${CODEX_HOME:-$HOME/.codex}" server id path
+  [ -n "$title" ] && [ -n "$cwd" ] || return 2
+  server="$("$PY_BIN" -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' \
+    "$codex_home/app-server-daemon/daemon.pid" 2>/dev/null)" || return 2
+  [ "$(comm_of "$server")" = "codex" ] || return 2
+  id="$(open_paths_of "$server" | "$PY_BIN" -c '
+import glob, os, re, sqlite3, sys, urllib.parse
+
+home, title, cwd, resumed = sys.argv[1:5]
+ids = re.findall(r"rollout-.*-([0-9a-fA-F-]{36})\.jsonl$", sys.stdin.read(), re.M)
+# The number in the file name is the schema version, so take the highest.
+dbs = sorted(glob.glob(os.path.join(home, "state_*.sqlite")),
+             key=lambda p: [int(n) for n in re.findall(r"\d+", os.path.basename(p))])
+if not dbs:
+    sys.exit(2)
+# The title is "<name> | <project>". A spinner comes first while a turn runs, and
+# "[ ! ] Action Required | " while Codex waits for an answer. Codex cuts a name
+# over 48 characters to 45 and "...".
+shown = re.sub(r"^\W*(Action Required \| )?\W*", "", title).rsplit(" | ", 1)[0]
+def as_shown(name):
+    return re.sub(r"^\W+", "", name if len(name) <= 48 else name[:45] + "...")
+db = sqlite3.connect("file:" + urllib.parse.quote(dbs[-1]) + "?mode=ro", uri=True)
+# A server that holds no rollouts leaves nothing to match by name, but the
+# checks on the command-line id below still apply.
+rows = []
+if ids:
+    marks = ",".join("?" * len(ids))
+    rows = [(i, name) for i, name, thread_cwd in db.execute(
+        "select id, name, cwd from threads where id in (%s) and archived = 0 "
+        "and id not in (select child_thread_id from thread_spawn_edges)" % marks, ids)
+        if os.path.realpath(thread_cwd) == os.path.realpath(cwd)]
+found = [i for i, name in rows if name and as_shown(name) == shown]
+if len(found) == 1:
+    print(found[0])
+    sys.exit(0)
+if found:
+    sys.exit(2)
+named = db.execute("select name from threads where id = ?", (resumed,)).fetchone()
+if named and named[0] and as_shown(named[0]) != shown:
+    sys.exit(2)
+if resumed and not (named and named[0]) and any(not name and i != resumed for i, name in rows):
+    sys.exit(2)
+' "$codex_home" "$title" "$cwd" "$resumed" 2>/dev/null)" || return 2
+  [ -n "$id" ] || return 1
+  path="$(codex_rollout_for_session "$id")"
+  [ -n "$path" ] || return 2
+  printf '%s\x1f%s\n' "$id" "$path"
+}
+
+# Print "<uuid><US><rollout path>" from the rollout a codex PID holds open
+# itself, or nothing. The process also holds a lock file named after the same
+# uuid, which is deliberately not read — one signal is enough, and the rollout
+# is the one restore needs anyway.
 #
 # A codex that has spawned sub-agents holds one rollout open per sub-agent
 # beside its own, in no useful order, and `codex resume` refuses a sub-agent's
@@ -439,7 +533,7 @@ PY
 # own id for the top-level thread, the parent's for a sub-agent. So the id comes
 # from that field, and the file name is only the fallback for a rollout written
 # before the field existed.
-codex_session_for_pid() {
+codex_session_from_open_files() {
   local path base uuid owner owner_path
   while IFS= read -r path; do
     case "$path" in */rollout-*.jsonl) ;; *) continue ;; esac
@@ -491,13 +585,17 @@ argv_of() {
 }
 
 # The session id a process was started with, read from its command line, or
-# nothing: the id after `--resume`, `-r` or `--session-id`. Only those positions
-# count, because a UUID anywhere else, such as in a config file's path or a
-# prompt, names something other than the session. A `--fork-session` launch
-# runs under a new id, so it gives nothing. On macOS, a prompt that contains
-# one of these flags can still be mistaken for it; see argv_of.
+# nothing: the id after `--resume`, `-r` or `--session-id`, and for a Codex
+# process, given as $2, the id after `resume` in `codex resume <id>`. Only those
+# positions count, because a UUID anywhere else, such as in a config file's path
+# or a prompt, names something other than the session. `resume` is a Codex
+# subcommand and means nothing to Claude Code, so a Claude command line is never
+# read that way. A `--fork-session` launch runs under a new id, so it gives
+# nothing. On macOS, a prompt that contains one of these words can still be
+# mistaken for it; see argv_of.
 uuid_from_pid() {
-  local i prev=""
+  local i prev="" resume_word="--resume"
+  [ "${2:-}" != "codex" ] || resume_word="resume"
   argv_of "$1"
   [ "${#ARGV[@]}" -gt 0 ] || return 0
   for i in "${ARGV[@]}"; do
@@ -505,7 +603,7 @@ uuid_from_pid() {
   done
   for i in "${ARGV[@]}"; do
     case "$prev" in
-      --resume | -r | --session-id)
+      --resume | -r | --session-id | "$resume_word")
         if [[ "$i" =~ ^$UUID_RE$ ]]; then printf '%s\n' "$i"; return 0; fi
         ;;
     esac
@@ -995,9 +1093,9 @@ cmd_save() {
     uuid="" sname="" scwd="" sstatus=""
     if [ "$tool" = "codex" ]; then
       # Codex keeps no registry, so there is no name or current directory to
-      # read: the open rollout file supplies the id, and its first line the
-      # launch directory below.
-      info="$(codex_session_for_pid "$cpid" || true)"
+      # read: codex_session_for_pid supplies the id, and the first line of the
+      # rollout the launch directory below.
+      info="$(codex_session_for_pid "$cpid" "$pane_title" "$pane_path" || true)"
       [ -z "$info" ] || uuid="${info%%$'\x1f'*}"
     else
       info="$(session_info_for_pid "$cpid" || true)"
@@ -1220,7 +1318,7 @@ quote_resume_arg() {
 
 # "sessionId<TAB>session:window" for every live agent pane on the tmux server,
 # resolved the same way `save` resolves a pane (walk the pane's process tree,
-# read the registry — or, for codex, the open rollout file — and reject a
+# read the registry — or, for codex, codex_session_for_pid — and reject a
 # PID-reuse mismatch).
 #
 # restore subtracts these, so a session that is already up is never resumed a
@@ -1231,14 +1329,14 @@ quote_resume_arg() {
 # Prints nothing when no tmux server is running, which is the normal case for a
 # recovery after a reboot: nothing is live, so nothing is skipped.
 live_agent_panes() {
-  local pane_pid win agent cpid tool info sid
-  while IFS=$'\t' read -r pane_pid win; do
+  local pane_pid win pane_title pane_path agent cpid tool info sid
+  while IFS=$'\t' read -r pane_pid win pane_path pane_title; do
     [ -n "$pane_pid" ] || continue
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
     [ -n "$agent" ] || continue
     IFS=$'\t' read -r cpid tool <<<"$agent"
     if [ "$tool" = "codex" ]; then
-      info="$(codex_session_for_pid "$cpid" || true)"
+      info="$(codex_session_for_pid "$cpid" "$pane_title" "$pane_path" || true)"
     else
       info="$(session_info_for_pid "$cpid" || true)"
     fi
@@ -1251,7 +1349,7 @@ live_agent_panes() {
     fi
     [ -n "$sid" ] || continue
     printf '%s\t%s\n' "$sid" "$win"
-  done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{session_name}:#{window_index}' 2>/dev/null || true)
+  done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{session_name}:#{window_index}	#{pane_current_path}	#{pane_title}' 2>/dev/null || true)
   return 0
 }
 
@@ -1864,7 +1962,7 @@ cmd_doctor() {
     # for every Claude that was running.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
-    local live_in_tmux="" live_outside="" rf pid info sid name cxpane cxagent cxtool cxpid cxinfo
+    local live_in_tmux="" live_outside="" unidentified_codex=0 rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
     local clpane clagent clpid cltool
     for rf in "$REGISTRY_DIR"/*.json; do
       [ -f "$rf" ] || continue
@@ -1882,22 +1980,25 @@ cmd_doctor() {
     done
 
     # Codex sessions, which have no registry to enumerate, so the panes of this
-    # tmux server are the index, and each one's open rollout file carries its id.
-    # That also leaves out a codex in a plain shell, for the same reason as
-    # above: it is in no pane and can never reach a snapshot. As in save, only
-    # the shallowest agent in a pane counts, so a `codex exec` run inside a
-    # Claude session isn't taken for a session of its own.
-    while IFS= read -r cxpane; do
+    # tmux server are the index. That also leaves out a codex in a plain shell,
+    # for the same reason as above: it is in no pane and can never reach a
+    # snapshot. As in save, only the shallowest agent in a pane counts, so a
+    # `codex exec` run inside a Claude session isn't taken for a session of its
+    # own.
+    while IFS=$'\t' read -r cxpane cxpath cxtitle; do
       [ -n "$cxpane" ] || continue
       cxagent="$(agent_pid_for_pane "$cxpane" || true)"
       [ -n "$cxagent" ] || continue
       IFS=$'\t' read -r cxpid cxtool <<<"$cxagent"
       [ "$cxtool" = "codex" ] || continue
-      cxinfo="$(codex_session_for_pid "$cxpid" 2>/dev/null || true)"
-      [ -n "$cxinfo" ] || continue
+      cxinfo="$(codex_session_for_pid "$cxpid" "$cxtitle" "$cxpath" 2>/dev/null || true)"
+      if [ -z "$cxinfo" ]; then
+        unidentified_codex=$((unidentified_codex + 1))
+        continue
+      fi
       sid="${cxinfo%%$'\x1f'*}"
       live_in_tmux="${live_in_tmux}${sid}	codex"$'\n'
-    done < <(tmux_cmd list-panes -a -F '#{pane_pid}' 2>/dev/null || true)
+    done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{pane_current_path}	#{pane_title}' 2>/dev/null || true)
 
     # A Claude process whose registry entry gives no session id, or that no
     # entry describes, which save and restore identify by the session id in its
@@ -1924,6 +2025,7 @@ cmd_doctor() {
     # exists to report.
     local py_rc=0
     TCP_LIVE_IN_TMUX="$live_in_tmux" TCP_LIVE_OUTSIDE="$live_outside" \
+      TCP_UNIDENTIFIED_CODEX="$unidentified_codex" \
       "$PY_BIN" - "$SNAP_DIR" <<'PY' || py_rc=$?
 import glob, json, os, re, sys, time
 snap_dir = sys.argv[1]
@@ -1986,23 +2088,27 @@ def sessions(var):
 
 live, outside = sessions('TCP_LIVE_IN_TMUX'), sessions('TCP_LIVE_OUTSIDE')
 missing = {k: v for k, v in live.items() if k not in saved_ids}
+unidentified = int(os.environ.get('TCP_UNIDENTIFIED_CODEX', '0'))
 
 if outside:
     print(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
           f"those on purpose, so a snapshot is not expected to hold them")
-if not live:
+if not live and not unidentified:
     print("  --    no live agent sessions in a tmux pane")
-elif not missing:
+elif live and not missing:
     print(f"  ok    all {len(live)} live session(s) appear in a snapshot")
-else:
+elif missing:
     print(f"  WARN  {len(missing)} of {len(live)} live session(s) are in NO snapshot:")
     for sid, name in list(missing.items())[:6]:
         print(f"          {sid[:8]}  {name}")
     print("        run `save` — or the hook and the timer are both not firing")
+if unidentified:
+    print(f"  WARN  {unidentified} live Codex pane(s) have no session id, so a restore would open a fresh codex there")
+    print("        a later save finds a session Codex hasn't named yet, and `save` warns about each pane")
 
 # An unreadable snapshot counts too. It is printed as a WARN above, and without
 # this the run could report "no problems found" directly below that line.
-sys.exit(3 if (missing or unreadable) else 0)
+sys.exit(3 if (missing or unreadable or unidentified) else 0)
 PY
     case "$py_rc" in
       0) ;;

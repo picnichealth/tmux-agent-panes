@@ -129,3 +129,31 @@ PY
   # doctor got as far as its summary.
   assert_contains "$output" "problem(s) found"
 }
+
+@test "doctor warns about a Codex pane it can't identify" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "Fix the tests | project"
+  tap save >/dev/null
+  tx select-pane -t work:cx -T "no such name | project"
+
+  run tap doctor
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "1 live Codex pane(s) have no session id"
+  refute_contains "$output" "no live agent sessions"
+  refute_contains "$output" "are in NO snapshot"
+}
+
+@test "doctor reports an identified session and an unidentified Codex pane together" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "Fix the tests | project"
+  codex_client_pane other "no such name | project"
+  tap save >/dev/null
+
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+  assert_contains "$output" "1 live Codex pane(s) have no session id"
+}

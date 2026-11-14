@@ -47,6 +47,8 @@ isolate() {
   # name, because a script's process name is its interpreter's.
   cp "$(command -v sleep)" "$HOME/.stub/sleepers/claude"
   cp "$(command -v sleep)" "$HOME/.stub/sleepers/codex"
+  mkdir -p "$HOME/.stub/sleepers/bash"
+  cp /bin/bash "$HOME/.stub/sleepers/bash/codex"
   : > "$HOME/stub-launches.log"
 
   # Refuse to go on unless the isolation holds.
@@ -302,6 +304,48 @@ PY
 }
 
 codex_running() { pgrep -f "$HOME/.stub/sleepers/codex" >/dev/null 2>&1; }
+
+# Stand in for the shared Codex server: a process named `codex` that holds the
+# given rollouts open, recorded in the file the real server writes.
+start_codex_server() {
+  mkdir -p "$HOME/.codex/app-server-daemon"
+  (
+    exec 3>&-
+    fd=3
+    for rollout in "$@"; do
+      eval "exec $fd<'$rollout'"
+      fd=$((fd + 1))
+    done
+    exec "$HOME/.stub/sleepers/codex" 900
+  ) >/dev/null 2>&1 &
+  CODEX_SERVER=$!
+  printf '{"pid":%s}\n' "$CODEX_SERVER" > "$HOME/.codex/app-server-daemon/daemon.pid"
+  wait_until 10 codex_server_ready
+}
+codex_server_ready() { [ "$(ps -o comm= -p "$CODEX_SERVER" | sed 's|.*/||')" = codex ]; }
+
+# Add a session to the stand-in for Codex's state database. With a parent id, it
+# is a sub-agent's thread.
+write_thread() {
+  python3 - "$HOME/.codex/state_5.sqlite" "$@" <<'PY'
+import sqlite3, sys
+path, id_, name, cwd = sys.argv[1:5]
+parent = sys.argv[5] if len(sys.argv) > 5 else None
+db = sqlite3.connect(path)
+db.execute("create table if not exists threads (id text, name text, cwd text, archived integer)")
+db.execute("create table if not exists thread_spawn_edges (parent_thread_id text, child_thread_id text)")
+db.execute("insert into threads values (?, ?, ?, 0)", (id_, name, cwd))
+if parent:
+    db.execute("insert into thread_spawn_edges values (?, ?)", (parent, id_))
+db.commit()
+PY
+}
+
+# A Codex client pane in $HOME, showing title $2 as window $1.
+codex_client_pane() {
+  tx new-window -d -t work -n "$1" -c "$HOME" "TAP_CODEX_CLIENT=1 codex ${3:-}"
+  tx select-pane -t "work:$1" -T "$2"
+}
 
 daemon_log() { cat "$HOME/.local/share/tmux-claude-panes/daemon.log" 2>/dev/null; }
 
