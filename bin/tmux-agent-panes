@@ -5,6 +5,7 @@
 #   tmux-agent-panes restore [opts]        put it back — all of it, unless narrowed
 #   tmux-agent-panes list [--all]          show what is saved
 #   tmux-agent-panes doctor                check that snapshotting is working
+#   tmux-agent-panes --version             print the version
 #
 # restore opts: --session <name>        rebuild just this session
 #               --at <yyyymmdd-HHMMSS>  restore a timestamped generation
@@ -127,6 +128,10 @@
 # because bash 3.2 treats expanding an empty array under `set -u` as an
 # unbound-variable error.
 set -euo pipefail
+
+# The release workflow refuses a tag that doesn't match this, so a release
+# always reports the version it was tagged as. CONTRIBUTING.md has the steps.
+VERSION="0.1.0"
 
 SNAP_DIR="${TMUX_CLAUDE_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
 # Overridable so the resolution logic can be exercised against a fixture
@@ -2059,6 +2064,7 @@ main() {
     restore) require_tmux restore; cmd_restore "$@" ;;
     list | ls) cmd_list "$@" ;;
     doctor) cmd_doctor "$@" ;;
+    --version | version) echo "tmux-agent-panes $VERSION" ;;
     "" | -h | --help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0" ;;
     *) die "unknown subcommand '$sub' (use save | restore | list | doctor)" ;;
   esac

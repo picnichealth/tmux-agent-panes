@@ -12,6 +12,23 @@ Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT
 - **Keep the scripts working under bash 3.2,** the version macOS ships. That rules out `mapfile`, and an array expanded under `set -u` needs a guard for the empty case.
 - **Keep Linux and macOS both working.** Code that reads `/proc` goes behind the existing shims, which have a branch for each platform.
 
+## Releasing
+
+Releases are cut by maintainers, from `main`:
+
+1. In a pull request, set `VERSION` near the top of `bin/tmux-agent-panes` to the new version, following [semantic versioning](https://semver.org). Merge it.
+2. Tag the merged commit and push the tag. `-s` signs the tag, so use `-a` instead if you don't sign.
+
+   ```bash
+   git fetch origin
+   git tag -s v0.2.0 -m v0.2.0 origin/main
+   git push origin v0.2.0
+   ```
+
+3. The release workflow checks that `tmux-agent-panes --version` reports the tag's version and that the commit is on `main`. It then runs the test suite and publishes a GitHub release. The release has notes generated from the merged pull requests, a `.tar.gz` archive, and the archive's SHA-256 checksum.
+
+A tag with a hyphen, such as `v0.2.0-rc.1`, is published as a pre-release. If the workflow refuses a tag, delete it on GitHub with `git push origin :refs/tags/v0.2.0` and locally with `git tag -d v0.2.0`, fix the cause, and tag again.
+
 ## AI-assisted contributions
 
 Changes written with an AI assistant are welcome, on the same terms as any other change: you have read every line, you understand what it does, and you have tested it. Say in the pull request that an assistant helped, for example with a `Co-authored-by:` trailer.

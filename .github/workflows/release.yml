@@ -1,0 +1,67 @@
+name: release
+
+# Publishes a GitHub release when a version tag is pushed. CONTRIBUTING.md has
+# the steps for cutting one.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  # A release has to be a commit on main whose script reports the tag's
+  # version. Otherwise `tmux-agent-panes --version` would disagree with the
+  # release it came from, or the release would hold code that was never merged.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag against the script and main
+        run: |
+          tag="$GITHUB_REF_NAME"
+          reported="$(bin/tmux-agent-panes --version)"
+          if [ "$reported" != "tmux-agent-panes ${tag#v}" ]; then
+            echo "::error::tag $tag, but bin/tmux-agent-panes --version reports: $reported"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $tag points at $GITHUB_SHA, which is not on main"
+            exit 1
+          fi
+
+  test:
+    needs: check
+    uses: ./.github/workflows/test.yml
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # GitHub's own source archives aren't promised to keep the same bytes, so
+      # a checksum taken of one could stop matching. The release carries its
+      # own archive and checksum instead, for package managers to fetch.
+      - name: Build the archive
+        run: |
+          name="tmux-agent-panes-${GITHUB_REF_NAME#v}"
+          mkdir dist
+          git archive --format=tar.gz --prefix="$name/" -o "dist/$name.tar.gz" "$GITHUB_SHA"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          cat dist/*.sha256
+
+      # A tag with a hyphen, such as v0.2.0-rc.1, is published as a pre-release.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
+            --title "$GITHUB_REF_NAME" $prerelease
