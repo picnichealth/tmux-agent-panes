@@ -967,6 +967,7 @@ cleanup_save_rowsfile() {
 
 cleanup_on_exit() {
   cleanup_snapshot_lock
+  cleanup_restore_lock
   cleanup_save_rowsfile
 }
 # EXIT rather than RETURN: `die` exits, so a RETURN trap would leak the lock on
@@ -1091,6 +1092,71 @@ PY
 }
 
 restore_marker() { printf '%s/.%s.restoring' "$SNAP_DIR" "$1"; }
+
+# --- restore locking ------------------------------------------------------
+# One restore runs at a time. A restore reads which sessions are already
+# running before it launches anything, and its agents take some seconds to
+# register, so a second restore started meanwhile would resume the same
+# sessions again: two processes writing one transcript. The lock is a
+# directory, like the snapshot lock, holding the restore's pid. A restore
+# can run for minutes while it waits for its panes, so a lock is judged
+# abandoned by whether its owner is still alive, not by its age. The one
+# exception is a lock with no owner stamp yet, which the restore that made it
+# writes straight after `mkdir`, so only a stamp-less lock older than a few
+# seconds counts as abandoned.
+RESTORE_LOCK_HELD=""
+
+# The session ids this restore has resumed so far, space-delimited with a space
+# at each end. Two panes can hold one id: two `claude attach` clients of the
+# same background session save as that session. Once the background process is
+# gone, only the first may resume it.
+RESTORE_RESUMED_IDS=" "
+
+# True, after recording it, the first time id $1 is resumed in this restore.
+claim_resume_id() {
+  case "$RESTORE_RESUMED_IDS" in *" $1 "*) return 1 ;; esac
+  RESTORE_RESUMED_IDS="$RESTORE_RESUMED_IDS$1 "
+}
+
+cleanup_restore_lock() {
+  [ -n "$RESTORE_LOCK_HELD" ] || return 0
+  if [ "$(cat "$RESTORE_LOCK_HELD/owner" 2>/dev/null || true)" = "$$" ]; then
+    rm -f "$RESTORE_LOCK_HELD/owner" 2>/dev/null || true
+    rmdir "$RESTORE_LOCK_HELD" 2>/dev/null || true
+  fi
+  RESTORE_LOCK_HELD=""
+}
+
+# Take the restore lock for snapshot $1, or print why not and fail.
+acquire_restore_lock() {
+  local lock="$SNAP_DIR/$1.restore.lock" owner age
+  mkdir -p "$SNAP_DIR"
+  if ! mkdir "$lock" 2>/dev/null; then
+    owner="$(cat "$lock/owner" 2>/dev/null || true)"
+    case "$owner" in
+      '' | *[!0-9]*)
+        age="$(age_seconds "$lock")"
+        if [ -z "$age" ] || [ "$age" -le 10 ]; then
+          echo "another restore is starting ($lock)" >&2
+          return 1
+        fi ;;
+      *)
+        if kill -0 "$owner" 2>/dev/null; then
+          echo "another restore is running (pid $owner) — wait for it to finish, or remove $lock if it isn't" >&2
+          return 1
+        fi ;;
+    esac
+    # Abandoned. Claimed by renaming, as the snapshot lock is, so two
+    # restores that both find it abandoned can't both take it.
+    mv "$lock" "$lock.stale.$$" 2>/dev/null && rm -rf "$lock.stale.$$" 2>/dev/null
+    if ! mkdir "$lock" 2>/dev/null; then
+      echo "another restore is starting ($lock)" >&2
+      return 1
+    fi
+  fi
+  printf '%s' "$$" > "$lock/owner" 2>/dev/null || true
+  RESTORE_LOCK_HELD="$lock"
+}
 
 # True while a restore of $1 is still settling (see RESTORE_SETTLE_MINUTES).
 restore_settling() {
@@ -1608,6 +1674,10 @@ restore_one_window() {
         echo "  warn: pane '$label' has no rollout for codex session $id — starting a fresh codex" >&2
         id=""
       fi
+      if [ -n "$id" ] && ! claim_resume_id "$id"; then
+        echo "  warn: pane '$label' holds codex session $id, which another pane is resuming — starting a fresh codex" >&2
+        id=""
+      fi
       if [ -n "$id" ]; then
         launch="codex resume $(printf '%q' "$id")"
       else
@@ -1619,6 +1689,12 @@ restore_one_window() {
       # A well-formed id with no transcript resumes into an error, not a session.
       if [ -n "$id" ] && [ -z "$job" ] && ! session_has_transcript "$id"; then
         echo "  warn: pane '$label' has no transcript for session $id — resuming by name instead" >&2
+        id=""
+      fi
+      # Attaching twice is fine, because both panes are clients of the one
+      # background process. Resuming twice would start two processes.
+      if [ -n "$id" ] && [ -z "$job" ] && ! claim_resume_id "$id"; then
+        echo "  warn: pane '$label' holds session $id, which another pane is resuming — resuming by name instead" >&2
         id=""
       fi
       if [ -n "$job" ]; then
@@ -1847,6 +1923,10 @@ cmd_restore() {
 
   # Sessions already running are subtracted before anything is built: two
   # `claude --resume` on one id means two processes writing one transcript.
+  # They are read under the restore lock, so a restore running at the same
+  # time can't be resuming them too.
+  acquire_restore_lock "$STATE_NAME" || exit 1
+  RESTORE_RESUMED_IDS=" "
   local live_map; live_map="$(live_agent_panes)"
   local plan
   plan="$(restore_plan "$file" "$live_map" "$only_session")"
@@ -1922,6 +2002,8 @@ cmd_restore() {
   # status with its own.
   if [ -t 1 ] && [ "$failed" -eq 0 ]; then
     echo "attaching to $first_sess"
+    # exec skips the EXIT trap, so the lock is released here.
+    cleanup_restore_lock
     if [ -n "$TMUX_SOCKET" ]; then
       exec tmux -u -L "$TMUX_SOCKET" attach -t "=$first_sess"
     fi

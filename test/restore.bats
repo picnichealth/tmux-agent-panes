@@ -56,6 +56,38 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
 }
 
+@test "restore refuses to run while another restore holds the lock" {
+  save_pair
+  tx kill-server
+  sleep 300 &
+  holder=$!
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  printf '%s' "$holder" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  kill "$holder"
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "another restore is running (pid $holder)"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
+@test "restore takes over a lock whose restore is gone, and releases it" {
+  save_pair
+  tx kill-server
+  sleep 0 &
+  gone=$!
+  wait "$gone"
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  printf '%s' "$gone" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" "--resume $A"
+  [ ! -e "$(SNAPSHOT_DIR)/state.restore.lock" ]
+}
+
 @test "a running session that save found by its command line is not resumed again" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   argv_claude_window one --resume "$a"

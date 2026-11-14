@@ -50,6 +50,40 @@ save_forked_pane() {
   refute_contains "$(launches)" "attach"
 }
 
+# Two windows running `claude attach` to one live background session, saved.
+save_two_forked_panes() {
+  save_forked_pane
+  tx new-window -d -t work -n forked2 -c "$HOME" "claude attach $JOB"
+  wait_until 10 two_attach_running
+  run tap save
+}
+two_attach_running() { [ "$(pgrep -f "claude attach $JOB" | wc -l | tr -d ' ')" -ge 2 ]; }
+
+@test "two panes attached to one background session that is gone resume it once" {
+  save_two_forked_panes
+  [ "$(snapshot_panes | grep -c "claude $A")" -eq 2 ]
+  tx kill-server
+  kill "$BG_PID"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- "--resume $A" "$HOME/stub-launches.log")" -eq 1 ]
+  assert_contains "$(launches)" ":: --resume forked"
+  assert_contains "$output" "which another pane is resuming"
+}
+
+@test "two panes attached to a running background session both attach" {
+  save_two_forked_panes
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- ":: attach $JOB" "$HOME/stub-launches.log")" -eq 2 ]
+  refute_contains "$(launches)" "--resume"
+}
+
 @test "a pane attached to a running background session counts as live" {
   save_forked_pane
   : > "$HOME/stub-launches.log"
