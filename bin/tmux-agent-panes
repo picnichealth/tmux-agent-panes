@@ -18,10 +18,11 @@
 #
 # restore builds each window fresh and only then reapplies its saved layout, which
 # is what reproduces the window you lost. It behaves the same whether or not you
-# are already in tmux: outside it attaches afterwards, inside it does not, because
-# tmux refuses a nested attach — you simply end up with one extra pane, the one you
-# ran it from. For putting a single session back beside what you are doing,
-# `claude --resume <id>` is more direct; `list` prints the ids.
+# are already in tmux: outside it attaches afterwards once every pane has come
+# up, inside it does not, because tmux refuses a nested attach — you simply end
+# up with one extra pane, the one you ran it from. For putting a single session
+# back beside what you are doing, `claude --resume <id>` is more direct; `list`
+# prints the ids.
 #
 # A session that already has a live Claude is never resumed twice. restore
 # subtracts, by session id, every session already running in a tmux pane: all of
@@ -378,17 +379,14 @@ agent_pid_for_pane() {
   return 1
 }
 
-# Print "sessionId<US>name<US>cwd<US>status" for a live claude PID from its
-# registry file, or fail. Rejects a registry file left behind by a dead process
-# whose PID was reused (procStart mismatch).
-session_info_for_pid() {
-  local pid="$1" f="$REGISTRY_DIR/$1.json" start
-  [ -f "$f" ] || return 1
-  start="$(proc_start_of "$pid")"
-  # No start time means no such process: the registry file outlived it.
-  [ -n "$start" ] || return 1
-  "$PY_BIN" - "$f" "$pid" "$start" "$UNAME" <<'PY'
-import json, sys
+# Print a registry entry's "sessionId<US>name<US>cwd<US>status" line, then
+# the background job it parked its conversation in (or an empty line), or
+# fail when the entry does not describe the live process <pid> started at
+# <start>. Its own function because a here-document inside a command
+# substitution is parsed unreliably by bash 3.2, the macOS system bash.
+registry_entry_info() {
+  "$PY_BIN" - "$1" "$2" "$3" "$UNAME" <<'PY'
+import json, re, sys
 f, pid, start, uname = sys.argv[1:5]
 try:
     d = json.load(open(f))
@@ -421,7 +419,139 @@ if ps and start:
 # cmd_save's rows file is tab-delimited.
 print('\x1f'.join(str(d.get(k) or '').replace('\t', ' ').replace('\x1f', ' ')
                   for k in ("sessionId", "name", "cwd", "status")))
+# The second line is the background job this entry parked its conversation
+# in, or empty. Only a non-background entry is followed, so the recursion
+# below ends at the background entry.
+job = str(d.get("parkedJobId") or "")
+print(job if d.get("kind") != "bg" and re.fullmatch(r"[0-9A-Za-z]+", job) else "")
 PY
+}
+
+# Print "sessionId<US>name<US>cwd<US>status" for a live claude PID from its
+# registry file, or fail. Rejects a registry file left behind by a dead process
+# whose PID was reused (procStart mismatch). A pane process that is a client
+# of a background session — a /fork's `claude attach`, or a conversation
+# parked in the background — reports that background session instead.
+session_info_for_pid() {
+  local job bgpid
+  registry_session_for_pid "$1" && return 0
+  # A /fork runs as a background session under the Claude daemon, and its pane
+  # runs only `claude attach <job>`, a client with no registry entry of its own.
+  # The session is the background process the client attached to. This is tried
+  # whenever no entry describes the process, not only when there is no file:
+  # an entry outlives its process, so after a restart a client can get the pid
+  # of a file that describes another one.
+  job="$(attach_job_of_pid "$1")"
+  [ -n "$job" ] || return 1
+  for bgpid in $(bg_pids_for_job "$job"); do
+    registry_session_for_pid "$bgpid" && return 0
+  done
+  return 1
+}
+
+# session_info_for_pid for a process that has a registry entry of its own,
+# following a parked conversation to its background session.
+registry_session_for_pid() {
+  local pid="$1" f="$REGISTRY_DIR/$1.json" start bgpid
+  [ -f "$f" ] || return 1
+  start="$(proc_start_of "$pid")"
+  # No start time means no such process: the registry file outlived it.
+  [ -n "$start" ] || return 1
+  local own parked
+  own="$(registry_entry_info "$f" "$pid" "$start")" || return 1
+  parked="$(printf '%s\n' "$own" | sed -n 2p)"
+  if [ -n "$parked" ]; then
+    # Claude Code moved this pane's conversation into a background session
+    # and kept the pane's process running as its client. That process's own
+    # entry stops updating then: its sessionId and name stay those of the
+    # conversation before the move, so the live session is the background
+    # one. The stale entry is the answer only when no background process for
+    # the job is running.
+    # A background entry is never followed further, so this recursion ends.
+    for bgpid in $(bg_pids_for_job "$parked"); do
+      registry_session_for_pid "$bgpid" && return 0
+    done
+  fi
+  printf '%s\n' "$own" | sed -n 1p
+}
+
+# The job id a `claude attach <job>` process is attached to, or nothing. Only
+# an alphanumeric job is accepted, because restore types it into a shell.
+attach_job_of_pid() {
+  cmdline_of "$1" | awk '{
+    for (i = 1; i < NF; i++)
+      if ($i == "attach" && $(i + 1) ~ /^[0-9A-Za-z]+$/) { print $(i + 1); exit }
+  }' || true
+}
+
+# PIDs of the background sessions the registry lists under job $1, newest first.
+# An entry outlives its process, so callers check each one with
+# session_info_for_pid. A job id is the start of the session id, which is the
+# fallback match for an entry that carries no jobId.
+bg_pids_for_job() {
+  [ -d "$REGISTRY_DIR" ] || return 0
+  "$PY_BIN" - "$REGISTRY_DIR" "$1" <<'PY'
+import json, os, sys
+d, job = sys.argv[1:3]
+found = []
+for name in os.listdir(d):
+    if not name.endswith(".json"):
+        continue
+    try:
+        e = json.load(open(os.path.join(d, name)))
+    except Exception:
+        continue
+    # Only an entry in the file named after its own pid. An entry that names
+    # another pid could name the process that asked, and the caller, which
+    # follows each pid printed here, would then follow it again without end.
+    if e.get("kind") != "bg" or name != f"{e.get('pid')}.json" or not str(e.get("pid") or "").isdigit():
+        continue
+    # The prefix fallback needs a full-length job id: a shorter word taken from
+    # an ordinary command line would match any session that starts with it.
+    if e.get("jobId") == job or (len(job) >= 8 and str(e.get("sessionId") or "").startswith(job)):
+        found.append((e.get("startedAt") or 0, str(e["pid"])))
+for _, pid in sorted(found, reverse=True):
+    print(pid)
+PY
+}
+
+# "<pid><TAB><job>" for each registry entry that lists session $1 as running in
+# the background. A function rather than inline in live_bg_job_for_session's
+# process substitution, for the bash 3.2 reason at snapshot_repos.
+bg_entries_for_session() {
+  "$PY_BIN" - "$REGISTRY_DIR" "$1" <<'PY'
+import json, os, re, sys
+d, sid = sys.argv[1:3]
+for name in os.listdir(d):
+    if not name.endswith(".json"):
+        continue
+    try:
+        e = json.load(open(os.path.join(d, name)))
+    except Exception:
+        continue
+    job = str(e.get("jobId") or sid[:8])
+    # Only an entry in the file named after its own pid, as in bg_pids_for_job.
+    if (e.get("kind") == "bg" and e.get("sessionId") == sid and name == f"{e.get('pid')}.json"
+            and str(e.get("pid") or "").isdigit() and re.fullmatch(r"[0-9A-Za-z]+", job)):
+        print(f"{e['pid']}\t{job}")
+PY
+}
+
+# The job id of session $1 when it is running live as a background session, or
+# nothing. restore attaches to such a session instead of resuming it, because
+# `claude --resume` would start a second process writing the same transcript.
+live_bg_job_for_session() {
+  [ -d "$REGISTRY_DIR" ] || return 0
+  local pid job
+  while IFS=$'\t' read -r pid job; do
+    [ -n "$pid" ] || continue
+    # The entry itself has to describe the live process. session_info_for_pid
+    # would also accept a client of another job that has since taken the pid.
+    registry_session_for_pid "$pid" >/dev/null || continue
+    printf '%s' "$job"
+    return 0
+  done < <(bg_entries_for_session "$1")
+  return 0
 }
 
 # Print "<uuid><US><rollout path>" for the codex PID in a pane, or nothing.
@@ -1305,6 +1435,19 @@ PY
   prune_generations "$STATE_NAME"
 }
 
+# The pane title without the decorations that aren't part of a session's name,
+# for use as a /resume filter: status tags in front, such as `[done] `, and the
+# glyph Claude Code puts before its title (✳ when idle, a braille spinner frame
+# while working). Left on, the filter matches no session, and the pane sits in
+# an empty picker.
+title_for_resume() {
+  "$PY_BIN" -c '
+import re, sys
+t = re.sub(r"^(\[[^\]]*\]\s*)+", "", sys.argv[1])
+print(re.sub(r"^[\u2733\u2800-\u28ff]\s*", "", t).strip())
+' "$1"
+}
+
 quote_resume_arg() {
   local q
   q="$(printf '%q' "$1")"
@@ -1356,28 +1499,30 @@ live_agent_panes() {
 # restore_one_window <continue-busy> <session> <window-name> <layout> <pane-row>...
 # — build one window and launch its panes. <continue-busy> is 1 to give a pane
 # saved as busy CONTINUE_PROMPT, 0 otherwise. Prints the target on success.
+#
+# It works in four steps: decide each pane's launch line, build every pane,
+# apply the layout, then type the launch lines and confirm them. Building every
+# pane before launching any means a window tmux has no room for is found while
+# its panes are still empty shells, and each agent starts at its final size.
 restore_one_window() {
   local continue_busy="$1" sess="$2" wname="$3" layout="$4"; shift 4
-  local target id sname cwd repo title tool status idfallback launch pid first=1 pickers=0 continued=0
-  local is_picker is_cont
-  local launched=() titles=() tools=() nosplit=()
-
-  target="$(tmux_cmd new-window -P -F '#{session_name}:#{window_index}' -t "=$sess:" -n "${wname:-claude}")" || return 1
+  local target id sname cwd repo title tool status idfallback launch label job filter pid pickers=0 continued=0 attached=0
+  local launches=() cwds=() titles=() tools=() panes=() unbuilt=()
 
   local row
   for row in "$@"; do
     IFS=$'\x1f' read -r id sname cwd repo title tool status <<<"$row"
     # A snapshot written before panes carried a tool is a Claude-only one.
     [ -n "$tool" ] || tool="claude"
+    label="${sname:-$title}"
     idfallback="resuming by name instead"
     [ "$tool" != "codex" ] || idfallback="starting a fresh codex"
-    is_picker=0 is_cont=0
     # A saved directory that no longer exists is usually a deleted worktree, so
     # try the checkout it belonged to before falling back to $HOME. Snapshots
     # written before the repo field existed simply have nothing here.
     if [ ! -d "$cwd" ]; then
       if [ -n "$repo" ] && [ -d "$repo" ]; then
-        echo "  note: pane '${sname:-$title}' saved cwd $cwd is gone — opening in $repo" >&2
+        echo "  note: pane '$label' saved cwd $cwd is gone — opening in $repo" >&2
         cwd="$repo"
       else
         cwd="$HOME"
@@ -1387,7 +1532,7 @@ restore_one_window() {
     # and nothing else — a corrupt or hand-edited snapshot would otherwise put
     # arbitrary text on a command line for the shell to interpret.
     if [ -n "$id" ] && ! printf '%s' "$id" | grep -qE "^$UUID_RE$"; then
-      echo "  warn: pane '${sname:-$title}' has a session id that is not a UUID — $idfallback" >&2
+      echo "  warn: pane '$label' has a session id that is not a UUID — $idfallback" >&2
       id=""
     fi
     if [ "$tool" = "codex" ]; then
@@ -1395,7 +1540,7 @@ restore_one_window() {
       # dies at a shell prompt, and Codex has no name-based picker to fall back
       # to, so an id we cannot use means a fresh codex instead.
       if [ -n "$id" ] && ! codex_session_has_transcript "$id"; then
-        echo "  warn: pane '${sname:-$title}' has no rollout for codex session $id — starting a fresh codex" >&2
+        echo "  warn: pane '$label' has no rollout for codex session $id — starting a fresh codex" >&2
         id=""
       fi
       if [ -n "$id" ]; then
@@ -1404,71 +1549,111 @@ restore_one_window() {
         launch="codex"
       fi
     else
+      job=""
+      [ -z "$id" ] || job="$(live_bg_job_for_session "$id")"
       # A well-formed id with no transcript resumes into an error, not a session.
-      if [ -n "$id" ] && ! session_has_transcript "$id"; then
-        echo "  warn: pane '${sname:-$title}' has no transcript for session $id — resuming by name instead" >&2
+      if [ -n "$id" ] && [ -z "$job" ] && ! session_has_transcript "$id"; then
+        echo "  warn: pane '$label' has no transcript for session $id — resuming by name instead" >&2
         id=""
       fi
-      if [ -n "$id" ]; then
+      if [ -n "$job" ]; then
+        # Still running in the background, as a /fork does: attach to it
+        # rather than start a second process on the same transcript.
+        launch="claude attach $job"
+        attached=$((attached + 1))
+      elif [ -n "$id" ]; then
         launch="claude --resume $(printf '%q' "$id")"
         # Only an exact resume gets the prompt. A by-name resume opens the
         # picker, and a prompt there would go to whichever session you pick.
         if [ "$continue_busy" -eq 1 ] && [ "$status" = "busy" ]; then
           launch="$launch $(printf '%q' "$CONTINUE_PROMPT")"
-          is_cont=1
+          continued=$((continued + 1))
         fi
-      elif [ -n "$sname" ] || [ -n "$title" ]; then
-        # by-name resume opens the /resume picker pre-filtered to this name.
-        launch="claude --resume $(quote_resume_arg "${sname:-$title}")"
-        is_picker=1
       else
-        launch="claude"
+        # by-name resume opens the /resume picker pre-filtered to this name. A
+        # title made only of decorations leaves nothing to filter on, and
+        # `claude --resume ''` would open the picker unfiltered, so that pane
+        # starts a fresh claude.
+        filter="${sname:-}"
+        [ -n "$filter" ] || [ -z "$title" ] || filter="$(title_for_resume "$title")"
+        if [ -n "$filter" ]; then
+          launch="claude --resume $(quote_resume_arg "$filter")"
+          pickers=$((pickers + 1))
+        else
+          launch="claude"
+        fi
       fi
     fi
-    if [ "$first" -eq 1 ]; then
-      pid="$(tmux_cmd list-panes -t "$target" -F '#{pane_id}' | head -1)"
-      tmux_cmd send-keys -t "$pid" "cd $(printf '%q' "$cwd"); $launch" C-m
-    else
-      # Re-tile before each split. A split halves the active pane, which is the
-      # one the previous split made, so without this the seventh pane of an
-      # 80-column window has no room. The saved layout is applied once every
-      # pane exists, below.
-      tmux_cmd select-layout -t "$target" tiled 2>/dev/null || true
-      pid="$(tmux_cmd split-window -h -t "$target" -c "$cwd" -P -F '#{pane_id}')" || pid=""
-      # No pane, so nothing to type into. Sending to an empty target would type
-      # this launch command into whichever pane is current, which may already
-      # be running an agent.
-      if [ -z "$pid" ]; then
-        nosplit+=("${sname:-$title}")
-        continue
-      fi
-      tmux_cmd send-keys -t "$pid" "$launch" C-m
-    fi
-    tmux_cmd select-pane -t "$pid" -T "${sname:-$title}"
-    launched+=("$pid"); titles+=("${sname:-$title}"); tools+=("$tool")
-    pickers=$((pickers + is_picker)); continued=$((continued + is_cont))
-    first=0
+    launches+=("$launch"); cwds+=("$cwd"); titles+=("$label"); tools+=("$tool")
+  done
+  [ "${#launches[@]}" -gt 0 ] || return 1
+
+  # Build every pane. new-window and split-window get the pane's directory
+  # with -c, so the shells start where their sessions belong.
+  target="$(tmux_cmd new-window -P -F '#{session_name}:#{window_index}' -t "=$sess:" -n "${wname:-claude}" -c "${cwds[0]}")" || return 1
+  panes+=("$(tmux_cmd list-panes -t "$target" -F '#{pane_id}' | head -1)")
+  # Build at the size the window was saved at, which a saved layout starts
+  # with ("cdd3,178x47,..."). A restore after the server died runs in a
+  # detached session, which tmux makes 80x24, too small for the panes that
+  # fit before. resize-window sets the window's size by hand, so the option
+  # is unset again before anything launches, and tmux sizes the window from
+  # the client from then on.
+  local lw lh resized=0 i
+  read -r lw lh <<<"$(printf '%s' "$layout" | sed -n 's/^[0-9a-fA-F]*,\([0-9][0-9]*\)x\([0-9][0-9]*\),.*/\1 \2/p')"
+  if [ -n "$lw" ] && [ "$lw" -le 10000 ] && [ "$lh" -le 10000 ] \
+     && tmux_cmd resize-window -t "$target" -x "$lw" -y "$lh" 2>/dev/null; then
+    resized=1
+  fi
+  for ((i = 1; i < ${#launches[@]}; i++)); do
+    # split-window splits the active pane, which is the one just made, so
+    # without rebalancing every split halves the newest pane until tmux
+    # answers "no space for new pane" — six panes in a detached 80-column
+    # window. Retiling first gives the split the room of an even share.
+    tmux_cmd select-layout -t "$target" tiled 2>/dev/null || true
+    pid="$(tmux_cmd split-window -h -t "$target" -c "${cwds[$i]}" -P -F '#{pane_id}' 2>/dev/null || true)"
+    # A failed split must stop here, not leave an empty id for send-keys:
+    # `-t ""` resolves to tmux's current pane, so the launch line would be
+    # typed into whichever agent already runs there, and the check below would
+    # find that agent and report the pane as up. This function runs under
+    # `if`, where set -e does not stop a failed command.
+    [ -n "$pid" ] || break
+    panes+=("$pid")
+  done
+  for ((; i < ${#launches[@]}; i++)); do
+    unbuilt+=("${titles[$i]}: cd $(printf '%q' "${cwds[$i]}") && ${launches[$i]}")
   done
 
-  # The saved layout only fits when the pane count matches; a window rebuilt
-  # with fewer panes (some already live) falls back to an even split.
-  if [ -n "$layout" ] && [ "${#launched[@]}" -gt 1 ]; then
-    tmux_cmd select-layout -t "$target" "$layout" 2>/dev/null \
-      || tmux_cmd select-layout -t "$target" even-horizontal 2>/dev/null || true
+  # The saved layout only fits when the pane count matches. A window rebuilt
+  # with fewer panes because some are already live gets an even split
+  # instead. One that ran out of room keeps the tiled layout the splits were
+  # made in, because an even split puts every pane in one row, and in a
+  # window that small each pane would be about a column wide.
+  if [ "${#panes[@]}" -gt 1 ]; then
+    if [ "${#unbuilt[@]}" -gt 0 ]; then
+      tmux_cmd select-layout -t "$target" tiled 2>/dev/null || true
+    elif [ -z "$layout" ] || ! tmux_cmd select-layout -t "$target" "$layout" 2>/dev/null; then
+      tmux_cmd select-layout -t "$target" even-horizontal 2>/dev/null || true
+    fi
   fi
+  [ "$resized" -eq 0 ] || tmux_cmd set-option -w -u -t "$target" window-size 2>/dev/null || true
   tmux_cmd set-option -t "$target" pane-border-status bottom 2>/dev/null || true
+
+  for i in "${!panes[@]}"; do
+    tmux_cmd select-pane -t "${panes[$i]}" -T "${titles[$i]}"
+    tmux_cmd send-keys -t "${panes[$i]}" "${launches[$i]}" C-m
+  done
 
   # Confirm the launches instead of assuming them. send-keys is fire-and-forget
   # into an interactive shell, so whatever that shell resolves `claude` or
   # `codex` to is what runs — a wrapper function, an alias, a PATH without it.
   # The tool has to match too: a pane told to start codex that comes up running
   # claude has not launched what was asked for.
-  local waited=0 i found pending=() live=() still=()
-  [ "${#launched[@]}" -eq 0 ] || pending=("${!launched[@]}")
+  local waited=0 found pending=() live=() still=()
+  pending=("${!panes[@]}")
   while [ "${#pending[@]}" -gt 0 ] && [ "$waited" -lt 20 ]; do
     still=()
     for i in "${pending[@]}"; do
-      found="$(agent_pid_for_pane "$(tmux_cmd display-message -p -t "${launched[$i]}" '#{pane_pid}' 2>/dev/null)" 2>/dev/null || true)"
+      found="$(agent_pid_for_pane "$(tmux_cmd display-message -p -t "${panes[$i]}" '#{pane_pid}' 2>/dev/null)" 2>/dev/null || true)"
       if [ -n "$found" ] && [ "${found#*$'\t'}" = "${tools[$i]}" ]; then
         live+=("$i")
       else
@@ -1482,23 +1667,21 @@ restore_one_window() {
     waited=$((waited + 1))
   done
 
-  if [ "${#pending[@]}" -eq 0 ] && [ "${#nosplit[@]}" -eq 0 ]; then
+  if [ "${#unbuilt[@]}" -gt 0 ]; then
+    echo "  $target: tmux had no room for ${#unbuilt[@]} more pane(s); start each yourself:" >&2
+    for i in "${unbuilt[@]}"; do echo "      $i" >&2; done
+  fi
+  if [ "${#pending[@]}" -eq 0 ] && [ "${#unbuilt[@]}" -eq 0 ]; then
     local note=""
     [ "$pickers" -eq 0 ] || note=" ($pickers via the /resume picker)"
     [ "$continued" -eq 0 ] || note="$note ($continued prompted to continue)"
-    echo "  $target: ${#launched[@]} pane(s)$note"
+    [ "$attached" -eq 0 ] || note="$note ($attached attached to a background session)"
+    echo "  $target: ${#panes[@]} pane(s)$note"
     return 0
   fi
-  local wanted=$(( ${#launched[@]} + ${#nosplit[@]} ))
   if [ "${#pending[@]}" -gt 0 ]; then
-    echo "  $target: ${#live[@]} of $wanted pane(s) came up; no agent in:" >&2
+    echo "  $target: ${#live[@]} of ${#panes[@]} pane(s) came up; no agent in:" >&2
     for i in "${pending[@]}"; do echo "      ${titles[$i]}" >&2; done
-  else
-    echo "  $target: ${#live[@]} of $wanted pane(s) came up" >&2
-  fi
-  if [ "${#nosplit[@]}" -gt 0 ]; then
-    echo "    no room in the window to split for:" >&2
-    for i in "${nosplit[@]}"; do echo "      $i" >&2; done
   fi
   return 1
 }
@@ -1643,7 +1826,7 @@ cmd_restore() {
       built=$((built + 1))
     else
       failed=$((failed + 1))
-      echo "  (skipped $sess:$widx '$wname')" >&2
+      echo "  (incomplete: $sess:$widx '$wname')" >&2
     fi
   done <<<"$plan_rows"
 
@@ -1667,8 +1850,10 @@ cmd_restore() {
   # draw to the terminal in UTF-8 when the locale does not name it.
   local socket_flag=""
   [ -z "$TMUX_SOCKET" ] || socket_flag=" -L $TMUX_SOCKET"
-  if [ -t 1 ]; then
-    [ "$failed" -eq 0 ] || echo "$summary" >&2
+  # An incomplete restore doesn't attach: the panes it couldn't build or start
+  # are printed above, and tmux would cover them and replace this process's exit
+  # status with its own.
+  if [ -t 1 ] && [ "$failed" -eq 0 ]; then
     echo "attaching to $first_sess"
     if [ -n "$TMUX_SOCKET" ]; then
       exec tmux -u -L "$TMUX_SOCKET" attach -t "=$first_sess"
@@ -1955,20 +2140,20 @@ cmd_doctor() {
   if [ ! -d "$SNAP_DIR" ]; then
     say_info "no snapshot directory yet ($SNAP_DIR) — nothing has been saved"
   else
-    # Live sessions are resolved through session_info_for_pid rather than a bare
+    # Live sessions are resolved through registry_session_for_pid rather than a bare
     # /proc check, so a registry file left behind by a process that has exited,
     # whether or not its PID was since reused, is not counted as live — the same
     # guard `save` already relies on. A workspace restart leaves one such file
     # for every Claude that was running.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
-    local live_in_tmux="" live_outside="" unidentified_codex=0 rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
+    local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
     local clpane clagent clpid cltool
     for rf in "$REGISTRY_DIR"/*.json; do
       [ -f "$rf" ] || continue
       pid="$(basename "$rf" .json)"
       case "$pid" in *[!0-9]*) continue ;; esac
-      info="$(session_info_for_pid "$pid" 2>/dev/null)" || continue
+      info="$(registry_session_for_pid "$pid" 2>/dev/null)" || continue
       sid="${info%%$'\x1f'*}"
       [ -n "$sid" ] || continue
       name="${info#*$'\x1f'}"; name="${name%%$'\x1f'*}"
@@ -1984,12 +2169,26 @@ cmd_doctor() {
     # for the same reason as above: it is in no pane and can never reach a
     # snapshot. As in save, only the shallowest agent in a pane counts, so a
     # `codex exec` run inside a Claude session isn't taken for a session of its
-    # own.
+    # own. Claude panes attached to a background session are found here too.
     while IFS=$'\t' read -r cxpane cxpath cxtitle; do
       [ -n "$cxpane" ] || continue
       cxagent="$(agent_pid_for_pane "$cxpane" || true)"
       [ -n "$cxagent" ] || continue
       IFS=$'\t' read -r cxpid cxtool <<<"$cxagent"
+      if [ "$cxtool" = "claude" ]; then
+        # A /fork's `claude attach` client has no registry entry of its own, so
+        # the loop over the registry never reaches it. Its background session's
+        # entry is found there, but that process runs outside tmux.
+        [ -n "$(attach_job_of_pid "$cxpid")" ] || continue
+        cxinfo="$(session_info_for_pid "$cxpid" 2>/dev/null || true)"
+        if [ -z "$cxinfo" ]; then
+          unidentified_attach=$((unidentified_attach + 1))
+          continue
+        fi
+        name="${cxinfo#*$'\x1f'}"; name="${name%%$'\x1f'*}"
+        live_in_tmux="${live_in_tmux}${cxinfo%%$'\x1f'*}	${name:-(unnamed)}"$'\n'
+        continue
+      fi
       [ "$cxtool" = "codex" ] || continue
       cxinfo="$(codex_session_for_pid "$cxpid" "$cxtitle" "$cxpath" 2>/dev/null || true)"
       if [ -z "$cxinfo" ]; then
@@ -2025,7 +2224,7 @@ cmd_doctor() {
     # exists to report.
     local py_rc=0
     TCP_LIVE_IN_TMUX="$live_in_tmux" TCP_LIVE_OUTSIDE="$live_outside" \
-      TCP_UNIDENTIFIED_CODEX="$unidentified_codex" \
+      TCP_UNIDENTIFIED_CODEX="$unidentified_codex" TCP_UNIDENTIFIED_ATTACH="$unidentified_attach" \
       "$PY_BIN" - "$SNAP_DIR" <<'PY' || py_rc=$?
 import glob, json, os, re, sys, time
 snap_dir = sys.argv[1]
@@ -2087,13 +2286,16 @@ def sessions(var):
     return out
 
 live, outside = sessions('TCP_LIVE_IN_TMUX'), sessions('TCP_LIVE_OUTSIDE')
+# A background session with a pane attached to it is in tmux through that pane.
+outside = {k: v for k, v in outside.items() if k not in live}
 missing = {k: v for k, v in live.items() if k not in saved_ids}
 unidentified = int(os.environ.get('TCP_UNIDENTIFIED_CODEX', '0'))
+unidentified_attach = int(os.environ.get('TCP_UNIDENTIFIED_ATTACH', '0'))
 
 if outside:
     print(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
           f"those on purpose, so a snapshot is not expected to hold them")
-if not live and not unidentified:
+if not live and not unidentified and not unidentified_attach:
     print("  --    no live agent sessions in a tmux pane")
 elif live and not missing:
     print(f"  ok    all {len(live)} live session(s) appear in a snapshot")
@@ -2105,10 +2307,14 @@ elif missing:
 if unidentified:
     print(f"  WARN  {unidentified} live Codex pane(s) have no session id, so a restore would open a fresh codex there")
     print("        a later save finds a session Codex hasn't named yet, and `save` warns about each pane")
+if unidentified_attach:
+    print(f"  WARN  {unidentified_attach} live Claude pane(s) attached to a background session have no session id, "
+          f"so a restore would search for them by pane title")
+    print("        the background session each one attached to is no longer running, and `save` warns about each pane")
 
 # An unreadable snapshot counts too. It is printed as a WARN above, and without
 # this the run could report "no problems found" directly below that line.
-sys.exit(3 if (missing or unreadable or unidentified) else 0)
+sys.exit(3 if (missing or unreadable or unidentified or unidentified_attach) else 0)
 PY
     case "$py_rc" in
       0) ;;
@@ -2147,9 +2353,9 @@ PY
 }
 
 # One restore, whether or not you are in tmux: it rebuilds every session, window
-# and pane the snapshot holds. Outside tmux it attaches afterwards; inside it
-# cannot, because tmux refuses a nested attach, so you end up with one extra
-# pane — the one you ran it from.
+# and pane the snapshot holds. Outside tmux it attaches afterwards, once every
+# pane has come up; inside it cannot, because tmux refuses a nested attach, so
+# you end up with one extra pane — the one you ran it from.
 #
 # Both save and restore need tmux on PATH and nothing more. Neither needs to be
 # running inside a tmux client: save walks the whole server with `list-panes -a`,

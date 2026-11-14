@@ -157,3 +157,47 @@ PY
   assert_contains "$output" "all 1 live session(s) appear in a snapshot"
   assert_contains "$output" "1 live Codex pane(s) have no session id"
 }
+
+# A window running `claude attach` to background session $A under job $JOB.
+forked_pane() {
+  A="$(new_uuid)"; JOB="${A:0:8}"
+  write_transcript "$A" "$HOME"
+  start_bg_session "$A" "$JOB"
+  tx new-window -d -t work -n forked -c "$HOME" "claude attach $JOB"
+  wait_until 10 attach_running "$JOB"
+}
+
+@test "doctor counts a /fork pane as the background session it is attached to" {
+  forked_pane
+  tap save >/dev/null
+
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+  refute_contains "$output" "outside tmux"
+}
+
+@test "doctor warns about a /fork pane that is in no snapshot" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  forked_pane
+
+  run tap doctor
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "${A:0:8}"
+}
+
+@test "doctor warns about an attached pane it can't identify" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  forked_pane
+  kill "$BG_PID"
+  wait_until 10 bg_gone
+
+  run tap doctor
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "1 live Claude pane(s) attached to a background session have no session id"
+}
+bg_gone() { ! kill -0 "$BG_PID" 2>/dev/null; }

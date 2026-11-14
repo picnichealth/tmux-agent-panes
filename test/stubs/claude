@@ -7,6 +7,8 @@
 #   claude --resume <id>     resumes <id>, if its transcript exists
 #   claude --resume <name>   resumes the registered session with that name,
 #                            standing in for the /resume picker
+#   claude attach <job>      a client attached to a background session: it
+#                            registers nothing, and keeps its arguments
 #
 # Like the real CLI, it registers itself in ~/.claude/sessions/<pid>.json, and
 # then replaces itself with a process named `claude` (a copy of sleep). `exec`
@@ -20,6 +22,13 @@ set -u
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 printf '%s :: %s\n' "$PWD" "$*" >> "$HOME/stub-launches.log"
+
+# A real `claude attach` client has no registry entry, and the job is read
+# from its command line. A copy of bash named claude keeps the arguments, where
+# the sleep copy below would drop them.
+if [ "${1:-}" = "attach" ] && [ "$#" -eq 2 ]; then
+  exec "$HOME/.stub/sleepers/bash/claude" -c 'while :; do sleep 60; done' claude "$@"
+fi
 
 sid="" name=""
 if [ "$#" -eq 0 ]; then
