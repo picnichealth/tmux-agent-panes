@@ -113,6 +113,40 @@ snapshot_version() {
   assert_contains "$output" "generation 20261101-120000  ·  written by a newer tmux-agent-panes — update to list or restore it"
 }
 
+@test "save takes a pane's checkout from the previous snapshot only in a format it reads" {
+  make_checkout
+  # Neither the directory the session was launched in nor the one it is in now
+  # is a checkout, so the checkout can only come from the previous snapshot.
+  plain="$BATS_TEST_TMPDIR/plain"; mkdir -p "$plain"
+  a="$(new_uuid)"; write_transcript "$a" "$plain"
+  claude_window plain "$a" "$plain"
+
+  for version in 1 2; do
+    python3 - "$(snapshot)" "$a" "$plain" "$CHECKOUT" "$version" <<'PY'
+import json, os, sys
+path, sid, cwd, repo, version = sys.argv[1:6]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+pane = {"session_id": sid, "name": None, "cwd": cwd, "repo": repo, "title": "",
+        "active": True, "tool": "claude", "status": None}
+json.dump({"version": int(version), "sessions": [{"name": "work", "windows": [
+    {"index": "9", "name": "old", "layout": "", "panes": [pane]}]}]}, open(path, "w"))
+PY
+    tap save >/dev/null
+    got="$(python3 -c '
+import json, sys
+for s in json.load(open(sys.argv[1]))["sessions"]:
+    for w in s["windows"]:
+        for p in w["panes"]:
+            if p.get("session_id") == sys.argv[2]:
+                print(p.get("repo") or "")' "$(snapshot)" "$a")"
+    if [ "$version" = 1 ]; then
+      [ "$(cd "$got" && pwd -P)" = "$(cd "$CHECKOUT" && pwd -P)" ]
+    else
+      [ -z "$got" ]
+    fi
+  done
+}
+
 @test "doctor reports the snapshot's format" {
   write_fixture "$(snapshot)"
   run tap doctor
