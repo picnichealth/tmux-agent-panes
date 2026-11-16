@@ -164,7 +164,7 @@ One case the rule doesn't reach: a session cleared after it moved starts a fresh
 
 ## When something looks wrong
 
-Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has no symptom until a restore comes back empty. `doctor` reports whether the plugin or the hooks are installed, whether the timer is running where it can reach tmux, whether every live agent session appears in the snapshot, how many generations have accumulated, whether a dead save left a lock behind, and whether a different copy of the script earlier on your `PATH` is what your shell runs.
+Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has no symptom until a restore comes back empty. `doctor` reports whether the plugin or the hooks are installed, whether the timer is running where it can reach tmux, whether every live agent session appears in the snapshot, how many generations have accumulated, whether a dead save left a lock behind, and whether a different copy of the script earlier on your `PATH` is what your shell runs. A script on your `PATH` that only hands off to an installed release is fine when it runs the same version. Mark such a script with a line that starts with `# tmux-agent-panes-handoff` in its first 20 lines, and `doctor` checks its `--version` instead of warning. `doctor` never runs an unmarked copy.
 
 Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they record session ids, directories and conversation titles. They are machine-local on purpose: a session id only resolves against that machine's transcripts.
 
