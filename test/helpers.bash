@@ -45,9 +45,14 @@ isolate() {
   # config, including one that `restore` starts.
   printf 'set -g default-shell /bin/bash\nset -g default-command "bash --norc --noprofile"\n' > "$HOME/.tmux.conf"
   # A process named `claude` or `codex` has to be a binary with that file
-  # name, because a script's process name is its interpreter's.
-  cp "$(command -v sleep)" "$HOME/.stub/sleepers/claude"
-  cp "$(command -v sleep)" "$HOME/.stub/sleepers/codex"
+  # name, because a script's process name is its interpreter's. The sleepers
+  # are copies of bash that run $HOME/.stub/sleep-for, not copies of sleep. On
+  # Ubuntu 26.04 sleep is one program for all of coreutils, which reads the
+  # name it runs under to decide what to be, so a copy named claude exits.
+  cp /bin/bash "$HOME/.stub/sleepers/claude"
+  cp /bin/bash "$HOME/.stub/sleepers/codex"
+  printf '%s\n' 'i=0' 'while [ "$i" -lt "$1" ]; do sleep 1; i=$((i + 1)); done' \
+    > "$HOME/.stub/sleep-for"
   mkdir -p "$HOME/.stub/sleepers/bash"
   cp /bin/bash "$HOME/.stub/sleepers/bash/codex"
   cp /bin/bash "$HOME/.stub/sleepers/bash/claude"
@@ -218,7 +223,7 @@ PY
 # Start session $1 as a background session under job $2, the way a /fork
 # runs: a process named claude with a registry entry of kind "bg". Sets BG_PID.
 start_bg_session() {
-  "$HOME/.stub/sleepers/claude" 900 >/dev/null 2>&1 3>&- &
+  "$HOME/.stub/sleepers/claude" "$HOME/.stub/sleep-for" 900 >/dev/null 2>&1 3>&- &
   BG_PID=$!
   wait_until 10 bg_session_ready
   python3 - "$HOME/.claude/sessions/$BG_PID.json" "$BG_PID" "$1" "$2" \
@@ -251,6 +256,17 @@ PY
 
 SNAPSHOT_DIR() { echo "$HOME/.claude/tmux-snapshots"; }
 snapshot() { echo "$HOME/.claude/tmux-snapshots/state.json"; }
+
+# Print a directory holding a `mkdir` that reports success even when the
+# directory already exists. That is the worst case of Ubuntu 26.04's mkdir,
+# which can report success to two copies racing to create one directory. Put
+# the directory first on PATH to check that a lock doesn't depend on mkdir.
+racy_mkdir() {
+  mkdir -p "$HOME/racy-mkdir"
+  printf '#!/bin/sh\n/bin/mkdir -p "$@" 2>/dev/null\nexit 0\n' > "$HOME/racy-mkdir/mkdir"
+  chmod +x "$HOME/racy-mkdir/mkdir"
+  echo "$HOME/racy-mkdir"
+}
 
 # One line per saved pane: "<tool> <session id> <name> <cwd> <status>".
 snapshot_panes() {
@@ -338,7 +354,7 @@ start_codex_server() {
       eval "exec $fd<'$rollout'"
       fd=$((fd + 1))
     done
-    exec "$HOME/.stub/sleepers/codex" 900
+    exec "$HOME/.stub/sleepers/codex" "$HOME/.stub/sleep-for" 900
   ) >/dev/null 2>&1 &
   CODEX_SERVER=$!
   printf '{"pid":%s}\n' "$CODEX_SERVER" > "$HOME/.codex/app-server-daemon/daemon.pid"

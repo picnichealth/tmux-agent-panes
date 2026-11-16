@@ -81,6 +81,29 @@ teardown() { cleanup; }
   wait_until 10 no_timer_running
 }
 
+@test "concurrent starts leave one timer where mkdir doesn't fail on an existing directory" {
+  racy="$(racy_mkdir)"
+  for i in 1 2 3 4 5 6; do
+    PATH="$racy:$PATH" TMUX_CLAUDE_PANES_SYNC_INTERVAL=5 "$DAEMON" start >/dev/null 2>&1 &
+  done
+  wait
+  [ "$(timers_running)" -eq 1 ]
+
+  "$DAEMON" stop >/dev/null
+  wait_until 10 no_timer_running
+}
+
+@test "start says so when the start lock can't be created at all" {
+  mkdir -p "$HOME/no-python"
+  printf '#!/bin/sh\nexit 127\n' > "$HOME/no-python/python3"
+  chmod +x "$HOME/no-python/python3"
+  PATH="$HOME/no-python:$PATH" run "$DAEMON" start
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "check that python3 is on PATH"
+  refute_contains "$output" "too long"
+  [ "$(timers_running)" -eq 0 ]
+}
+
 @test "stop stops a timer started under the project's earlier name" {
   # A copy of the timer from before the rename: its script has the old name,
   # and it writes the same pidfile.

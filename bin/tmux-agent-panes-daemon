@@ -276,7 +276,7 @@ start_daemon() {
   # spawn its own, the pidfile would name only the last, and `stop` would leave
   # the rest running. So the check and the spawn below run under a lock.
   acquire_start_lock || {
-    echo "Another start has held $STARTLOCK for too long — not starting a second daemon." >&2
+    [ "$?" -eq 2 ] || echo "Another start has held $STARTLOCK for too long — not starting a second daemon." >&2
     return 1
   }
   local rc=0
@@ -293,7 +293,7 @@ start_daemon() {
 restart_daemon() {
   validate_interval
   acquire_start_lock || {
-    echo "Another start has held $STARTLOCK for too long — not restarting." >&2
+    [ "$?" -eq 2 ] || echo "Another start has held $STARTLOCK for too long — not restarting." >&2
     return 1
   }
   local rc=0
@@ -347,8 +347,10 @@ start_allowed() {
   return 0
 }
 
-# `mkdir` as the test-and-set, for the reason the tool's snapshot lock gives: it
-# is atomic on Linux and macOS alike, where flock is not portable. A start holds
+# Creating a directory as the test-and-set, as the tool's snapshot lock does:
+# the mkdir system call is atomic on Linux and macOS alike, where flock is not
+# portable. make_lock_dir makes that call through python3, not the mkdir
+# program, for the reason the tool's make_lock_dir gives. A start holds
 # the lock for about a second, so one still there after a couple of minutes
 # (`-mmin +1` rounds up) was left by a start that was killed, and is claimed by
 # renaming it, as the snapshot lock does. That has the snapshot lock's limit
@@ -356,10 +358,30 @@ start_allowed() {
 # lock just after another start re-took it moves the fresh lock, and both
 # starts go ahead.
 STARTLOCK="${PIDFILE}.starting"
+# Exits 1 when the directory already exists, and with another non-zero status
+# when it can't be created at all, such as when python3 is missing.
+make_lock_dir() {
+  python3 -c 'import os, sys
+try:
+    os.mkdir(sys.argv[1])
+except FileExistsError:
+    sys.exit(1)
+except OSError:
+    sys.exit(2)' "$1" 2>/dev/null
+}
+# Returns 1 when another start held the lock for too long, and 2 when the lock
+# can't be taken at all, which waiting wouldn't change.
 acquire_start_lock() {
-  local waited=0
+  local waited=0 rc
   mkdir -p "$(dirname "$PIDFILE")"
-  until mkdir "$STARTLOCK" 2>/dev/null; do
+  while :; do
+    rc=0
+    make_lock_dir "$STARTLOCK" || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    if [ "$rc" -ne 1 ]; then
+      echo "Couldn't create $STARTLOCK, and it doesn't exist: check that python3 is on PATH and that $(dirname "$PIDFILE") is writable." >&2
+      return 2
+    fi
     if [ -n "$(find "$STARTLOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] &&
        mv "$STARTLOCK" "$STARTLOCK.stale.$$" 2>/dev/null; then
       rmdir "$STARTLOCK.stale.$$" 2>/dev/null || true

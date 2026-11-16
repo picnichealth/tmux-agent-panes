@@ -1,7 +1,9 @@
 # A Linux container for running the test suite, as a second layer of isolation
 # on top of the one each test sets up for itself. Built and run by
-# test/run-in-docker. It can't test the macOS code paths.
-FROM ubuntu:24.04
+# test/run-in-docker. It can't test the macOS code paths. UBUNTU_VERSION picks
+# the release: 26.04 is where coreutils is the Rust rewrite.
+ARG UBUNTU_VERSION=24.04
+FROM ubuntu:${UBUNTU_VERSION}
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tmux python3 git ca-certificates procps util-linux \

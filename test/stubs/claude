@@ -24,8 +24,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 printf '%s :: %s\n' "$PWD" "$*" >> "$HOME/stub-launches.log"
 
 # A real `claude attach` client has no registry entry, and the job is read
-# from its command line. A copy of bash named claude keeps the arguments, where
-# the sleep copy below would drop them.
+# from its command line. This copy of bash named claude keeps the arguments in
+# its command line, where the sleeper below shows only its sleep script.
 if [ "${1:-}" = "attach" ] && [ "$#" -eq 2 ]; then
   exec "$HOME/.stub/sleepers/bash/claude" -c 'while :; do sleep 60; done' claude "$@"
 fi
@@ -78,4 +78,4 @@ path, pid, sid, name, cwd, start, status = sys.argv[1:8]
 json.dump({"pid": int(pid), "sessionId": sid, "name": name or None, "cwd": cwd,
            "procStart": start, "status": status}, open(path, "w"))
 PY
-exec "$HOME/.stub/sleepers/claude" 900
+exec "$HOME/.stub/sleepers/claude" "$HOME/.stub/sleep-for" 900
