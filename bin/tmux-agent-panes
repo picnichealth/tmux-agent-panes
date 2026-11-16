@@ -133,6 +133,9 @@ set -euo pipefail
 # The release workflow refuses a tag that doesn't match this, so a release
 # always reports the version it was tagged as. CONTRIBUTING.md has the steps.
 VERSION="0.1.0"
+# The snapshot format this copy writes and the newest one it reads. cmd_save,
+# where a snapshot is written, has the rules for changing it.
+SNAPSHOT_VERSION=1
 
 SNAP_DIR="${TMUX_CLAUDE_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
 # Overridable so the resolution logic can be exercised against a fixture
@@ -1115,10 +1118,41 @@ prune_generations() {
   return 0
 }
 
+# The format version of snapshot $1: its "version", or 1 for a snapshot written
+# before the field existed. Prints "invalid" for a version that isn't a whole
+# number of 1 or more, and nothing for a file that can't be parsed, which the
+# caller's own reader then reports.
+snapshot_version_of() {
+  "$PY_BIN" -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+v = d.get("version", 1) if isinstance(d, dict) else 1
+ok = isinstance(v, int) and not isinstance(v, bool) and v >= 1
+print(v if ok else "invalid")
+' "$1"
+}
+
+# Exit with a message when snapshot $1 is in a format newer than this copy
+# reads. Reading it anyway could rebuild the wrong panes, because a newer
+# format may have renamed a field or changed what one means.
+refuse_newer_snapshot() {
+  local v; v="$(snapshot_version_of "$1")"
+  case "$v" in
+    "") return 0 ;;
+    invalid) die "$1 has a format version this copy can't read — update tmux-agent-panes" ;;
+  esac
+  [ "$v" -le "$SNAPSHOT_VERSION" ] ||
+    die "$1 was written by a newer tmux-agent-panes (snapshot format $v; this copy reads up to $SNAPSHOT_VERSION) — update tmux-agent-panes"
+}
+
 # snapshots_match_except_status <a> <b> — succeed when the two snapshot files
 # are the same once every pane's `status` is ignored. A file that cannot be read
 # counts as different, so the caller writes a generation rather than skipping
-# one.
+# one. A missing "version" counts as 1, so the first save after an upgrade
+# writes no generation just for adding the field.
 snapshots_match_except_status() {
   "$PY_BIN" - "$1" "$2" <<'PY'
 import json, sys
@@ -1129,6 +1163,7 @@ def load(path):
             state = json.load(f)
     except Exception:
         return None
+    state.setdefault("version", 1)
     for session in state.get("sessions", []):
         for window in session.get("windows", []):
             for pane in window.get("panes", []):
@@ -1149,11 +1184,15 @@ PY
 # parenthesis in the Python can end the substitution early, and the script then
 # fails to parse at all. Keep every heredoc out of $(...) for the same reason.
 snapshot_repos() {
-  "$PY_BIN" - "$1" <<'PY'
-import json, sys
+  TCP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" "$PY_BIN" - "$1" <<'PY'
+import json, os, sys
 try:
     state = json.load(open(sys.argv[1]))
 except Exception:
+    sys.exit(0)
+# A newer format may mean something else by these fields, so it gives none.
+v = state.get("version", 1)
+if not isinstance(v, int) or v > int(os.environ["TCP_SNAPSHOT_VERSION"]):
     sys.exit(0)
 for session in state.get("sessions", []):
     for window in session.get("windows", []):
@@ -1374,7 +1413,22 @@ cmd_save() {
   layouts="$(tmux_cmd list-windows -a -F '#{session_name}	#{window_index}	#{window_layout}' 2>/dev/null)" ||
     die "could not read window layouts from the tmux server — leaving the snapshot untouched"
 
-  TCP_LAYOUTS="$layouts" "$PY_BIN" - "$staged" "$rowsfile" <<'PY'
+  # The snapshot records its format as "version", SNAPSHOT_VERSION. The rules
+  # for changing the format:
+  # - Adding an optional field keeps the version. Every reader looks a field up
+  #   with a default, so an older copy ignores the new field, and a newer copy
+  #   reads a snapshot written without it.
+  # - Renaming or removing a field, or changing what one means, bumps the
+  #   version, and the same change teaches every reader the version before it,
+  #   so a snapshot written before an upgrade still restores.
+  # - A snapshot with no "version" is version 1. Every snapshot written before
+  #   the field existed has that format.
+  # - restore and list refuse a snapshot newer than this copy reads, and say to
+  #   update. save still writes over one, deliberately: the newer copy wrote a
+  #   generation of each change it saved, so the newer file isn't lost, and a
+  #   save that refused would leave the timer saving nothing.
+  TCP_LAYOUTS="$layouts" TCP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
+    "$PY_BIN" - "$staged" "$rowsfile" <<'PY'
 import json, os, re, sys, tempfile
 out, rowsfile = sys.argv[1:3]
 
@@ -1401,7 +1455,7 @@ for line in open(rowsfile).read().splitlines():
                          "active": active == "1", "tool": tool or "claude",
                          "status": status or None})
 
-state = {"sessions": [
+state = {"version": int(os.environ["TCP_SNAPSHOT_VERSION"]), "sessions": [
     {"name": s, "windows": [w for _, w in sorted(ws.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)]}
     for s, ws in sorted(sessions.items())
 ]}
@@ -1788,6 +1842,8 @@ cmd_restore() {
   local file="$SNAP_DIR/$STATE_NAME.json"
   [ -z "$at" ] || file="$SNAP_DIR/$STATE_NAME.$at.json"
   [ -f "$file" ] || die "no snapshot${at:+ at generation $at} ($file) — nothing has been saved yet"
+  # Before anything is read or built from it.
+  refuse_newer_snapshot "$file"
 
   # Sessions already running are subtracted before anything is built: two
   # `claude --resume` on one id means two processes writing one transcript.
@@ -1885,6 +1941,7 @@ cmd_list() {
   [ -d "$SNAP_DIR" ] || { echo "no snapshots ($SNAP_DIR)"; return; }
   local primary="$SNAP_DIR/$STATE_NAME.json"
   [ -f "$primary" ] || { echo "no snapshot yet ($primary)"; return; }
+  refuse_newer_snapshot "$primary"
 
   # Restore nullglob on the way out — this script is sourced by tests, so
   # leaving the option flipped would change globbing for the caller. `|| true`
@@ -1902,13 +1959,15 @@ cmd_list() {
   # generation is nearly all shim: that shape took 15.5s over 100 generations.
   # The empty-array guard is for bash 3.2, where "${gens[@]}" on an empty array
   # is an unbound-variable error under `set -u`.
-  "$PY_BIN" - "$show_all" "$primary" ${gens[@]+"${gens[@]}"} <<'PY'
+  TCP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
+    "$PY_BIN" - "$show_all" "$primary" ${gens[@]+"${gens[@]}"} <<'PY'
 import json, os, sys, time
 
 show_all = sys.argv[1] == "1"
 primary = sys.argv[2]
 gens = sys.argv[3:]
 HOME = os.path.expanduser("~")
+SUPPORTED = int(os.environ["TCP_SNAPSHOT_VERSION"])
 
 
 def tilde(p):
@@ -1922,8 +1981,15 @@ def plural(n, word):
 
 
 def load(path):
+    """The snapshot's sessions, or None for a format newer than this copy reads.
+    The shell refuses a newer snapshot before this runs, so only a generation
+    can be None: one left by a newer copy before this one saved again."""
     with open(path) as f:
-        return json.load(f).get("sessions", [])
+        d = json.load(f)
+    v = d.get("version", 1)
+    if not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > SUPPORTED:
+        return None
+    return d.get("sessions", [])
 
 
 def all_cwds(sessions):
@@ -1993,7 +2059,7 @@ if show_all:
 # matters, because a pane in a worktree may not come back on restore. Counted
 # across every block about to print, not just the newest: a moment when one
 # pane is open would otherwise flip the whole listing back to repeating it.
-cwds = [c for block, _ in blocks for c in all_cwds(block)]
+cwds = [c for block, _ in blocks if block is not None for c in all_cwds(block)]
 common = ""
 if cwds:
     top = max(set(cwds), key=cwds.count)
@@ -2023,6 +2089,9 @@ if not show_all:
 print(f"\n{plural(len(gens), 'generation')}, newest first — restore one with --at <ts>")
 for block, label in blocks[1:]:
     print()
+    if block is None:
+        print(f"{label}  ·  written by a newer tmux-agent-panes — update to list or restore it")
+        continue
     print(headline(block, label))
     tree(block, common)
 PY
@@ -2355,6 +2424,7 @@ cmd_doctor() {
     local py_rc=0
     TCP_LIVE_IN_TMUX="$live_in_tmux" TCP_LIVE_OUTSIDE="$live_outside" \
       TCP_UNIDENTIFIED_CODEX="$unidentified_codex" TCP_UNIDENTIFIED_ATTACH="$unidentified_attach" \
+      TCP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
       "$PY_BIN" - "$SNAP_DIR" <<'PY' || py_rc=$?
 import glob, json, os, re, sys, time
 snap_dir = sys.argv[1]
@@ -2376,9 +2446,18 @@ legacy = [f for f in primaries if os.path.basename(f) != 'state.json']
 primaries = [f for f in primaries if os.path.basename(f) == 'state.json']
 
 saved_ids, unreadable, win_count, sess_count = set(), [], 0, 0
+supported = int(os.environ['TCP_SNAPSHOT_VERSION'])
+formats, newer = [], []
 for f in primaries:
     try:
         d = json.load(open(f))
+        v = d.get('version', 1)
+        formats.append(v)
+        # restore and list refuse this file, so a reboot now would leave nothing
+        # to restore from until the tool is updated. The ids are still counted,
+        # as well as they can be, so the missing-session check below stays useful.
+        if not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > supported:
+            newer.append((f, v))
         for sess in d.get('sessions', []):
             sess_count += 1
             for win in sess.get('windows', []):
@@ -2402,8 +2481,13 @@ if not primaries:
 
 for f in primaries:
     age_h = (time.time() - os.path.getmtime(f)) / 3600
+    fmt = f", format {formats[0]}" if formats else ""
     print(f"  --    snapshot: {sess_count} session(s), {win_count} window(s), "
-          f"last saved {age_h:.1f}h ago")
+          f"last saved {age_h:.1f}h ago{fmt}")
+for f, v in newer:
+    print(f"  WARN  the snapshot is in format {v}, written by a newer tmux-agent-panes; "
+          f"this copy reads up to format {supported}")
+    print("        restore and list refuse it until you update tmux-agent-panes")
 
 # Live sessions, resolved and classified by the shell above.
 def sessions(var):
@@ -2444,7 +2528,7 @@ if unidentified_attach:
 
 # An unreadable snapshot counts too. It is printed as a WARN above, and without
 # this the run could report "no problems found" directly below that line.
-sys.exit(3 if (missing or unreadable or unidentified or unidentified_attach) else 0)
+sys.exit(3 if (missing or unreadable or newer or unidentified or unidentified_attach) else 0)
 PY
     case "$py_rc" in
       0) ;;
