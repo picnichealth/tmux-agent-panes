@@ -72,6 +72,23 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ ! -s "$HOME/stub-launches.log" ]
 }
 
+@test "restore refuses a held lock where mkdir doesn't fail on an existing directory" {
+  save_pair
+  tx kill-server
+  sleep 300 &
+  holder=$!
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  printf '%s' "$holder" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
+  : > "$HOME/stub-launches.log"
+  racy="$(racy_mkdir)"
+
+  PATH="$racy:$PATH" run tap restore
+  kill "$holder"
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "another restore is running (pid $holder)"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
 @test "restore takes over a lock whose restore is gone, and releases it" {
   save_pair
   tx kill-server

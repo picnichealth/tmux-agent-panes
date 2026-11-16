@@ -1102,8 +1102,9 @@ restore_marker() { printf '%s/.%s.restoring' "$SNAP_DIR" "$1"; }
 # can run for minutes while it waits for its panes, so a lock is judged
 # abandoned by whether its owner is still alive, not by its age. The one
 # exception is a lock with no owner stamp yet, which the restore that made it
-# writes straight after `mkdir`, so only a stamp-less lock older than a few
-# seconds counts as abandoned.
+# writes straight after making it, so only a stamp-less lock older than a few
+# seconds counts as abandoned. The directory is made with make_lock_dir, for
+# the reason given there.
 RESTORE_LOCK_HELD=""
 
 # The session ids this restore has resumed so far, space-delimited with a space
@@ -1131,7 +1132,7 @@ cleanup_restore_lock() {
 acquire_restore_lock() {
   local lock="$SNAP_DIR/$1.restore.lock" owner age
   mkdir -p "$SNAP_DIR"
-  if ! mkdir "$lock" 2>/dev/null; then
+  if ! make_lock_dir "$lock"; then
     owner="$(cat "$lock/owner" 2>/dev/null || true)"
     case "$owner" in
       '' | *[!0-9]*)
@@ -1154,7 +1155,7 @@ acquire_restore_lock() {
     # restore killed while it held the lock, which the EXIT trap rules out
     # for any other exit, and then two restores within milliseconds.
     mv "$lock" "$lock.stale.$$" 2>/dev/null && rm -rf "$lock.stale.$$" 2>/dev/null
-    if ! mkdir "$lock" 2>/dev/null; then
+    if ! make_lock_dir "$lock"; then
       echo "another restore is starting ($lock)" >&2
       return 1
     fi
