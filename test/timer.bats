@@ -93,6 +93,17 @@ teardown() { cleanup; }
   wait_until 10 no_timer_running
 }
 
+@test "start says so when the start lock can't be created at all" {
+  mkdir -p "$HOME/no-python"
+  printf '#!/bin/sh\nexit 127\n' > "$HOME/no-python/python3"
+  chmod +x "$HOME/no-python/python3"
+  PATH="$HOME/no-python:$PATH" run "$DAEMON" start
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "check that python3 is on PATH"
+  refute_contains "$output" "too long"
+  [ "$(timers_running)" -eq 0 ]
+}
+
 @test "stop stops a timer started under the project's earlier name" {
   # A copy of the timer from before the rename: its script has the old name,
   # and it writes the same pidfile.
