@@ -35,6 +35,23 @@ launches() { cat "$HOME/stub-launches.log"; }
   assert_contains "$(launches)" ":: codex resume $id"
 }
 
+@test "two Codex panes saved with one session id resume it once" {
+  id="$(new_uuid)"; write_rollout "$id" "$HOME" >/dev/null
+  tx new-window -d -t work -n cx "codex resume $id"
+  tx new-window -d -t work -n cx2 "codex resume $id"
+  wait_until 10 two_codex_running
+  tap save >/dev/null
+  [ "$(snapshot_panes | grep -c "codex $id")" -eq 2 ]
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- ":: codex resume $id" "$HOME/stub-launches.log")" -eq 1 ]
+  assert_contains "$output" "which another pane is resuming — starting a fresh codex"
+}
+two_codex_running() { [ "$(pgrep -f "$HOME/.stub/sleepers/codex" | wc -l | tr -d ' ')" -ge 2 ]; }
+
 @test "a Codex session whose rollout is gone comes back as a fresh codex" {
   id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
   tx new-window -d -t work -n cx "codex resume $id"

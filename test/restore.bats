@@ -88,6 +88,32 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ ! -e "$(SNAPSHOT_DIR)/state.restore.lock" ]
 }
 
+@test "restore refuses a lock that has no owner yet" {
+  save_pair
+  tx kill-server
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "another restore is starting"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
+@test "restore takes over a lock that never got an owner" {
+  save_pair
+  tx kill-server
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  python3 -c 'import os, sys, time; t = time.time() - 60; os.utime(sys.argv[1], (t, t))' \
+    "$(SNAPSHOT_DIR)/state.restore.lock"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" "--resume $A"
+  [ ! -e "$(SNAPSHOT_DIR)/state.restore.lock" ]
+}
+
 @test "a running session that save found by its command line is not resumed again" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   argv_claude_window one --resume "$a"
