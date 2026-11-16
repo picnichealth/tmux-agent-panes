@@ -2620,8 +2620,9 @@ PY
 
     # 5. Leftover locks. One that outlives its save means a save died holding it;
     # the next save reclaims it after LOCK_STALE_SECONDS, so this is only a
-    # problem if it persists.
-    local locks; locks="$(find "$SNAP_DIR" -maxdepth 1 -name '*.lock' -type d 2>/dev/null | wc -l)"
+    # problem if it persists. A restore's lock is left out: it is held for the
+    # whole of a running restore, and no save reclaims it.
+    local locks; locks="$(find "$SNAP_DIR" -maxdepth 1 -name '*.lock' ! -name '*.restore.lock' -type d 2>/dev/null | wc -l)"
     if [ "$locks" -eq 0 ]; then
       say_ok "no leftover lock directories"
     else
@@ -2631,6 +2632,7 @@ PY
       local lk lk_age shown=0
       for lk in "$SNAP_DIR"/*.lock; do
         [ -d "$lk" ] || continue
+        case "$lk" in *.restore.lock) continue ;; esac
         [ "$shown" -lt 3 ] || break
         lk_age="$(age_seconds "$lk")"
         printf '          %s (age %ss)\n' "${lk##*/}" "${lk_age:-?}"
