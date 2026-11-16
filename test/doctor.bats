@@ -344,6 +344,17 @@ handoff_on_path() {
   assert_contains "$output" "runs tmux-agent-panes 9.9.9, not"
 }
 
+@test "doctor finds the marker in a hand-off whose first lines are long" {
+  # Enough text after the marker that head is still writing when grep finds it.
+  local pad lines="" i
+  pad="$(printf '%20000s' '' | tr ' ' '#')"
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do lines="$lines$pad"$'\n'; done
+  handoff_on_path "${lines}exec \"$TOOL\" \"\$@\""
+  PATH="$HOME/pathbin:$PATH" run tap doctor
+  assert_contains "$output" "which runs this version"
+  refute_contains "$output" "DIFFERENT content"
+}
+
 @test "doctor doesn't run an unmarked copy on PATH, and warns that it differs" {
   mkdir -p "$HOME/pathbin"
   printf '#!/usr/bin/env bash\ntouch "%s/ran"\necho "tmux-agent-panes 0.0.0"\n' "$HOME" \

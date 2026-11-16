@@ -2296,7 +2296,9 @@ cmd_doctor() {
     say_ok "PATH resolves tmux-agent-panes to this same script"
   elif cmp -s "$onpath" "$self" 2>/dev/null; then
     say_info "PATH resolves tmux-agent-panes to an identical copy at $onpath"
-  elif head -n 20 "$onpath" 2>/dev/null | grep -q '^# tmux-agent-panes-handoff'; then
+  # Not `grep -q`: stopping at the match closes the pipe while `head` may still
+  # be writing, and under pipefail its SIGPIPE would fail a marked hand-off.
+  elif head -n 20 "$onpath" 2>/dev/null | grep '^# tmux-agent-panes-handoff' >/dev/null; then
     # A small script that runs an installed release, such as one a team keeps
     # on PATH while it switches to releases. Its content differs by design, so
     # what matters is the version it runs. The marker decides whether doctor
