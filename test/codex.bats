@@ -55,7 +55,7 @@ launches() { cat "$HOME/stub-launches.log"; }
   sub_rollout="$(write_rollout "$sub" "$HOME" "$parent")"
   # The sub-agent's rollout on the lower descriptor, so it is read first.
   tx new-window -d -t work -n cx \
-    "exec 3<\"$sub_rollout\" 4<\"$parent_rollout\"; exec \"$HOME/.stub/sleepers/codex\" 900"
+    "exec 3<\"$sub_rollout\" 4<\"$parent_rollout\"; exec \"$HOME/.stub/sleepers/codex\" \"$HOME/.stub/sleep-for\" 900"
   # Not codex_running: this pane's own shell has the sleeper's path in its
   # arguments, so pgrep matches it before the exec.
   wait_until 10 pane_runs work:cx codex

@@ -931,8 +931,10 @@ GEN_GLOB='.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-
 # processes at once and each one's SessionStart fires its own save. Without a
 # lock, two of them can both read the same primary and the worse one can win.
 #
-# `mkdir` is the atomic test-and-set here because it is one syscall on every
-# filesystem we care about, unlike a flock that macOS and Linux disagree about.
+# Creating a directory is the atomic test-and-set here, because the mkdir system
+# call is atomic on every filesystem we care about, unlike a flock that macOS
+# and Linux disagree about. make_lock_dir, below, says why the call is made
+# through python3.
 SNAP_LOCK_HELD=""
 # Release only what we still hold. Removing by path alone lets one breach
 # compound: once the staleness break below has handed the lock to a waiter, the
@@ -984,9 +986,18 @@ except OSError:
 PY
 }
 
+# Create directory $1, and fail if it already exists: the test-and-set every
+# lock here is built on. It makes one mkdir system call through python3 rather
+# than running the mkdir program, because that program doesn't always fail:
+# Ubuntu 26.04's mkdir, from uutils coreutils 0.10.0, lets two copies racing to
+# create one directory both report success.
+make_lock_dir() {
+  "$PY_BIN" -c 'import os, sys; os.mkdir(sys.argv[1])' "$1" 2>/dev/null
+}
+
 acquire_snapshot_lock() {
   local name="$1" lock="$SNAP_DIR/$1.lock" waited=0 age
-  while ! mkdir "$lock" 2>/dev/null; do
+  while ! make_lock_dir "$lock"; do
     # A save killed mid-flight would otherwise wedge every later save forever,
     # so an old lock is treated as abandoned rather than busy. A save takes
     # about a second, so a minute is far outside normal.
@@ -1030,7 +1041,7 @@ acquire_snapshot_lock() {
     [ "$waited" -lt 50 ] || return 1
   done
   # Stamp ownership so the release can tell "still mine" from "broken and
-  # re-taken by someone else". Written after the mkdir won, so only the holder
+  # re-taken by someone else". Written after make_lock_dir won, so only the holder
   # ever writes it.
   printf '%s' "$$" > "$lock/owner" 2>/dev/null || true
   SNAP_LOCK_HELD="$name"

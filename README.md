@@ -175,10 +175,11 @@ The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later
 ```bash
 bats test/                 # the whole suite
 bats --filter restore test/
-test/run-in-docker         # the same, inside a Linux container
+test/run-in-docker         # the same, inside an Ubuntu 24.04 container
+UBUNTU_VERSION=26.04 test/run-in-docker   # inside Ubuntu 26.04
 ```
 
-The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time under the system bash 3.2.
+The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time under the system bash 3.2. Ubuntu 26.04 is worth a run of its own when a change touches a lock or a stand-in, because its coreutils are the Rust rewrite: its `mkdir` can report success to two copies racing to create one directory, and a copy of `sleep` or `tail` under another name doesn't run.
 
 **Each test isolates itself, so the suite is safe to run on your own machine.** Before anything runs, a test unsets `TMUX`, points `HOME` and `TMUX_TMPDIR` at fresh directories, gives the tool its own tmux socket name, and unsets `BASH_ENV`, which could otherwise load a `claude` shell function into a pane. It then refuses to continue unless a bare `tmux` command reaches no server, and unless `claude` and `codex` resolve to the test stand-ins. Every file the tool keeps is under `HOME`, so the snapshots, registry, transcripts, rollouts and timer a test uses are its own. The suite also records the sessions on the tmux server that a bare `tmux` command reaches from where you start it, which is the one `TMUX` names inside tmux and the default server outside it, and fails if they differ at the end. It doesn't check servers on other sockets.
 

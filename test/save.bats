@@ -25,6 +25,22 @@ teardown() { cleanup; }
   assert_contains "$output" "${b:0:8}"
 }
 
+@test "save waits for a held snapshot lock where mkdir doesn't fail on an existing directory" {
+  a="$(new_uuid)"
+  write_transcript "$a" "$HOME"
+  claude_window solo "$a"
+  # Another save holds the lock: a fresh lock directory, so not abandoned.
+  lock="${HOME}/.claude/tmux-snapshots/state.lock"
+  mkdir -p "$lock"
+  printf '%s' "$$" > "$lock/owner"
+  racy="$(racy_mkdir)"
+
+  PATH="$racy:$PATH" run tap save
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "timed out waiting for the snapshot lock"
+  [ ! -e "$(snapshot)" ]
+}
+
 @test "save ignores a registry entry whose procStart is another process's start" {
   a="$(new_uuid)"; b="$(new_uuid)"
   write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
@@ -122,7 +138,7 @@ teardown() { cleanup; }
   # A process named claude with no registry entry: what a pane looks like in
   # the moments after a restart auto-starts claude.
   tx kill-window -t work:kept
-  tx new-window -d -t work -n starting "$HOME/.stub/sleepers/claude 900"
+  tx new-window -d -t work -n starting "$HOME/.stub/sleepers/claude $HOME/.stub/sleep-for 900"
   wait_until 10 pane_runs work:starting claude
   run tap save
   assert_contains "$output" "skip: 1 of 1 agent pane(s) could not be identified"

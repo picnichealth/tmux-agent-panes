@@ -2,6 +2,10 @@
 # Run the test suite inside a Linux container, with this checkout mounted
 # read-only. Arguments are passed to bats in place of the default `test/`, for
 # example `test/save.bats` or `--filter restore test/`.
+#
+# The container runs Ubuntu 24.04. Set UBUNTU_VERSION to use another release,
+# for example `UBUNTU_VERSION=26.04 test/run-in-docker`, which runs the suite
+# against the Rust rewrite of coreutils that 26.04 ships.
 set -euo pipefail
 for arg in "$@"; do
   case "$arg" in
@@ -9,6 +13,8 @@ for arg in "$@"; do
   esac
 done
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-image=tmux-agent-panes-test
-docker build --quiet --tag "$image" --file "$repo/test/Dockerfile" "$repo/test" >/dev/null
+version="${UBUNTU_VERSION:-24.04}"
+image="tmux-agent-panes-test:$version"
+docker build --quiet --build-arg "UBUNTU_VERSION=$version" --tag "$image" \
+  --file "$repo/test/Dockerfile" "$repo/test" >/dev/null
 exec docker run --rm --volume "$repo:/src:ro" "$image" "${@:-test/}"

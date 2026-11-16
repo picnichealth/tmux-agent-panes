@@ -17,9 +17,9 @@ printf '%s :: codex %s\n' "$PWD" "$*" >> "$HOME/stub-launches.log"
 sessions="${CODEX_HOME:-$HOME/.codex}/sessions"
 
 if [ "${TAP_CODEX_CLIENT:-}" = 1 ]; then
-  [ "${1:-}" = "resume" ] || exec "$HOME/.stub/sleepers/codex" 900
-  # A copy of bash named codex keeps the arguments, `resume <id>`, where the sleep
-  # copy would drop them. `exec -a` would put the id in argv[0], but macOS ps
+  [ "${1:-}" = "resume" ] || exec "$HOME/.stub/sleepers/codex" "$HOME/.stub/sleep-for" 900
+  # This copy of bash named codex keeps the arguments, `resume <id>`, in its
+  # command line, where the sleeper above shows only its sleep script. `exec -a` would put the id in argv[0], but macOS ps
   # reports argv[0] as the process's name, which then isn't `codex`.
   exec "$HOME/.stub/sleepers/bash/codex" -c 'while :; do sleep 60; done' codex "$@"
 fi
@@ -42,4 +42,4 @@ else
 fi
 
 exec 3<"$rollout"
-exec "$HOME/.stub/sleepers/codex" 900
+exec "$HOME/.stub/sleepers/codex" "$HOME/.stub/sleep-for" 900
