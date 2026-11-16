@@ -56,6 +56,96 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
 }
 
+@test "restore refuses to run while another restore holds the lock" {
+  save_pair
+  tx kill-server
+  sleep 300 &
+  holder=$!
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  printf '%s' "$holder" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  kill "$holder"
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "another restore is running (pid $holder)"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
+@test "restore refuses a held lock where mkdir doesn't fail on an existing directory" {
+  save_pair
+  tx kill-server
+  sleep 300 &
+  holder=$!
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  printf '%s' "$holder" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
+  : > "$HOME/stub-launches.log"
+  racy="$(racy_mkdir)"
+
+  PATH="$racy:$PATH" run tap restore
+  kill "$holder"
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "another restore is running (pid $holder)"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
+@test "restore takes over a lock whose restore is gone, and releases it" {
+  save_pair
+  tx kill-server
+  sleep 0 &
+  gone=$!
+  wait "$gone"
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  printf '%s' "$gone" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" "--resume $A"
+  [ ! -e "$(SNAPSHOT_DIR)/state.restore.lock" ]
+}
+
+@test "restore says so when it can't create its lock" {
+  save_pair
+  tx kill-server
+  # A regular file where the lock directory goes: no lock exists, and none can
+  # be made, so no other restore is involved.
+  : > "$(SNAPSHOT_DIR)/state.restore.lock"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "can't create the restore lock"
+  refute_contains "$output" "another restore"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
+@test "restore refuses a lock that has no owner yet" {
+  save_pair
+  tx kill-server
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "another restore is starting"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
+@test "restore takes over a lock that never got an owner" {
+  save_pair
+  tx kill-server
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  python3 -c 'import os, sys, time; t = time.time() - 60; os.utime(sys.argv[1], (t, t))' \
+    "$(SNAPSHOT_DIR)/state.restore.lock"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" "--resume $A"
+  [ ! -e "$(SNAPSHOT_DIR)/state.restore.lock" ]
+}
+
 @test "a running session that save found by its command line is not resumed again" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   argv_claude_window one --resume "$a"
@@ -272,7 +362,8 @@ PY
 
 @test "a window of eight panes is restored whole into a fresh session" {
   # A fresh detached session is 80x24, the size restore gets after a reboot.
-  # Splitting in half each time used to run out of room at the seventh pane.
+  # Eight panes fit there only if each split re-tiles the window first: halving
+  # the newest pane on every split runs out of room at the seventh.
   ids=()
   for i in 1 2 3 4 5 6 7 8; do
     id="$(new_uuid)"; ids+=("$id"); write_transcript "$id" "$HOME"

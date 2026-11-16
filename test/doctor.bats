@@ -130,6 +130,18 @@ PY
   assert_contains "$output" "problem(s) found"
 }
 
+@test "doctor doesn't report a running restore's lock as one a save left behind" {
+  sleep 300 &
+  holder=$!
+  mkdir -p "$(SNAPSHOT_DIR)/state.restore.lock"
+  printf '%s' "$holder" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
+
+  run tap doctor
+  kill "$holder"
+  assert_contains "$output" "no leftover lock directories"
+  refute_contains "$output" "state.restore.lock"
+}
+
 @test "doctor warns about a Codex pane it can't identify" {
   id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
   write_thread "$id" "Fix the tests" "$HOME"
