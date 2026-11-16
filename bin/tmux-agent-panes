@@ -2017,6 +2017,77 @@ for block, label in blocks[1:]:
 PY
 }
 
+# What doctor needs to know about Claude Code's save triggers, one
+# tab-separated line each:
+#   hook <file>                 a settings file whose hooks run tmux-agent-panes
+#   enabled <file> <true|false> a settings file that turns the plugin on or off
+#   installed <id> <version> <scope> <here>  the plugin, from Claude Code's
+#                               install record. <here> is yes for an install for
+#                               the user, or for the project in one of the
+#                               directories in $1, and no otherwise.
+#   unreadable <file>           a settings file that isn't valid JSON
+# $1 is the project directories, one per line, and the rest are the settings
+# files. Only the `hooks` key is searched for a hook, because the plugin's
+# `enabledPlugins` and `extraKnownMarketplaces` entries name this tool too.
+claude_hook_sources() {
+  "$PY_BIN" - "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$HOME/.claude/plugins}/installed_plugins.json" "$@" <<'PY'
+import json, os, sys
+
+def strings(v):
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, dict):
+        for x in v.values():
+            yield from strings(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from strings(x)
+
+def ours(key):
+    return isinstance(key, str) and key.split("@", 1)[0] == "tmux-agent-panes"
+
+installed, projects, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+here = {os.path.realpath(p) for p in projects.splitlines() if p}
+for f in files:
+    if not os.path.isfile(f):
+        continue
+    try:
+        d = json.load(open(f))
+    except Exception:
+        print(f"unreadable\t{f}")
+        continue
+    if not isinstance(d, dict):
+        continue
+    if any("tmux-agent-panes" in s for s in strings(d.get("hooks"))):
+        print(f"hook\t{f}")
+    plugins = d.get("enabledPlugins")
+    if isinstance(plugins, dict):
+        for k, v in plugins.items():
+            if ours(k) and isinstance(v, bool):
+                print(f"enabled\t{f}\t{str(v).lower()}")
+try:
+    records = json.load(open(installed)).get("plugins") or {}
+except Exception:
+    records = {}
+# The plugin can be installed more than once: for the user, and for each
+# project, which the entry names by its projectPath. An install that applies
+# here wins over one that doesn't.
+found = []
+for k, entries in records.items():
+    if ours(k) and isinstance(entries, list):
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            path = e.get("projectPath")
+            applies = e.get("scope") == "user" or (
+                isinstance(path, str) and os.path.realpath(path) in here)
+            found.append((applies, k, e))
+if found:
+    applies, k, e = sorted(found, key=lambda x: not x[0])[0]
+    print(f"installed\t{k}\t{e.get('version') or ''}\t{e.get('scope') or ''}\t{'yes' if applies else 'no'}")
+PY
+}
+
 cmd_doctor() {
   local problems=0
   say_ok()   { printf '  ok    %s\n' "$*"; }
@@ -2057,19 +2128,51 @@ cmd_doctor() {
     say_info "  (a hook that calls this script by its full path is unaffected)"
   fi
 
-  # 3. Is the save hook wired up at all? Checked in the user settings file and
-  # in the settings of the project you run doctor from, the two places a
-  # SessionStart hook usually lives. A hook in some other project's settings
-  # only fires there, and is not looked for.
-  local hook_found=0 s
-  for s in "$HOME/.claude/settings.json" "$PWD/.claude/settings.json" \
-           "$PWD/.claude/settings.local.json"; do
-    [ -f "$s" ] || continue
-    if grep -q 'tmux-agent-panes' "$s" 2>/dev/null; then
-      hook_found=1; say_ok "save hook installed in ${s/#$HOME/$tilde}"
-    fi
-  done
-  [ "$hook_found" -eq 1 ] || say_info "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
+  # 3. Is the save hook wired up at all? Either a hook written into a settings
+  # file, or the Claude Code plugin, which carries its own. Checked in the user
+  # settings file and in the settings of the project you run doctor from, the
+  # two places a SessionStart hook usually lives: that directory, and the root
+  # of the git checkout it is in. A hook in some other project's settings only
+  # fires there, and is not looked for.
+  local hook_found=0 kind a b c d plugin_installed="" plugin_here="" plugin_enabled="" plugin_enabled_in=""
+  local proj_root projects settings_files=("$HOME/.claude/settings.json")
+  proj_root="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
+  projects="$PWD"
+  if [ -n "$proj_root" ] && [ "$proj_root" != "$PWD" ]; then
+    projects="$proj_root"$'\n'"$PWD"
+    settings_files+=("$proj_root/.claude/settings.json" "$proj_root/.claude/settings.local.json")
+  fi
+  settings_files+=("$PWD/.claude/settings.json" "$PWD/.claude/settings.local.json")
+  while IFS=$'\t' read -r kind a b c d; do
+    case "$kind" in
+      hook) hook_found=1; say_ok "save hook installed in ${a/#$HOME/$tilde}" ;;
+      unreadable) say_warn "${a/#$HOME/$tilde} is not valid JSON — its hooks and plugin settings can't be checked, and Claude Code may not apply them" ;;
+      # Later files take precedence, as they do in Claude Code: local over
+      # project over user.
+      enabled) plugin_enabled="$b"; plugin_enabled_in="$a" ;;
+      installed) plugin_installed="$a${b:+ $b}${c:+, $c scope}"; plugin_here="$d" ;;
+    esac
+  done < <(claude_hook_sources "$projects" "${settings_files[@]}")
+  # An install for the user, or for this project, which its entry names by its
+  # path, is on unless a settings file turns it off. Any other install counts
+  # only where this project's settings enable it.
+  local plugin_on=0
+  if [ -n "$plugin_installed" ] && { [ "$plugin_enabled" = true ] ||
+       { [ "$plugin_here" = yes ] && [ "$plugin_enabled" != false ]; }; }; then
+    plugin_on=1
+    say_ok "Claude Code plugin installed ($plugin_installed) — it saves when a session starts, and starts the timer"
+  elif [ -n "$plugin_installed" ] && [ "$plugin_enabled" = false ]; then
+    say_info "Claude Code plugin installed ($plugin_installed) but disabled in ${plugin_enabled_in/#$HOME/$tilde}"
+  elif [ -n "$plugin_installed" ]; then
+    say_info "Claude Code plugin installed ($plugin_installed) for another project, not enabled here"
+  elif [ "$plugin_enabled" = true ]; then
+    say_warn "Claude Code plugin enabled in ${plugin_enabled_in/#$HOME/$tilde} but not installed on this machine, so its hook doesn't run"
+  fi
+  if [ "$plugin_on" -eq 1 ] && [ "$hook_found" -eq 1 ]; then
+    say_warn "both the plugin and a save hook in a settings file are installed — every session start saves twice; remove the hook from the settings file"
+  fi
+  [ "$hook_found" -eq 1 ] || [ "$plugin_on" -eq 1 ] ||
+    say_info "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
 
   # Codex has a save trigger of its own, a SessionStart entry in its hooks.json.
   # That entry can run `save` directly or call a script that does, so the
@@ -2102,7 +2205,20 @@ cmd_doctor() {
   if [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null; then
     daemon_args="$(ps -ww -p "$daemon_pid" -o args= 2>/dev/null || true)"
   fi
-  case "$daemon_args" in *tmux-agent-panes-daemon\ _run*) : ;; *) daemon_pid="" ;; esac
+  # A timer from a copy with the project's earlier name counts too, as it does
+  # for the daemon's own checks.
+  case "$daemon_args" in
+    *tmux-agent-panes-daemon\ _run* | *tmux-claude-panes-daemon\ _run* | *tmux-claude-panes-daemon.sh\ _run*) : ;;
+    *) daemon_pid="" ;;
+  esac
+  # The script the timer runs, which is what lies between `bash ` and ` _run`.
+  # A plugin update deletes the directory an older timer runs from, and every
+  # save that timer starts then fails while it keeps running.
+  local daemon_script=""
+  if [ -n "$daemon_pid" ]; then
+    daemon_script="${daemon_args% _run*}"
+    daemon_script="${daemon_script#*bash }"
+  fi
   # A live process with the right argv is still not a working timer. The
   # Kubernetes pod shares its PID namespace across containers while giving each
   # its own /tmp, so a daemon started in a sidecar answers `kill -0` and `ps` from here while
@@ -2122,6 +2238,9 @@ cmd_doctor() {
     # are standing, and the daemon need not be on PATH. It sits beside this script.
     local daemon_cmd; daemon_cmd="$(dirname "$self")/tmux-agent-panes-daemon"
     printf '          replace it: %s start\n' "$daemon_cmd"
+  elif [ -n "$daemon_pid" ] && [ "${daemon_script#/}" != "$daemon_script" ] && [ ! -e "$daemon_script" ]; then
+    say_warn "timer running (pid $daemon_pid) from ${daemon_script/#$HOME/$tilde}, which no longer exists — every save it starts fails"
+    printf '          replace it: %s restart\n' "$(dirname "$self")/tmux-agent-panes-daemon"
   elif [ -n "$daemon_pid" ]; then
     say_ok "timer running (pid $daemon_pid) — a closed pane is recorded within its interval"
   else

@@ -8,16 +8,17 @@ Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT
 
 - **Run the test suite, and add a test for what you change.** The README's [Testing](README.md#testing) section says how to run it.
 - **Try a change by hand in a throwaway tmux server, never against your own:** set `TMUX_CLAUDE_PANES_SOCKET` to a server name of your own choosing and `TMUX_CLAUDE_PANES_DIR` to an empty directory, so the tool can't reach your real server or snapshots. To try the timer, also point `HOME` at an empty directory: its pidfile, log and opt-out marker live under `$HOME`, so without that `tmux-agent-panes-daemon` acts on your real timer.
-- **Run shellcheck** the way the workflow does: `shellcheck -e SC2016 bin/tmux-agent-panes bin/tmux-agent-panes-daemon test/helpers.bash test/setup_suite.bash test/stubs/claude test/stubs/codex test/run-in-docker test/manual-check`.
+- **Run shellcheck** the way the workflow does: `shellcheck -e SC2016 bin/tmux-agent-panes bin/tmux-agent-panes-daemon scripts/session-start test/helpers.bash test/setup_suite.bash test/stubs/claude test/stubs/codex test/run-in-docker test/manual-check`.
 - **Keep the scripts working under bash 3.2,** the version macOS ships. That rules out `mapfile`, and an array expanded under `set -u` needs a guard for the empty case.
 - **Keep Linux and macOS both working.** Code that reads `/proc` goes behind the existing shims, which have a branch for each platform.
+- **To try a change to the Claude Code plugin,** start Claude Code with `claude --plugin-dir .` from your clone. It loads the plugin from the clone for that session only, without installing it. Start it outside tmux, or with the opt-out marker `~/.claude/no-tmux-claude-panes` present: inside tmux, the clone's hook saves your own tmux server to your own snapshots, and replaces your running timer with one from the clone. `claude plugin validate --strict .` checks the manifests and `hooks/hooks.json`.
 
 ## Releasing
 
 Releases are cut by maintainers, from `main`:
 
-1. In a pull request, set `VERSION` near the top of `bin/tmux-agent-panes` to the new version, following [semantic versioning](https://semver.org). Merge it.
-2. Tag the merged commit and push the tag. `-s` signs the tag, so use `-a` instead if you don't sign.
+1. In a pull request, set `VERSION` near the top of `bin/tmux-agent-panes` and `version` in `.claude-plugin/plugin.json` to the new version, following [semantic versioning](https://semver.org), and set `ref` in `.claude-plugin/marketplace.json` to the new tag, such as `v0.2.0`. A test fails while the three differ. Merge it.
+2. Tag the merged commit and push the tag right away. Claude Code reads the marketplace from `main` and installs the plugin from the tag it names, so until the tag exists, installing or updating the plugin fails. `-s` signs the tag, so use `-a` instead if you don't sign.
 
    ```bash
    git fetch origin
@@ -25,9 +26,9 @@ Releases are cut by maintainers, from `main`:
    git push origin v0.2.0
    ```
 
-3. The release workflow checks that `tmux-agent-panes --version` reports the tag's version and that the commit is on `main`. It then runs the test suite and publishes a GitHub release. The release has notes generated from the merged pull requests, a `.tar.gz` archive, and the archive's SHA-256 checksum.
+3. The release workflow checks that `tmux-agent-panes --version` and the plugin manifest report the tag's version, that the marketplace installs the plugin from the tag unless the tag is a pre-release, and that the commit is on `main`. It then runs the test suite and publishes a GitHub release. The release has notes generated from the merged pull requests, a `.tar.gz` archive, and the archive's SHA-256 checksum.
 
-A tag with a hyphen, such as `v0.2.0-rc.1`, is published as a pre-release. If the workflow refuses a tag, delete it on GitHub with `git push origin :refs/tags/v0.2.0` and locally with `git tag -d v0.2.0`, fix the cause, and tag again.
+A tag with a hyphen, such as `v0.2.0-rc.1`, is published as a pre-release. For a pre-release, leave `ref` in `.claude-plugin/marketplace.json` at the last full release, because every installed plugin follows that `ref`. A pre-release can be tried from a clone. If the workflow refuses a tag, delete it on GitHub with `git push origin :refs/tags/v0.2.0` and locally with `git tag -d v0.2.0`, fix the cause, and tag again.
 
 ## AI-assisted contributions
 

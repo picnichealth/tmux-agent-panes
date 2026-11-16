@@ -19,18 +19,41 @@ tmux-agent-panes doctor              # check that snapshotting is working
 
 ## Install
 
-Clone this repository and put its `bin/` on your `PATH`:
+Snapshots stay current in two ways: a save hook when a session starts, and a timer that notices panes you close. For Claude Code, the plugin sets up both.
+
+### Install the Claude Code plugin
+
+In Claude Code, add this repository as a plugin marketplace, then install the plugin from it:
+
+```
+/plugin marketplace add picnichealth/tmux-agent-panes
+/plugin install tmux-agent-panes@picnicai
+```
+
+On Claude Code 2.1.275 or later, `/plugin install tmux-agent-panes --marketplace picnichealth/tmux-agent-panes` does both in one step. Run `/reload-plugins`, or start a new session, to load it.
+
+The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the hook runs `save` in the background, and starts the timer if it isn't running. A timer that runs from another copy of the tool, such as an earlier version of the plugin or a clone, is replaced with one that runs from the plugin. The hook returns at once and never fails a session start, so a broken save has no symptom, which is what `doctor` is for.
+
+**Updates follow releases.** The marketplace installs the plugin from the latest full release's tag, not from `main`, so unreleased changes and pre-releases never reach an installed plugin. Claude Code fetches a new copy of the plugin only when the version in its manifest changes, and each release changes both the tag and the version. Claude Code doesn't update plugins from this marketplace on its own unless you turn on auto-update for it under `/plugin` > **Marketplaces**. To update by hand, run `claude plugin marketplace update picnicai`, then `claude plugin update tmux-agent-panes@picnicai`, and restart your sessions. The next session start replaces the timer with one from the new version.
+
+**Don't also install the hook below in your settings.** Each would save on every session start. `doctor` warns when both are installed.
+
+**To uninstall,** run `/plugin uninstall tmux-agent-panes@picnicai`, then stop the timer, which keeps running from the plugin's copy: `kill "$(cat ~/.local/share/tmux-claude-panes/daemon.pid)"`, or `tmux-agent-panes-daemon stop` with a clone on your `PATH`.
+
+### Put the command on your PATH
+
+The plugin doesn't put `tmux-agent-panes` on your shell's `PATH`. Claude Code adds the plugin's `bin/` only to the commands Claude itself runs. To run `restore`, `list` and `doctor` from a shell, as after a reboot, clone this repository and put its `bin/` on your `PATH`:
 
 ```bash
 git clone https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
 export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell profile
 ```
 
-Snapshots then stay current in two ways: a save hook when a session starts, and a timer that notices panes you close.
+The clone and the plugin can be different versions. Update the clone with `git pull`.
 
-### Save when a Claude Code session starts
+### Save when a Claude Code session starts, without the plugin
 
-Add a `SessionStart` hook to `~/.claude/settings.json`, using the full path to your clone:
+Instead of the plugin, you can add a `SessionStart` hook to `~/.claude/settings.json` yourself, using the full path to your clone:
 
 ```json
 {
@@ -83,13 +106,13 @@ Codex runs hooks in its shared background server, not in your pane, so a hook se
 
 ### Start the timer
 
-A session-start hook can't see a pane go away, so on its own it would leave a closed pane in the snapshot until another session started. `bin/tmux-agent-panes-daemon` re-saves the whole tmux state every 5 minutes:
+A session-start hook can't see a pane go away, so on its own it would leave a closed pane in the snapshot until another session started. `bin/tmux-agent-panes-daemon` re-saves the whole tmux state every 5 minutes. The Claude Code plugin starts it. Without the plugin, start it yourself:
 
 ```bash
 tmux-agent-panes-daemon start      # also: stop, status, restart
 ```
 
-Start it from wherever your machine runs things at login, such as a shell profile. One instance runs at a time, guarded by a pidfile at `~/.local/share/tmux-claude-panes/daemon.pid`, and it logs to `daemon.log` beside it. Set `TMUX_CLAUDE_PANES_SYNC_INTERVAL` to change the interval, in whole seconds.
+Start it from wherever your machine runs things at login, such as a shell profile. With the plugin installed too, the next session start replaces a timer started from your clone with one that runs from the plugin. One instance runs at a time, guarded by a pidfile at `~/.local/share/tmux-claude-panes/daemon.pid`, and it logs to `daemon.log` beside it. Set `TMUX_CLAUDE_PANES_SYNC_INTERVAL` to change the interval, in whole seconds.
 
 **The timer has to run in the same container as the tmux server.** It reaches tmux through a socket under `/tmp`. A Kubernetes pod gives each container its own `/tmp` while sharing the home volume and the PID namespace, so a daemon started in a sidecar looks alive to `ps` but can never see the server. `start` replaces a daemon it finds in another container, and `status` and `doctor` report the mismatch.
 
@@ -97,7 +120,7 @@ It's a timer rather than a tmux `window-layout-changed` hook, although a hook wo
 
 ### Turn it off
 
-`touch ~/.claude/no-tmux-claude-panes`. The hooks above and the timer all check for that file first.
+`touch ~/.claude/no-tmux-claude-panes`. The plugin's hook, the hooks above and the timer all check for that file first.
 
 ## How it works
 
@@ -139,7 +162,7 @@ One case the rule doesn't reach: a session cleared after it moved starts a fresh
 
 ## When something looks wrong
 
-Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has no symptom until a restore comes back empty. `doctor` reports whether the hooks are installed, whether the timer is running where it can reach tmux, whether every live agent session appears in the snapshot, how many generations have accumulated, whether a dead save left a lock behind, and whether a different copy of the script earlier on your `PATH` is what your shell runs.
+Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has no symptom until a restore comes back empty. `doctor` reports whether the plugin or the hooks are installed, whether the timer is running where it can reach tmux, whether every live agent session appears in the snapshot, how many generations have accumulated, whether a dead save left a lock behind, and whether a different copy of the script earlier on your `PATH` is what your shell runs.
 
 Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they record session ids, directories and conversation titles. They are machine-local on purpose: a session id only resolves against that machine's transcripts.
 
@@ -171,10 +194,11 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time 
 - that a `/fork` pane runs `claude attach <job>`, with the job on its command line, and that `claude attach <job>` reattaches to a background session that is still running
 - what Claude Code puts in front of a pane title: ✳, or a braille spinner frame while it works
 - what a fresh, never-prompted session leaves on disk
+- for the plugin, Claude Code's install record in `~/.claude/plugins/installed_plugins.json`, how `enabledPlugins` in user, project and local settings combine, that an update moves the plugin to a new directory and deletes the old one later, that a marketplace's `url` source with a `ref` installs the plugin from that tag, that Claude Code runs the plugin's hook with `CLAUDE_PLUGIN_ROOT` and the pane's `TMUX` set, and that the processes the hook leaves in the background keep running after it exits
 
 `doctor` reporting that a live session appears in no snapshot, or that a live Codex pane or a pane attached to a background session has no session id, is the usual sign that one of these changed.
 
-**After you upgrade either CLI, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check.
+**After you upgrade either CLI, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check. The check sets `TMUX_CLAUDE_PANES_NO_TIMER` in its server, so the Claude Code plugin's hook, if you installed it, saves to the check's snapshots and leaves your timer alone.
 
 Two tests also need an unprivileged mount namespace (`unshare -r --mount`), and skip themselves where it isn't allowed. One more is Linux-only, because its check reads `/proc`.
 

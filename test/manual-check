@@ -13,7 +13,8 @@
 # HOME is left alone, because the CLIs keep their logins under it. The sessions
 # it starts are therefore real ones: each costs one short exchange with the
 # model, and they show up in `claude --resume` and `codex resume` like any other.
-# The timer is not exercised.
+# The timer is not exercised, and the Claude Code plugin's hook, if you
+# installed it, is told to leave your timer alone.
 set -euo pipefail
 
 for arg in "$@"; do
@@ -60,6 +61,11 @@ if tx list-sessions >/dev/null 2>&1; then die "a tmux server named $sock is alre
 work="$(mktemp -d "${TMPDIR:-/tmp}/tap-manual.XXXXXX")"
 export TMUX_CLAUDE_PANES_SOCKET="$sock"
 export TMUX_CLAUDE_PANES_DIR="$work/snapshots"
+# The plugin's SessionStart hook, if you installed it, would otherwise start or
+# replace your timer from a session in this server, with this server's
+# settings, and that timer would keep running after this script deletes the
+# server.
+export TMUX_CLAUDE_PANES_NO_TIMER=1
 mkdir "$TMUX_CLAUDE_PANES_DIR"
 printf '%s\n' 'set -g default-shell /bin/bash' 'set -g default-command "bash --norc --noprofile"' \
   > "$work/tmux.conf"
@@ -88,9 +94,9 @@ trap 'exit 130' INT TERM
 start_server() {
   tx -f "$work/tmux.conf" new-session -d -s tap-holder
   local var
-  for var in TMUX_CLAUDE_PANES_SOCKET TMUX_CLAUDE_PANES_DIR; do
+  for var in TMUX_CLAUDE_PANES_SOCKET TMUX_CLAUDE_PANES_DIR TMUX_CLAUDE_PANES_NO_TIMER; do
     [ "$(tx show-environment -g "$var" 2>/dev/null)" = "$var=${!var}" ] \
-      || die "the test server's environment lacks $var, so a real session could save to your own snapshot"
+      || die "the test server's environment lacks $var, so a real session could save to your own snapshot or replace your timer"
   done
 }
 

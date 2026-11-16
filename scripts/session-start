@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+#
+# session-start — the Claude Code plugin's SessionStart hook.
+#
+#   scripts/session-start
+#
+# In a tmux pane, it snapshots the tmux state and makes sure the timer is
+# running from this copy of the plugin. Outside tmux, or with the opt-out
+# marker ~/.claude/no-tmux-claude-panes present, it does nothing.
+#
+# Both steps run in the background, detached from the hook's input and output,
+# and the hook exits 0 at once. A save can wait on another save's lock, and
+# replacing the timer can take several seconds, so neither may hold up a
+# session start or fail it. `tmux-agent-panes doctor` reports a broken save.
+#
+# The plugin's version directory changes with every update, and the old one is
+# deleted some days later. A timer started from the old directory would then
+# run a tool that no longer exists, so a timer running from any other copy is
+# replaced with this one.
+#
+# The save is limited to 60 seconds where `timeout` or `gtimeout` is installed,
+# as the timer limits its own saves, so a save that hangs doesn't stay behind.
+#
+# With TMUX_CLAUDE_PANES_NO_TIMER set to anything but an empty string, the hook
+# saves but leaves the timer alone. test/manual-check sets it in its own tmux
+# server, because the sessions there run with your real HOME, and a timer
+# started from one of them would replace yours with one that watches the
+# check's server, which the check then deletes.
+
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help)
+      sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+  esac
+done
+
+[ -n "${TMUX:-}" ] || exit 0
+[ ! -e "$HOME/.claude/no-tmux-claude-panes" ] || exit 0
+
+root="${CLAUDE_PLUGIN_ROOT:-}"
+[ -n "$root" ] || root="$(cd "$(dirname "$0")/.." && pwd)"
+tool="$root/bin/tmux-agent-panes"
+daemon="$root/bin/tmux-agent-panes-daemon"
+# The timer outlives the session, and keeps the directory it was started in.
+# A session often runs in a git worktree that is deleted later, and every
+# shell and python3 the timer starts would then fail to read its directory.
+cd "$HOME" 2>/dev/null || cd / || exit 0
+
+# The script path of the running timer, or nothing. The timer runs as
+# `bash <script> _run`, so the path is what lies between those two words,
+# which keeps a path with spaces whole.
+running_timer_script() {
+  local pidfile="$HOME/.local/share/tmux-claude-panes/daemon.pid" pid args
+  pid="$(cat "$pidfile" 2>/dev/null)" || return 0
+  case "$pid" in '' | *[!0-9]*) return 0 ;; esac
+  args="$(ps -ww -p "$pid" -o args= 2>/dev/null)" || return 0
+  case "$args" in
+    *' _run') args="${args% _run}" ;;
+    *) return 0 ;;
+  esac
+  args="${args#*bash }"
+  printf '%s' "$args"
+}
+
+# Start the timer when none is running. Replace it when it runs from another
+# copy, including one whose directory is already gone. A timer whose script
+# can't be read from `ps` is left to `start`, which leaves a running timer
+# alone, because replacing it on a guess could stop a timer that is working.
+ensure_timer() {
+  local running
+  running="$(running_timer_script)"
+  if [ -n "$running" ] && ! [ "$running" -ef "$daemon" ]; then
+    "$daemon" restart
+  else
+    "$daemon" start
+  fi
+}
+
+timeout_bin=""
+for c in timeout gtimeout; do
+  if command -v "$c" >/dev/null 2>&1; then timeout_bin="$c"; break; fi
+done
+save() {
+  if [ -n "$timeout_bin" ]; then
+    "$timeout_bin" 60 "$tool" save
+  else
+    "$tool" save
+  fi
+}
+
+( save & ) </dev/null >/dev/null 2>&1
+[ -n "${TMUX_CLAUDE_PANES_NO_TIMER:-}" ] || ( ensure_timer & ) </dev/null >/dev/null 2>&1
+exit 0

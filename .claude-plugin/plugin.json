@@ -1,0 +1,13 @@
+{
+  "name": "tmux-agent-panes",
+  "version": "0.1.0",
+  "description": "Snapshot every Claude Code and Codex pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.",
+  "author": {
+    "name": "PicnicAI",
+    "url": "https://picnic.ai"
+  },
+  "homepage": "https://github.com/picnichealth/tmux-agent-panes",
+  "repository": "https://github.com/picnichealth/tmux-agent-panes",
+  "license": "MIT",
+  "keywords": ["tmux", "sessions", "restore"]
+}

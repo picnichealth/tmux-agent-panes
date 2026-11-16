@@ -10,9 +10,12 @@ permissions:
   contents: read
 
 jobs:
-  # A release has to be a commit on main whose script reports the tag's
-  # version. Otherwise `tmux-agent-panes --version` would disagree with the
-  # release it came from, or the release would hold code that was never merged.
+  # A release has to be a commit on main whose script and plugin manifest both
+  # report the tag's version, and whose marketplace installs the plugin from
+  # the tag, unless the tag is a pre-release. Otherwise `tmux-agent-panes --version` or the version Claude Code
+  # installs would disagree with the release it came from, the marketplace
+  # would keep serving the previous release, or the release would hold code
+  # that was never merged.
   check:
     runs-on: ubuntu-latest
     steps:
@@ -20,7 +23,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check the tag against the script and main
+      - name: Check the tag against the script, the plugin manifest, the marketplace and main
         run: |
           tag="$GITHUB_REF_NAME"
           reported="$(bin/tmux-agent-panes --version)"
@@ -28,6 +31,22 @@ jobs:
             echo "::error::tag $tag, but bin/tmux-agent-panes --version reports: $reported"
             exit 1
           fi
+          manifest="$(python3 -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')"
+          if [ "$manifest" != "${tag#v}" ]; then
+            echo "::error::tag $tag, but .claude-plugin/plugin.json has version $manifest"
+            exit 1
+          fi
+          # A pre-release leaves the marketplace on the last full release.
+          ref="$(python3 -c 'import json; print(json.load(open(".claude-plugin/marketplace.json"))["plugins"][0]["source"]["ref"])')"
+          case "$tag" in
+            *-*) ;;
+            *)
+              if [ "$ref" != "$tag" ]; then
+                echo "::error::tag $tag, but .claude-plugin/marketplace.json installs the plugin from $ref"
+                exit 1
+              fi
+              ;;
+          esac
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::tag $tag points at $GITHUB_SHA, which is not on main"
             exit 1
