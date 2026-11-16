@@ -321,3 +321,46 @@ PY
   run tap doctor
   assert_contains "$output" "WARN  Claude Code plugin enabled in ~/.claude/settings.json but not installed"
 }
+
+# A hand-off on PATH: a small script, marked as one, that runs an installed
+# release. Its content differs from this copy by design.
+handoff_on_path() {
+  mkdir -p "$HOME/pathbin"
+  printf '#!/usr/bin/env bash\n# tmux-agent-panes-handoff: runs the installed release\n%s\n' "$1" \
+    > "$HOME/pathbin/tmux-agent-panes"
+  chmod +x "$HOME/pathbin/tmux-agent-panes"
+}
+
+@test "doctor accepts a hand-off on PATH that runs this version" {
+  handoff_on_path "exec \"$TOOL\" \"\$@\""
+  PATH="$HOME/pathbin:$PATH" run tap doctor
+  assert_contains "$output" "hand-off at $HOME/pathbin/tmux-agent-panes, which runs this version"
+  refute_contains "$output" "DIFFERENT content"
+}
+
+@test "doctor warns about a hand-off on PATH that runs another version" {
+  handoff_on_path 'echo "tmux-agent-panes 9.9.9"'
+  PATH="$HOME/pathbin:$PATH" run tap doctor
+  assert_contains "$output" "runs tmux-agent-panes 9.9.9, not"
+}
+
+@test "doctor finds the marker in a hand-off whose first lines are long" {
+  # Enough text after the marker that head is still writing when grep finds it.
+  local pad lines="" i
+  pad="$(printf '%20000s' '' | tr ' ' '#')"
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do lines="$lines$pad"$'\n'; done
+  handoff_on_path "${lines}exec \"$TOOL\" \"\$@\""
+  PATH="$HOME/pathbin:$PATH" run tap doctor
+  assert_contains "$output" "which runs this version"
+  refute_contains "$output" "DIFFERENT content"
+}
+
+@test "doctor doesn't run an unmarked copy on PATH, and warns that it differs" {
+  mkdir -p "$HOME/pathbin"
+  printf '#!/usr/bin/env bash\ntouch "%s/ran"\necho "tmux-agent-panes 0.0.0"\n' "$HOME" \
+    > "$HOME/pathbin/tmux-agent-panes"
+  chmod +x "$HOME/pathbin/tmux-agent-panes"
+  PATH="$HOME/pathbin:$PATH" run tap doctor
+  assert_contains "$output" "DIFFERENT content"
+  [ ! -e "$HOME/ran" ]
+}

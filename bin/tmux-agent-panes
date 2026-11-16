@@ -2296,6 +2296,26 @@ cmd_doctor() {
     say_ok "PATH resolves tmux-agent-panes to this same script"
   elif cmp -s "$onpath" "$self" 2>/dev/null; then
     say_info "PATH resolves tmux-agent-panes to an identical copy at $onpath"
+  # Not `grep -q`: stopping at the match closes the pipe while `head` may still
+  # be writing, and under pipefail its SIGPIPE would fail a marked hand-off.
+  elif head -n 20 "$onpath" 2>/dev/null | grep '^# tmux-agent-panes-handoff' >/dev/null; then
+    # A small script that runs an installed release, such as one a team keeps
+    # on PATH while it switches to releases. Its content differs by design, so
+    # what matters is the version it runs. The marker decides whether doctor
+    # runs that script at all: a copy without it is never run.
+    local theirs tbin
+    tbin="$(command -v timeout || command -v gtimeout || true)"
+    if [ -n "$tbin" ]; then
+      theirs="$("$tbin" 10 "$onpath" --version 2>/dev/null || true)"
+    else
+      theirs="$("$onpath" --version 2>/dev/null || true)"
+    fi
+    if [ "$theirs" = "tmux-agent-panes $VERSION" ]; then
+      say_ok "PATH resolves tmux-agent-panes to a hand-off at $onpath, which runs this version ($VERSION)"
+    else
+      say_warn "PATH resolves tmux-agent-panes to a hand-off at $onpath that runs ${theirs:-a copy that reported no version}, not $VERSION"
+      say_info "  that one, not this, is what your shell runs"
+    fi
   else
     say_warn "PATH resolves tmux-agent-panes to a copy with DIFFERENT content: $onpath"
     say_info "  that one, not this, is what your shell runs"
