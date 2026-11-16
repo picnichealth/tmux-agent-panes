@@ -1147,7 +1147,12 @@ acquire_restore_lock() {
         fi ;;
     esac
     # Abandoned. Claimed by renaming, as the snapshot lock is, so two
-    # restores that both find it abandoned can't both take it.
+    # restores that both find it abandoned can't both remove it. As with the
+    # snapshot lock, that doesn't close every race: if another restore takes
+    # the lock over between this one reading the dead owner and renaming,
+    # this rename moves that restore's new lock, and both run. That needs a
+    # restore killed while it held the lock, which the EXIT trap rules out
+    # for any other exit, and then two restores within milliseconds.
     mv "$lock" "$lock.stale.$$" 2>/dev/null && rm -rf "$lock.stale.$$" 2>/dev/null
     if ! mkdir "$lock" 2>/dev/null; then
       echo "another restore is starting ($lock)" >&2
