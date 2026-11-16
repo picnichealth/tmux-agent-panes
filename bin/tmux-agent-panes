@@ -1133,6 +1133,12 @@ acquire_restore_lock() {
   local lock="$SNAP_DIR/$1.restore.lock" owner age
   mkdir -p "$SNAP_DIR"
   if ! make_lock_dir "$lock"; then
+    # No directory there means the lock couldn't be made at all, not that
+    # another restore holds it.
+    if [ ! -d "$lock" ]; then
+      echo "can't create the restore lock ($lock)" >&2
+      return 1
+    fi
     owner="$(cat "$lock/owner" 2>/dev/null || true)"
     case "$owner" in
       '' | *[!0-9]*)

@@ -105,6 +105,21 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ ! -e "$(SNAPSHOT_DIR)/state.restore.lock" ]
 }
 
+@test "restore says so when it can't create its lock" {
+  save_pair
+  tx kill-server
+  # A regular file where the lock directory goes: no lock exists, and none can
+  # be made, so no other restore is involved.
+  : > "$(SNAPSHOT_DIR)/state.restore.lock"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "can't create the restore lock"
+  refute_contains "$output" "another restore"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
 @test "restore refuses a lock that has no owner yet" {
   save_pair
   tx kill-server
