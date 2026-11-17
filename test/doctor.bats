@@ -23,7 +23,7 @@ teardown() { tmux -L tap-other kill-server >/dev/null 2>&1 || true; cleanup; }
 }
 
 @test "doctor reports a running timer" {
-  TMUX_CLAUDE_PANES_SYNC_INTERVAL=5 "$DAEMON" start >/dev/null
+  TMUX_AGENT_PANES_SYNC_INTERVAL=5 "$DAEMON" start >/dev/null
   run tap doctor
   assert_contains "$output" "timer running"
 }
@@ -310,7 +310,7 @@ PY
   old="$BATS_TEST_TMPDIR/old copy"
   mkdir -p "$old"
   cp -R "$REPO/bin" "$old/"
-  TMUX_CLAUDE_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   rm -rf "$old"
   run tap doctor
   assert_contains "$output" "which no longer exists — every save it starts fails"

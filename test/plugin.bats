@@ -11,7 +11,7 @@ setup() {
   # The hook does nothing outside tmux. Inside the test, TMUX names the test's
   # own server, so anything that follows it reaches that server and no other.
   TEST_TMUX="$(tx display-message -p '#{socket_path}'),0,0"
-  export TMUX_CLAUDE_PANES_SYNC_INTERVAL=300
+  export TMUX_AGENT_PANES_SYNC_INTERVAL=300
 }
 
 teardown() {
@@ -45,7 +45,7 @@ run_hook() {
 
 # The script path of the running timer, from its process arguments.
 timer_script() {
-  local pid; pid="$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid" 2>/dev/null)" || return 1
+  local pid; pid="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid" 2>/dev/null)" || return 1
   ps -ww -p "$pid" -o args= 2>/dev/null
 }
 timer_runs_from() { case "$(timer_script)" in *"$1/bin/tmux-agent-panes-daemon _run") return 0 ;; esac; return 1; }
@@ -103,19 +103,19 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   [ -z "$HOOK_OUT" ]
   sleep 2
   [ ! -e "$(snapshot)" ]
-  [ ! -e "$HOME/.local/share/tmux-claude-panes/daemon.pid" ]
+  [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
 }
 
 @test "the hook does nothing with the opt-out marker" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window one "$a"
-  touch "$HOME/.claude/no-tmux-claude-panes"
+  touch "$HOME/.claude/no-tmux-agent-panes"
   run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
   [ "$HOOK_STATUS" -eq 0 ]
   [ -z "$HOOK_OUT" ]
   sleep 2
   [ ! -e "$(snapshot)" ]
-  [ ! -e "$HOME/.local/share/tmux-claude-panes/daemon.pid" ]
+  [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
 }
 
 @test "the hook saves and starts the timer, from its own directory when CLAUDE_PLUGIN_ROOT is unset" {
@@ -128,28 +128,28 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   wait_until 15 timer_runs_from "$REPO"
 }
 
-@test "the hook saves but starts no timer with TMUX_CLAUDE_PANES_NO_TIMER set" {
+@test "the hook saves but starts no timer with TMUX_AGENT_PANES_NO_TIMER set" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window one "$a"
-  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_CLAUDE_PANES_NO_TIMER=1
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_AGENT_PANES_NO_TIMER=1
   [ "$HOOK_STATUS" -eq 0 ]
   [ -z "$HOOK_OUT" ]
   wait_until 20 grep -q "$a" "$(snapshot)"
   wait_until 20 no_hook_children
-  [ ! -e "$HOME/.local/share/tmux-claude-panes/daemon.pid" ]
+  [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
   [ -z "$(test_timer_pids)" ]
 }
 
-@test "the hook leaves a timer from another copy running with TMUX_CLAUDE_PANES_NO_TIMER set" {
+@test "the hook leaves a timer from another copy running with TMUX_AGENT_PANES_NO_TIMER set" {
   old="$BATS_TEST_TMPDIR/old version"
   copy_plugin "$old"
   "$old/bin/tmux-agent-panes-daemon" start >/dev/null
-  before="$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid")"
-  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_CLAUDE_PANES_NO_TIMER=1
+  before="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_AGENT_PANES_NO_TIMER=1
   [ "$HOOK_STATUS" -eq 0 ]
   wait_until 20 no_hook_children
   sleep 2
-  [ "$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid")" = "$before" ]
+  [ "$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")" = "$before" ]
   timer_runs_from "$old"
 }
 
@@ -162,7 +162,7 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   chmod +x "$bin/timeout"
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window one "$a"
-  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_CLAUDE_PANES_NO_TIMER=1 PATH="$bin:$PATH"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_AGENT_PANES_NO_TIMER=1 PATH="$bin:$PATH"
   [ "$HOOK_STATUS" -eq 0 ]
   wait_until 20 grep -q "$a" "$(snapshot)"
   grep -qx "60 $REPO/bin/tmux-agent-panes save" "$BATS_TEST_TMPDIR/timeout.log"
@@ -199,10 +199,10 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
 
 @test "the hook leaves a timer from its own directory running" {
   "$DAEMON" start >/dev/null
-  before="$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid")"
+  before="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
   run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
   wait_until 20 no_hook_children
-  [ "$(cat "$HOME/.local/share/tmux-claude-panes/daemon.pid")" = "$before" ]
+  [ "$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")" = "$before" ]
   [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
 }
 
@@ -231,21 +231,6 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
 }
 
-@test "the hook replaces a timer started under the project's earlier name" {
-  old="$HOME/.stub/sleepers/old/tmux-claude-panes-daemon.sh"
-  mkdir -p "$(dirname "$old")" "$HOME/.local/share/tmux-claude-panes"
-  printf 'while :; do sleep 1; done\n' > "$old"
-  bash "$old" _run >/dev/null 2>&1 3>&- &
-  oldpid=$!
-  echo "$oldpid" > "$HOME/.local/share/tmux-claude-panes/daemon.pid"
-
-  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
-  wait_until 20 timer_runs_from "$REPO"
-  wait_until 20 no_hook_children
-  wait_until 5 bash -c "! kill -0 $oldpid 2>/dev/null || ps -p $oldpid -o stat= | grep -q Z"
-  [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
-}
-
 @test "session-start --help prints usage and does nothing" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window one "$a"
@@ -261,13 +246,13 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   claude_window one "$a"
   mkdir "$BATS_TEST_TMPDIR/worktree"
   ( cd "$BATS_TEST_TMPDIR/worktree" &&
-    TMUX="$TEST_TMUX" TMUX_CLAUDE_PANES_SYNC_INTERVAL=1 CLAUDE_PLUGIN_ROOT="$REPO" "$HOOK" 3>&- )
+    TMUX="$TEST_TMUX" TMUX_AGENT_PANES_SYNC_INTERVAL=1 CLAUDE_PLUGIN_ROOT="$REPO" "$HOOK" 3>&- )
   wait_until 15 timer_runs_from "$REPO"
   rm -rf "$BATS_TEST_TMPDIR/worktree"
-  : > "$HOME/.local/share/tmux-claude-panes/daemon.log"
-  wait_until 15 grep -q "saved\|unchanged\|no change" "$HOME/.local/share/tmux-claude-panes/daemon.log" || true
+  : > "$HOME/.local/state/tmux-agent-panes/daemon.log"
+  wait_until 15 grep -q "saved\|unchanged\|no change" "$HOME/.local/state/tmux-agent-panes/daemon.log" || true
   sleep 2
-  run cat "$HOME/.local/share/tmux-claude-panes/daemon.log"
+  run cat "$HOME/.local/state/tmux-agent-panes/daemon.log"
   refute_contains "$output" "getcwd"
   refute_contains "$output" "shell-init"
   refute_contains "$output" "failed"

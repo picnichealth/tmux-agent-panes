@@ -23,16 +23,19 @@ isolate() {
   # Every one of the tool's own settings, matched by prefix, so neither a
   # developer's settings nor one added to the tool later changes what a test sees.
   local var
-  for var in $(compgen -v | grep -E '^TMUX_(CLAUDE|CODEX)_'); do unset "$var"; done
+  for var in $(compgen -v | grep -E '^TMUX_AGENT_PANES_'); do unset "$var"; done
   # The plugin hook's root, and where doctor finds Claude Code's plugin record.
   unset CODEX_HOME CLAUDE_CONFIG_DIR CLAUDE_PLUGIN_ROOT CLAUDE_CODE_PLUGIN_CACHE_DIR
   export HOME="$BATS_TEST_TMPDIR/home"
   export XDG_CONFIG_HOME="$HOME/.config"
+  # The timer's pidfile and log live under XDG_STATE_HOME, so it is set inside
+  # the test's HOME rather than left to whatever the developer has.
+  export XDG_STATE_HOME="$HOME/.local/state"
   # A short path of its own: a unix socket path is limited to about 100
   # characters, and BATS_TEST_TMPDIR on macOS is long.
   TMUX_TMPDIR="$(mktemp -d /tmp/tapt.XXXXXX)"
   export TMUX_TMPDIR
-  export TMUX_CLAUDE_PANES_SOCKET="$SOCK"
+  export TMUX_AGENT_PANES_SOCKET="$SOCK"
   export SHELL=/bin/bash
   export TAP_TEST=1
   export PATH="$REPO/test/stubs:$PATH"
@@ -385,7 +388,7 @@ codex_client_pane() {
   tx select-pane -t "work:$1" -T "$2"
 }
 
-daemon_log() { cat "$HOME/.local/share/tmux-claude-panes/daemon.log" 2>/dev/null; }
+daemon_log() { cat "$HOME/.local/state/tmux-agent-panes/daemon.log" 2>/dev/null; }
 
 # Whether this machine lets an unprivileged user make a mount namespace.
 can_unshare() {
@@ -396,10 +399,10 @@ can_unshare() {
 # Start a stand-in for a timer running in another container: a process whose
 # arguments match the timer's, in a mount namespace of its own. Sets STANDIN.
 start_standin_timer() {
-  mkdir -p "$HOME/.local/share/tmux-claude-panes"
+  mkdir -p "$HOME/.local/state/tmux-agent-panes"
   unshare -r --mount --propagation unchanged \
     bash -c 'exec -a "bash /elsewhere/tmux-agent-panes-daemon _run" sleep 600' &
   STANDIN=$!
-  echo "$STANDIN" > "$HOME/.local/share/tmux-claude-panes/daemon.pid"
+  echo "$STANDIN" > "$HOME/.local/state/tmux-agent-panes/daemon.pid"
   wait_until 5 bash -c "ps -p $STANDIN -o args= | grep -q 'tmux-agent-panes-daemon _run'"
 }

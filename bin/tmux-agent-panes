@@ -62,7 +62,7 @@
 # lives outside the directory this tool reads, so a restore could only relaunch
 # it as an ordinary claude, in the directory the isolated work was happening in.
 #
-# TMUX_CLAUDE_PANES_SOCKET picks the tmux server to talk to (`tmux -L <name>`).
+# TMUX_AGENT_PANES_SOCKET picks the tmux server to talk to (`tmux -L <name>`).
 # Unset means the default server, which is what everyday use wants; a test run
 # sets it so it cannot reach yours.
 #
@@ -132,22 +132,22 @@ set -euo pipefail
 
 # The release workflow refuses a tag that doesn't match this, so a release
 # always reports the version it was tagged as. CONTRIBUTING.md has the steps.
-VERSION="0.1.0"
+VERSION="0.2.0"
 # The snapshot format this copy writes and the newest one it reads. cmd_save,
 # where a snapshot is written, has the rules for changing it.
 SNAPSHOT_VERSION=1
 
-SNAP_DIR="${TMUX_CLAUDE_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
+SNAP_DIR="${TMUX_AGENT_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
 # Overridable so the resolution logic can be exercised against a fixture
 # directory without writing into the live registry.
-REGISTRY_DIR="${TMUX_CLAUDE_SESSIONS_DIR:-$HOME/.claude/sessions}"
+REGISTRY_DIR="${TMUX_AGENT_PANES_CLAUDE_SESSIONS_DIR:-$HOME/.claude/sessions}"
 # Same reason, for the transcripts that decide whether a session is active.
-PROJECTS_DIR="${TMUX_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
+PROJECTS_DIR="${TMUX_AGENT_PANES_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
 # Where Codex writes its rollout transcripts, which are to a codex pane what the
 # registry and the transcript together are to a claude one. Overridable for the
 # same reason as the two above: so the resolution logic can be exercised against
 # fixtures without reading anybody's real sessions.
-CODEX_SESSIONS_DIR="${TMUX_CODEX_SESSIONS_DIR:-${CODEX_HOME:-$HOME/.codex}/sessions}"
+CODEX_SESSIONS_DIR="${TMUX_AGENT_PANES_CODEX_SESSIONS_DIR:-${CODEX_HOME:-$HOME/.codex}/sessions}"
 # Which tmux server to talk to. Empty means the default one, which is what
 # everyday use wants. Set it to a name and every tmux call below goes to that
 # socket instead, which is how a test run gets a
@@ -155,7 +155,7 @@ CODEX_SESSIONS_DIR="${TMUX_CODEX_SESSIONS_DIR:-${CODEX_HOME:-$HOME/.codex}/sessi
 # all: a bare tmux call reaches the server named in $TMUX when it runs inside a
 # pane, and the default one otherwise, so any step run outside tmux — the
 # restore-after-a-dead-server step, above all — lands on the engineer's own.
-TMUX_SOCKET="${TMUX_CLAUDE_PANES_SOCKET:-}"
+TMUX_SOCKET="${TMUX_AGENT_PANES_SOCKET:-}"
 UUID_RE='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 UNAME="$(uname -s)"
 # The first message `restore --continue-busy` sends a session saved as busy. A
@@ -175,7 +175,7 @@ die() { echo "tmux-agent-panes: $*" >&2; exit 1; }
 # and every tmux call then goes to the default server — the engineer's real
 # one, where a test run would create sessions and fire saves. A
 # differently-named wrapper cannot shadow anything,
-# and it resolves the socket from TMUX_CLAUDE_PANES_SOCKET rather than leaving
+# and it resolves the socket from TMUX_AGENT_PANES_SOCKET rather than leaving
 # isolation to whoever is calling.
 #
 # Bounding a save's runtime belongs at the call site that needs it — the
@@ -227,14 +227,14 @@ PY_BIN="$(python3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
 # and the layout change from each split — land after restore has returned.
 # Saves are skipped for that window meanwhile, because a half-rebuilt window is
 # not a truthful snapshot of anything.
-RESTORE_SETTLE_MINUTES="${TMUX_CLAUDE_RESTORE_SETTLE_MINUTES:-2}"
+RESTORE_SETTLE_MINUTES="${TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES:-2}"
 
 # How many generations to keep per snapshot. Age is deliberately NOT part of
 # this: an age rule can only ever delete a generation a count cap would have
 # kept, which means it fires precisely when you have few, old generations —
 # after time away from the machine, when losing the history is worst. A count
 # cap alone bounds the directory and never punishes an absence.
-KEEP_GENERATIONS="${TMUX_CLAUDE_KEEP_GENERATIONS:-30}"
+KEEP_GENERATIONS="${TMUX_AGENT_PANES_KEEP_GENERATIONS:-30}"
 
 # One snapshot, describing the whole tmux state: sessions -> windows -> panes.
 #
@@ -2394,15 +2394,13 @@ cmd_doctor() {
   # to hand that number to something unrelated — the daemon's own pid_is_daemon
   # says so and checks the process arguments for the same reason. Reporting a
   # dead timer as running is the one answer that sends the reader elsewhere.
-  local daemon_pid_file="$HOME/.local/share/tmux-claude-panes/daemon.pid" daemon_pid="" daemon_args=""
+  local daemon_pid_file="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.pid" daemon_pid="" daemon_args=""
   [ ! -f "$daemon_pid_file" ] || daemon_pid="$(cat "$daemon_pid_file" 2>/dev/null || true)"
   if [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null; then
     daemon_args="$(ps -ww -p "$daemon_pid" -o args= 2>/dev/null || true)"
   fi
-  # A timer from a copy with the project's earlier name counts too, as it does
-  # for the daemon's own checks.
   case "$daemon_args" in
-    *tmux-agent-panes-daemon\ _run* | *tmux-claude-panes-daemon\ _run* | *tmux-claude-panes-daemon.sh\ _run*) : ;;
+    *tmux-agent-panes-daemon\ _run*) : ;;
     *) daemon_pid="" ;;
   esac
   # The script the timer runs, which is what lies between `bash ` and ` _run`.
@@ -2441,8 +2439,8 @@ cmd_doctor() {
     say_info "timer not running — start it with tmux-agent-panes-daemon start, or a pane you close stays in the snapshot until a session starts"
   fi
 
-  [ ! -e "$HOME/.claude/no-tmux-claude-panes" ] ||
-    say_info "opt-out marker present (~/.claude/no-tmux-claude-panes) — the hook and the timer are both disabled on purpose"
+  [ ! -e "$HOME/.claude/no-tmux-agent-panes" ] ||
+    say_info "opt-out marker present (~/.claude/no-tmux-agent-panes) — the hook and the timer are both disabled on purpose"
 
   # 4. Snapshots, and whether they are keeping up. The useful question is not
   # "how old is the file" — the timer's interval already bounds that, and a hook
