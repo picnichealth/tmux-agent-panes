@@ -31,7 +31,7 @@
 
 set -uo pipefail
 
-INTERVAL="${TMUX_CLAUDE_PANES_SYNC_INTERVAL:-300}"   # 5 min
+INTERVAL="${TMUX_AGENT_PANES_SYNC_INTERVAL:-300}"   # 5 min
 # The interval is handed straight to `sleep`, and the loop below does not stop
 # on a failed one — this script sets `-u` and `-o pipefail` but not `-e`. So a
 # `0`, a negative number, or a typo would return immediately and spin the loop,
@@ -45,18 +45,20 @@ INTERVAL="${TMUX_CLAUDE_PANES_SYNC_INTERVAL:-300}"   # 5 min
 validate_interval() {
   case "$INTERVAL" in
     '' | *[!0-9]*)
-      echo "TMUX_CLAUDE_PANES_SYNC_INTERVAL must be a whole number of seconds, got '$INTERVAL'" >&2
+      echo "TMUX_AGENT_PANES_SYNC_INTERVAL must be a whole number of seconds, got '$INTERVAL'" >&2
       exit 2
       ;;
   esac
   if [ "$INTERVAL" -lt 1 ]; then
-    echo "TMUX_CLAUDE_PANES_SYNC_INTERVAL must be at least 1 second, got '$INTERVAL'" >&2
+    echo "TMUX_AGENT_PANES_SYNC_INTERVAL must be at least 1 second, got '$INTERVAL'" >&2
     exit 2
   fi
 }
-PIDFILE="${HOME}/.local/share/tmux-claude-panes/daemon.pid"
-LOGFILE="${HOME}/.local/share/tmux-claude-panes/daemon.log"
-OPTOUT_MARKER="${HOME}/.claude/no-tmux-claude-panes"
+# The pidfile, the start lock beside it, and the log live in the XDG state
+# directory, which is where pidfiles and logs belong.
+PIDFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.pid"
+LOGFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.log"
+OPTOUT_MARKER="${HOME}/.claude/no-tmux-agent-panes"
 
 # Resolved once, at start: the copy beside this script, or else whichever one is
 # on PATH.
@@ -117,13 +119,6 @@ pid_is_daemon() {
   # of those would report a stopped timer as running — or, from `stop`, signal
   # something unrelated. The real daemon is always `bash <path>/...-daemon _run`.
   case "$args" in *tmux-agent-panes-daemon\ _run*) return 0 ;; esac
-  # The project was first named tmux-claude-panes, which is why the pidfile's
-  # directory still carries that name. A timer started from a copy of that
-  # version, whose script is tmux-claude-panes-daemon or
-  # tmux-claude-panes-daemon.sh, writes the same pidfile. It is matched too, so
-  # `stop` and `restart` stop it rather than delete its pidfile and start a
-  # second timer beside it.
-  case "$args" in *tmux-claude-panes-daemon\ _run* | *tmux-claude-panes-daemon.sh\ _run*) return 0 ;; esac
   return 1
 }
 
@@ -166,7 +161,7 @@ is_running_here() {
 
 # The socket has to be selected the same way the tool selects it, or the probe
 # and the save ask two different servers: the tool routes every tmux call
-# through `tmux -L "$TMUX_CLAUDE_PANES_SOCKET"` when that variable is set, which
+# through `tmux -L "$TMUX_AGENT_PANES_SOCKET"` when that variable is set, which
 # is what a test run does to point the timer at a throwaway server. It passes
 # -u like the tool's tmux_cmd, so the two make the same kind of client call.
 #
@@ -175,8 +170,8 @@ is_running_here() {
 # without a timeout command, so TIMEOUT_BIN is set by the time this runs.
 # Exits 124, the timeout's own status, when the server doesn't answer in time.
 tmux_server_visible() {
-  if [ -n "${TMUX_CLAUDE_PANES_SOCKET:-}" ]; then
-    "$TIMEOUT_BIN" 10 tmux -u -L "$TMUX_CLAUDE_PANES_SOCKET" list-panes -a >/dev/null 2>&1
+  if [ -n "${TMUX_AGENT_PANES_SOCKET:-}" ]; then
+    "$TIMEOUT_BIN" 10 tmux -u -L "$TMUX_AGENT_PANES_SOCKET" list-panes -a >/dev/null 2>&1
   else
     "$TIMEOUT_BIN" 10 tmux -u list-panes -a >/dev/null 2>&1
   fi
@@ -323,7 +318,7 @@ start_allowed() {
   if [ -e "$OPTOUT_MARKER" ]; then
     # Exit 0 on purpose: a login script may run `start` every time, and an
     # opted-out machine declining is success, not failure.
-    echo "tmux-claude-panes is disabled on this workspace ($OPTOUT_MARKER) — not starting."
+    echo "tmux-agent-panes is disabled on this workspace ($OPTOUT_MARKER) — not starting."
     return 1
   fi
   # A machine with no tmux is a normal state, not a broken one — exit 0 so a
@@ -408,7 +403,7 @@ start_daemon_locked() {
   fi
 
   mkdir -p "$(dirname "$PIDFILE")" "$(dirname "$LOGFILE")"
-  echo "Starting tmux-claude-panes daemon..."
+  echo "Starting tmux-agent-panes daemon..."
   nohup bash "$0" _run >> "$LOGFILE" 2>&1 &
   echo $! > "$PIDFILE"
 

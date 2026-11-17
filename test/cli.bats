@@ -29,7 +29,7 @@ teardown() { cleanup; }
     [ "$status" -eq 0 ]
     assert_contains "$output" "start|stop|status|restart"
   done
-  [ ! -e "$HOME/.local/share/tmux-claude-panes/daemon.pid" ]
+  [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
 }
 
 @test "the timer still rejects an unknown subcommand" {

@@ -38,7 +38,7 @@ The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the
 
 **Don't also install the hook below in your settings.** Each would save on every session start. `doctor` warns when both are installed.
 
-**To uninstall,** run `/plugin uninstall tmux-agent-panes@picnicai`, then stop the timer, which keeps running from the plugin's copy: `kill "$(cat ~/.local/share/tmux-claude-panes/daemon.pid)"`, or `tmux-agent-panes-daemon stop` with a clone on your `PATH`.
+**To uninstall,** run `/plugin uninstall tmux-agent-panes@picnicai`, then stop the timer, which keeps running from the plugin's copy: `kill "$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.pid")"`, or `tmux-agent-panes-daemon stop` with a clone on your `PATH`.
 
 ### Put the command on your PATH
 
@@ -63,7 +63,7 @@ Instead of the plugin, you can add a `SessionStart` hook to `~/.claude/settings.
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"$TMUX\" ] || exit 0; [ -e \"$HOME/.claude/no-tmux-claude-panes\" ] && exit 0; \"$HOME/src/tmux-agent-panes/bin/tmux-agent-panes\" save >/dev/null 2>&1; exit 0",
+            "command": "[ -n \"$TMUX\" ] || exit 0; [ -e \"$HOME/.claude/no-tmux-agent-panes\" ] && exit 0; \"$HOME/src/tmux-agent-panes/bin/tmux-agent-panes\" save >/dev/null 2>&1; exit 0",
             "timeout": 10
           }
         ]
@@ -92,7 +92,7 @@ Codex reads hooks from `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), in t
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"$TMUX\" ] || exit 0; [ -e \"$HOME/.claude/no-tmux-claude-panes\" ] && exit 0; ( \"$HOME/src/tmux-agent-panes/bin/tmux-agent-panes\" save >/dev/null 2>&1 </dev/null & ); exit 0",
+            "command": "[ -n \"$TMUX\" ] || exit 0; [ -e \"$HOME/.claude/no-tmux-agent-panes\" ] && exit 0; ( \"$HOME/src/tmux-agent-panes/bin/tmux-agent-panes\" save >/dev/null 2>&1 </dev/null & ); exit 0",
             "timeout": 10
           }
         ]
@@ -112,7 +112,7 @@ A session-start hook can't see a pane go away, so on its own it would leave a cl
 tmux-agent-panes-daemon start      # also: stop, status, restart
 ```
 
-Start it from wherever your machine runs things at login, such as a shell profile. With the plugin installed too, the next session start replaces a timer started from your clone with one that runs from the plugin. One instance runs at a time, guarded by a pidfile at `~/.local/share/tmux-claude-panes/daemon.pid`, and it logs to `daemon.log` beside it. Set `TMUX_CLAUDE_PANES_SYNC_INTERVAL` to change the interval, in whole seconds.
+Start it from wherever your machine runs things at login, such as a shell profile. With the plugin installed too, the next session start replaces a timer started from your clone with one that runs from the plugin. One instance runs at a time, guarded by a pidfile at `~/.local/state/tmux-agent-panes/daemon.pid`, or under `$XDG_STATE_HOME` when that is set, and it logs to `daemon.log` beside it. Set `TMUX_AGENT_PANES_SYNC_INTERVAL` to change the interval, in whole seconds.
 
 **The timer has to run in the same container as the tmux server.** It reaches tmux through a socket under `/tmp`. A Kubernetes pod gives each container its own `/tmp` while sharing the home volume and the PID namespace, so a daemon started in a sidecar looks alive to `ps` but can never see the server. `start` replaces a daemon it finds in another container, and `status` and `doctor` report the mismatch.
 
@@ -120,7 +120,21 @@ It's a timer rather than a tmux `window-layout-changed` hook, although a hook wo
 
 ### Turn it off
 
-`touch ~/.claude/no-tmux-claude-panes`. The plugin's hook, the hooks above and the timer all check for that file first.
+`touch ~/.claude/no-tmux-agent-panes`. The plugin's hook, the hooks above and the timer all check for that file first.
+
+### Upgrading from 0.1.0
+
+Version 0.2.0 renamed everything that still carried the project's earlier name, `tmux-claude-panes`, and it doesn't read the old names:
+
+| 0.1.0 | 0.2.0 |
+|---|---|
+| `~/.local/share/tmux-claude-panes/` (`daemon.pid`, `daemon.log`) | `~/.local/state/tmux-agent-panes/`, or under `$XDG_STATE_HOME` when that is set |
+| `~/.claude/no-tmux-claude-panes` | `~/.claude/no-tmux-agent-panes` |
+| `TMUX_CLAUDE_PANES_DIR`, `_SOCKET`, `_SYNC_INTERVAL`, `_NO_TIMER` | `TMUX_AGENT_PANES_DIR`, `_SOCKET`, `_SYNC_INTERVAL`, `_NO_TIMER` |
+| `TMUX_CLAUDE_KEEP_GENERATIONS`, `TMUX_CLAUDE_RESTORE_SETTLE_MINUTES` | `TMUX_AGENT_PANES_KEEP_GENERATIONS`, `TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES` |
+| `TMUX_CLAUDE_SESSIONS_DIR`, `TMUX_CLAUDE_PROJECTS_DIR`, `TMUX_CODEX_SESSIONS_DIR` | `TMUX_AGENT_PANES_CLAUDE_SESSIONS_DIR`, `TMUX_AGENT_PANES_CLAUDE_PROJECTS_DIR`, `TMUX_AGENT_PANES_CODEX_SESSIONS_DIR` |
+
+Before upgrading, stop a 0.1.0 timer with 0.1.0's own `tmux-agent-panes-daemon stop`, or remove `~/.local/share/tmux-claude-panes/` once no timer runs from it. 0.2.0 doesn't see a 0.1.0 timer, so it would start a second one beside it. If you use the opt-out marker, rename it. Snapshots stay where they were, in `~/.claude/tmux-snapshots`.
 
 ## How it works
 
@@ -201,7 +215,7 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time 
 
 `doctor` reporting that a live session appears in no snapshot, or that a live Codex pane or a pane attached to a background session has no session id, is the usual sign that one of these changed.
 
-**After you upgrade either CLI, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check. The check sets `TMUX_CLAUDE_PANES_NO_TIMER` in its server, so the Claude Code plugin's hook, if you installed it, saves to the check's snapshots and leaves your timer alone.
+**After you upgrade either CLI, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check. The check sets `TMUX_AGENT_PANES_NO_TIMER` in its server, so the Claude Code plugin's hook, if you installed it, saves to the check's snapshots and leaves your timer alone.
 
 Two tests also need an unprivileged mount namespace (`unshare -r --mount`), and skip themselves where it isn't allowed. Three more are Linux-only: two because their check reads `/proc`, and one because macOS's `ps` joins a command line's arguments with spaces.
 

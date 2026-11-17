@@ -59,14 +59,14 @@ unset TMUX TMUX_PANE BASH_ENV ENV
 if tx list-sessions >/dev/null 2>&1; then die "a tmux server named $sock is already running"; fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/tap-manual.XXXXXX")"
-export TMUX_CLAUDE_PANES_SOCKET="$sock"
-export TMUX_CLAUDE_PANES_DIR="$work/snapshots"
+export TMUX_AGENT_PANES_SOCKET="$sock"
+export TMUX_AGENT_PANES_DIR="$work/snapshots"
 # The plugin's SessionStart hook, if you installed it, would otherwise start or
 # replace your timer from a session in this server, with this server's
 # settings, and that timer would keep running after this script deletes the
 # server.
-export TMUX_CLAUDE_PANES_NO_TIMER=1
-mkdir "$TMUX_CLAUDE_PANES_DIR"
+export TMUX_AGENT_PANES_NO_TIMER=1
+mkdir "$TMUX_AGENT_PANES_DIR"
 printf '%s\n' 'set -g default-shell /bin/bash' 'set -g default-command "bash --norc --noprofile"' \
   > "$work/tmux.conf"
 # tmux can leave the socket file behind after kill-server, so remove that too.
@@ -89,12 +89,12 @@ trap 'exit 130' INT TERM
 #
 # That check matters because Claude Code's SessionStart hook, if you installed
 # it, runs `tmux-agent-panes save` with the session's environment. A pane that
-# lacked TMUX_CLAUDE_PANES_DIR would save this server's panes over your real
+# lacked TMUX_AGENT_PANES_DIR would save this server's panes over your real
 # snapshot.
 start_server() {
   tx -f "$work/tmux.conf" new-session -d -s tap-holder
   local var
-  for var in TMUX_CLAUDE_PANES_SOCKET TMUX_CLAUDE_PANES_DIR TMUX_CLAUDE_PANES_NO_TIMER; do
+  for var in TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_DIR TMUX_AGENT_PANES_NO_TIMER; do
     [ "$(tx show-environment -g "$var" 2>/dev/null)" = "$var=${!var}" ] \
       || die "the test server's environment lacks $var, so a real session could save to your own snapshot or replace your timer"
   done
@@ -165,7 +165,7 @@ wait_for_answers() {
 # How many panes the snapshot holds with a session id. A pane without one can only
 # come back as a fresh session.
 identified() {
-  python3 - "$TMUX_CLAUDE_PANES_DIR/state.json" <<'PY' 2>/dev/null || echo 0
+  python3 - "$TMUX_AGENT_PANES_DIR/state.json" <<'PY' 2>/dev/null || echo 0
 import json, sys
 state = json.load(open(sys.argv[1]))
 print(sum(1 for s in state["sessions"] for w in s["windows"] for p in w["panes"]
@@ -234,7 +234,7 @@ tx list-panes -t "$session" -F '  #{pane_id}  #{pane_current_command}' 2>/dev/nu
 # minutes, and that snapshot still holds the first save's ids. Without it, only a
 # new save can pass, so this waits out those minutes.
 echo "Saving the restored panes, which have to keep their sessions"
-rm -f "$TMUX_CLAUDE_PANES_DIR/state.json"
+rm -f "$TMUX_AGENT_PANES_DIR/state.json"
 save_until_identified 200 || result=1
 
 if [ "$result" -eq 0 ]; then

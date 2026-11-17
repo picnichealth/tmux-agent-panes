@@ -38,7 +38,7 @@ saved_pane() {
 
 @test "the README's Claude Code hook honours the opt-out marker" {
   saved_pane
-  touch "$HOME/.claude/no-tmux-claude-panes"
+  touch "$HOME/.claude/no-tmux-agent-panes"
   TMUX=/test/socket,1,0 run bash -c "$(readme_hook 0)"
   [ "$status" -eq 0 ]
   [ ! -e "$(snapshot)" ]
