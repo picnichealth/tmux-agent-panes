@@ -45,7 +45,7 @@ run_hook() {
 
 # The script path of the running timer, from its process arguments.
 timer_script() {
-  local pid; pid="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid" 2>/dev/null)" || return 1
+  local pid; pid="$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.pid" 2>/dev/null)" || return 1
   ps -ww -p "$pid" -o args= 2>/dev/null
 }
 timer_runs_from() { case "$(timer_script)" in *"$1/bin/tmux-agent-panes-daemon _run") return 0 ;; esac; return 1; }
@@ -218,6 +218,22 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   wait_until 20 timer_runs_from "$REPO"
   wait_until 20 no_hook_children
   [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
+}
+
+@test "the hook finds the timer under a non-default XDG_STATE_HOME, and replaces one from another copy" {
+  # If the hook read the pidfile from the default place, it would see no timer
+  # and run `start`, which leaves the other copy's timer running.
+  export XDG_STATE_HOME="$HOME/xdg-state"
+  old="$BATS_TEST_TMPDIR/old version"
+  copy_plugin "$old"
+  "$old/bin/tmux-agent-panes-daemon" start >/dev/null
+  timer_runs_from "$old"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
+  [ "$HOOK_STATUS" -eq 0 ]
+  wait_until 20 timer_runs_from "$REPO"
+  wait_until 20 no_hook_children
+  [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
+  [ ! -e "$HOME/.local/state/tmux-agent-panes" ]
 }
 
 @test "the hook replaces a timer whose directory has been deleted" {

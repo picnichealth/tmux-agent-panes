@@ -150,3 +150,14 @@ timers_running() { test_timer_pids | wc -l | tr -d ' '; }
 no_timer_running() { [ "$(timers_running)" -eq 0 ]; }
 
 log_has() { daemon_log | grep -qF "$1"; }
+
+@test "the timer and doctor honor a non-default XDG_STATE_HOME" {
+  export XDG_STATE_HOME="$HOME/xdg-state"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=5 "$DAEMON" start >/dev/null
+  [ -s "$HOME/xdg-state/tmux-agent-panes/daemon.pid" ]
+  [ ! -e "$HOME/.local/state/tmux-agent-panes" ]
+  pid="$(cat "$HOME/xdg-state/tmux-agent-panes/daemon.pid")"
+
+  run tap doctor
+  assert_contains "$output" "timer running (pid $pid)"
+}
