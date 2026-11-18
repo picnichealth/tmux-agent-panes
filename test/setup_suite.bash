@@ -18,9 +18,11 @@ teardown_suite() {
   real_tmux_sessions > "$after"
   # Counts only: the names are your real sessions', and CI logs are public.
   if ! cmp -s "$TAP_REAL_SESSIONS_BEFORE" "$after"; then
-    echo "the sessions on your real tmux server changed while the suite ran:" \
+    echo "a session on your real tmux server changed while the suite ran:" \
       "$(wc -l < "$TAP_REAL_SESSIONS_BEFORE" | tr -d ' ') before," \
-      "$(wc -l < "$after" | tr -d ' ') after" >&2
+      "$(wc -l < "$after" | tr -d ' ') after." \
+      "A test may have reached that server. If you opened or closed a tmux session" \
+      "yourself during the run, run the suite again." >&2
     return 1
   fi
 }

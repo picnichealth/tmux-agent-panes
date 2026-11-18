@@ -19,6 +19,9 @@ isolate() {
   # `bash -c "claude …"` is one. A user's rc file there can define a `claude`
   # function that would run instead of the stub.
   unset BASH_ENV ENV
+  # An exported prompt can set the pane title from every pane's shell, which
+  # some tests read.
+  unset PS1 PROMPT_COMMAND
   unset -f claude codex 2>/dev/null || true
   # Every one of the tool's own settings, matched by prefix, so neither a
   # developer's settings nor one added to the tool later changes what a test sees.
@@ -38,7 +41,25 @@ isolate() {
   export TMUX_AGENT_PANES_SOCKET="$SOCK"
   export SHELL=/bin/bash
   export TAP_TEST=1
-  export PATH="$REPO/test/stubs:$PATH"
+  # PATH is cut down to the stubs, the directories of the commands the suite
+  # runs, and the system directories. A developer's PATH can hold another copy
+  # of tmux-agent-panes, which doctor would report on. The directory of the
+  # first bash on PATH comes first, because CI picks the bash a run uses by
+  # putting it first, and the scripts find it through `#!/usr/bin/env bash`.
+  local cmd dir path="$REPO/test/stubs"
+  for cmd in bash tmux python3 git timeout gtimeout script; do
+    dir="$(command -v "$cmd" 2>/dev/null)" || continue
+    case "$dir" in /*/*) dir="${dir%/*}" ;; *) continue ;; esac
+    case ":$path:" in *":$dir:"*) ;; *) path="$path:$dir" ;; esac
+  done
+  for dir in /usr/bin /bin /usr/sbin /sbin; do
+    case ":$path:" in *":$dir:"*) ;; *) path="$path:$dir" ;; esac
+  done
+  export PATH="$path"
+  # doctor reads the settings of the directory it runs in and of its git
+  # checkout, so a test doesn't run in the checkout bats was started from.
+  mkdir -p "$BATS_TEST_TMPDIR/cwd"
+  cd "$BATS_TEST_TMPDIR/cwd" || return 1
 
   mkdir -p "$HOME/.claude/sessions" "$HOME/.claude/projects/-fixture" "$HOME/.stub/sleepers"
   # Panes run a shell that reads no rc file, so nothing reorders PATH ahead of
