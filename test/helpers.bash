@@ -217,8 +217,9 @@ claude_split() {
 # Open window $1 running a process named claude that has no registry entry,
 # with the remaining arguments as its command line. That is how a session looks
 # to save before Claude Code writes its entry. The claude stub can't stand in,
-# because it replaces itself with sleep, which drops its arguments. A copy of
-# bash keeps them, on Linux and macOS alike.
+# because it replaces itself with a copy of bash that runs the sleep-for script,
+# which drops the arguments it was given. A copy of bash given these arguments
+# keeps them, on Linux and macOS alike.
 argv_claude_window() {
   local window="$1"; shift
   mkdir -p "$HOME/.stub/sleepers/argv"

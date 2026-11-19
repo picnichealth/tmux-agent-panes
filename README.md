@@ -14,6 +14,7 @@ tmux-agent-panes doctor              # check that snapshotting is working
 ## Requirements
 
 - bash (3.2 or later, so the macOS system bash works), tmux, and `python3` on `PATH`
+- `ps` and `pgrep`, which most systems have, and which a minimal Linux container gets from procps. Without `pgrep`, `save` finds no agent in a pane and saves nothing, and `doctor` warns.
 - Linux or macOS
 - For the timer: `timeout` (GNU coreutils) or `gtimeout`
 
@@ -186,7 +187,7 @@ The tool depends on Claude Code and Codex internals that are not a public contra
 
 ## Testing
 
-The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later.
+The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, and `timeout` or `gtimeout`, which macOS gets from Homebrew's coreutils. Two tests also need `script`, and skip themselves without it.
 
 ```bash
 bats test/                 # the whole suite

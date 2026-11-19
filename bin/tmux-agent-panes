@@ -3,7 +3,8 @@
 #
 #   tmux-agent-panes save                  snapshot the whole tmux state
 #   tmux-agent-panes restore [opts]        put it back — all of it, unless narrowed
-#   tmux-agent-panes list [--all]          show what is saved
+#   tmux-agent-panes list [--all]          show what is saved, with the first 8
+#                                          characters of each session id
 #   tmux-agent-panes doctor                check that snapshotting is working
 #   tmux-agent-panes --version             print the version
 #
@@ -21,8 +22,9 @@
 # are already in tmux: outside it attaches afterwards once every pane has come
 # up, inside it does not, because tmux refuses a nested attach — you simply end
 # up with one extra pane, the one you ran it from. For putting a single session
-# back beside what you are doing, `claude --resume <id>` is more direct; `list`
-# prints the ids.
+# back beside what you are doing, `claude --resume <id>` is more direct. `list`
+# prints the first 8 characters of each id, and the snapshot file holds the
+# whole id.
 #
 # A session that already has a live Claude is never resumed twice. restore
 # subtracts, by session id, every session already running in a tmux pane: all of
@@ -58,7 +60,9 @@
 # `list --all` shows the generations and `restore --at` puts one back.
 #
 # A pane running claude against a private CLAUDE_CONFIG_DIR — one way to keep a
-# session isolated from your everyday one — is never snapshotted. Its transcript
+# session isolated from your everyday one — is not snapshotted, on Linux. The
+# check reads the process's environment from /proc, so on macOS such a pane is
+# snapshotted like any other. Its transcript
 # lives outside the directory this tool reads, so a restore could only relaunch
 # it as an ordinary claude, in the directory the isolated work was happening in.
 #
@@ -224,12 +228,11 @@ require_tmux() {
 
 # Resolve the interpreter ONCE, then call it directly everywhere below.
 #
-# Where `python3` is a pyenv shim, the shim costs ~136ms per
-# spawn against ~9ms for the interpreter it resolves to. This script spawns one
-# python3 per pane on save and one per generation on list, so the shim toll —
-# not the work — dominates: `list` over 100 generations took 15.5s, while the
-# same parsing in a single process takes 146ms. A `python3` that is not a shim
-# resolves to itself, so this costs one extra spawn and changes nothing.
+# Where `python3` is a pyenv shim, each spawn through the shim costs many times
+# what the interpreter it resolves to does. This script spawns several python3
+# processes per pane on save, so going through the shim each time would cost
+# more than the work. A `python3` that is not a shim resolves to itself, so
+# this costs one extra spawn and changes nothing.
 PY_BIN="$(python3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
 { [ -n "$PY_BIN" ] && [ -x "$PY_BIN" ]; } || PY_BIN="python3"
 
@@ -803,9 +806,8 @@ session_has_transcript() {
 }
 
 # A session counts as "active" once its transcript exists and contains a user
-# message. Fresh, never-prompted sessions have no transcript file at all
-# (verified empirically 2026-07-13), so this is the emptiness signal for the
-# skip-save rule. grep -m1 exits at the first match, so large files are cheap.
+# message. A fresh, never-prompted session has no transcript file, so this is
+# the emptiness signal for the skip-save rule. grep -m1 exits at the first match, so large files are cheap.
 session_has_activity() {
   local f
   f="$(compgen -G "$PROJECTS_DIR/*/$1.jsonl" 2>/dev/null | head -1 || true)"
@@ -853,8 +855,8 @@ except Exception:
 # `EnterWorktree` moves a session into a worktree and chdirs the claude process
 # itself, so the registry cwd, the process cwd, and the project directory the
 # transcript lives in all follow it. Restoring a pane into the directory a
-# session wandered to is wrong under either convention people use here — an
-# engineer who launches from the main checkout and enters a worktree per session
+# session wandered to is wrong under either way of working with worktrees:
+# someone who launches from the main checkout and enters a worktree per session
 # gets a pane in the worktree, and a shell that refuses to start claude there
 # leaves the pane at a prompt.
 #
@@ -863,9 +865,8 @@ except Exception:
 # worktree, which is why this is the one signal that serves both conventions:
 # it records where claude was started and takes no view on where that should be.
 #
-# Reads a bounded head of the file rather than streaming it: across the 114
-# transcripts on the machine this was written on, the first entry carrying a cwd
-# sat at line 42 at worst and line 3 at the median.
+# Reads a bounded head of the file rather than streaming it, because the first
+# entry that carries a cwd is normally within the first few dozen lines.
 #
 # One case the rule does not reach: /clear mints a new session id mid-process
 # and the registry tracks it, so a session cleared AFTER it moved gets a fresh
@@ -1303,7 +1304,7 @@ PY
 # parenthesis in the Python can end the substitution early, and the script then
 # fails to parse at all. Keep every heredoc out of $(...) for the same reason.
 snapshot_repos() {
-  TCP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" "$PY_BIN" - "$1" <<'PY'
+  TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" "$PY_BIN" - "$1" <<'PY'
 import json, os, sys
 try:
     state = json.load(open(sys.argv[1]))
@@ -1311,7 +1312,7 @@ except Exception:
     sys.exit(0)
 # A newer format may mean something else by these fields, so it gives none.
 v = state.get("version", 1)
-if not isinstance(v, int) or v > int(os.environ["TCP_SNAPSHOT_VERSION"]):
+if not isinstance(v, int) or v > int(os.environ["TAP_SNAPSHOT_VERSION"]):
     sys.exit(0)
 for session in state.get("sessions", []):
     for window in session.get("windows", []):
@@ -1563,7 +1564,7 @@ cmd_save() {
   #   update. save still writes over one, deliberately: the newer copy wrote a
   #   generation of each change it saved, so the newer file isn't lost, and a
   #   save that refused would leave the timer saving nothing.
-  TCP_LAYOUTS="$layouts" TCP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
+  TAP_LAYOUTS="$layouts" TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
     "$PY_BIN" - "$staged" "$rowsfile" <<'PY'
 import json, os, re, sys, tempfile
 out, rowsfile = sys.argv[1:3]
@@ -1576,7 +1577,7 @@ def clean(field):
     return re.sub("[\x00-\x1f\x7f\x85\u2028\u2029]", " ", field)
 
 layouts, names = {}, {}
-for line in os.environ.get("TCP_LAYOUTS", "").split("\n"):
+for line in os.environ.get("TAP_LAYOUTS", "").split("\n"):
     parts = line.split("\t", 3)
     if len(parts) == 4:
         layouts[(parts[0], parts[1])] = parts[2]
@@ -1600,7 +1601,7 @@ for line in open(rowsfile).read().split("\n"):
                          "active": active == "1", "tool": tool or "claude",
                          "status": status or None})
 
-state = {"version": int(os.environ["TCP_SNAPSHOT_VERSION"]), "sessions": [
+state = {"version": int(os.environ["TAP_SNAPSHOT_VERSION"]), "sessions": [
     {"name": s, "windows": [w for _, w in sorted(ws.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)]}
     for s, ws in sorted(sessions.items())
 ]}
@@ -1939,18 +1940,18 @@ restore_one_window() {
 # named $3 when $3 is set. A function rather than inline in cmd_restore's
 # $(...) for the bash 3.2 reason at snapshot_repos.
 restore_plan() {
-  TCP_LIVE_PANES="$2" TCP_ONLY_SESSION="$3" "$PY_BIN" - "$1" <<'PY'
+  TAP_LIVE_PANES="$2" TAP_ONLY_SESSION="$3" "$PY_BIN" - "$1" <<'PY'
 import json, os, sys
 # Only the ids are used. live_agent_panes also reports the window each live
 # session sits in, but a window's missing panes are deliberately not rejoined to
 # the window holding its survivors, so the window is discarded here — see "A
 # partly-live window gets its missing panes in a new window" in README.md.
 live = set()
-for line in os.environ.get("TCP_LIVE_PANES", "").split("\n"):
+for line in os.environ.get("TAP_LIVE_PANES", "").split("\n"):
     sid, _, _win = line.partition("\t")
     if sid:
         live.add(sid)
-only = os.environ.get("TCP_ONLY_SESSION", "")
+only = os.environ.get("TAP_ONLY_SESSION", "")
 d = json.load(open(sys.argv[1]))
 
 # First line is the count of panes skipped as already-live; the rest are the
@@ -2144,12 +2145,11 @@ cmd_list() {
   while IFS= read -r g; do [ -n "$g" ] || continue; gens+=("$g"); done \
     < <(compgen -G "$SNAP_DIR/$STATE_NAME$GEN_GLOB" 2>/dev/null | sort -r || true)
 
-  # One python3 spawn renders the whole listing. Where python3 is a pyenv shim,
-  # it costs ~136ms against ~9ms for the interpreter it execs, so a spawn per
-  # generation is nearly all shim: that shape took 15.5s over 100 generations.
+  # One python3 spawn renders the whole listing, rather than one per
+  # generation, because each spawn's start-up costs more than its work.
   # The empty-array guard is for bash 3.2, where "${gens[@]}" on an empty array
   # is an unbound-variable error under `set -u`.
-  TCP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
+  TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
     "$PY_BIN" - "$show_all" "$primary" ${gens[@]+"${gens[@]}"} <<'PY'
 import json, os, sys, time
 
@@ -2157,7 +2157,7 @@ show_all = sys.argv[1] == "1"
 primary = sys.argv[2]
 gens = sys.argv[3:]
 HOME = os.path.expanduser("~")
-SUPPORTED = int(os.environ["TCP_SNAPSHOT_VERSION"])
+SUPPORTED = int(os.environ["TAP_SNAPSHOT_VERSION"])
 
 
 def shown(s):
@@ -2666,9 +2666,9 @@ cmd_doctor() {
     # exit below, skipping the lock check and the summary in the one case doctor
     # exists to report.
     local py_rc=0
-    TCP_LIVE_IN_TMUX="$live_in_tmux" TCP_LIVE_OUTSIDE="$live_outside" \
-      TCP_UNIDENTIFIED_CODEX="$unidentified_codex" TCP_UNIDENTIFIED_ATTACH="$unidentified_attach" \
-      TCP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
+    TAP_LIVE_IN_TMUX="$live_in_tmux" TAP_LIVE_OUTSIDE="$live_outside" \
+      TAP_UNIDENTIFIED_CODEX="$unidentified_codex" TAP_UNIDENTIFIED_ATTACH="$unidentified_attach" \
+      TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
       "$PY_BIN" - "$SNAP_DIR" <<'PY' || py_rc=$?
 import glob, json, os, re, sys, time
 snap_dir = sys.argv[1]
@@ -2690,7 +2690,7 @@ legacy = [f for f in primaries if os.path.basename(f) != 'state.json']
 primaries = [f for f in primaries if os.path.basename(f) == 'state.json']
 
 saved_ids, unreadable, win_count, sess_count = set(), [], 0, 0
-supported = int(os.environ['TCP_SNAPSHOT_VERSION'])
+supported = int(os.environ['TAP_SNAPSHOT_VERSION'])
 formats, newer = [], []
 for f in primaries:
     try:
@@ -2743,12 +2743,12 @@ def sessions(var):
         out[sid] = name or '(unnamed)'
     return out
 
-live, outside = sessions('TCP_LIVE_IN_TMUX'), sessions('TCP_LIVE_OUTSIDE')
+live, outside = sessions('TAP_LIVE_IN_TMUX'), sessions('TAP_LIVE_OUTSIDE')
 # A background session with a pane attached to it is in tmux through that pane.
 outside = {k: v for k, v in outside.items() if k not in live}
 missing = {k: v for k, v in live.items() if k not in saved_ids}
-unidentified = int(os.environ.get('TCP_UNIDENTIFIED_CODEX', '0'))
-unidentified_attach = int(os.environ.get('TCP_UNIDENTIFIED_ATTACH', '0'))
+unidentified = int(os.environ.get('TAP_UNIDENTIFIED_CODEX', '0'))
+unidentified_attach = int(os.environ.get('TAP_UNIDENTIFIED_ATTACH', '0'))
 
 if outside:
     print(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
@@ -2837,7 +2837,10 @@ main() {
     list | ls) cmd_list "$@" ;;
     doctor) cmd_doctor "$@" ;;
     --version | version) echo "tmux-agent-panes $VERSION" ;;
-    "" | -h | --help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0" ;;
+    # The usage only: the comment block at the top, up to the blank comment
+    # line after the restore options. The design notes below it are for
+    # someone reading the source.
+    "" | -h | --help) awk 'NR==1{next} /^# restore opts/{opts=1} opts && /^#$/{exit} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0" ;;
     *) die "unknown subcommand '$sub' (use save | restore | list | doctor)" ;;
   esac
 }

@@ -17,6 +17,8 @@ Flag these:
 
 These are public, so don't flag them: the `picnichealth` GitHub organization and this repository's URLs, the copyright line in `LICENSE`, the contact in `CODE_OF_CONDUCT.md`, the Maintenance section of the README, and this repository's automated review comments, with their hidden markers and the labels the review adds.
 
+The maintainers have accepted these, so don't flag them either: the maintainer's own work address in the author field of commits GitHub created when merging, before 2026-11-18; and the "Ben/Claude:" prefix on disposition lines in this repository's review comments, with the question codes beside it.
+
 These are not private on their own, so don't flag them: generic file paths, such as a home directory or the layout of a checkout; the names of tools; and links to third-party services that only their owner can open, such as an agent-session link. A path, name, or link is still private when it shows something in the list above, such as an internal hostname, a private repository, or a work email.
 
 Commits that force-pushes replaced before this repository was published stay reachable on GitHub. The maintainers reviewed their contents and judged them not sensitive, so don't flag them.
