@@ -42,18 +42,13 @@ teardown() { cleanup; }
 
 @test "isolate clears a STANDIN exported in the developer's shell" {
   # cleanup kills the pid in STANDIN, so one the developer exported would name
-  # a process of theirs. This sleep stands in for it.
-  sleep 60 3>&- &
-  sleeper=$!
-  export STANDIN="$sleeper"
+  # a process of theirs. This value names no process, so nothing is killed if
+  # isolate keeps it.
+  export STANDIN=not-a-pid
 
   isolate
-  cleanup
 
-  killed=0
-  kill -0 "$sleeper" 2>/dev/null || killed=1
-  kill "$sleeper" 2>/dev/null || true
-  [ "$killed" -eq 0 ]
+  [ -z "${STANDIN:-}" ]
 }
 
 @test "isolate keeps the bash that was first on PATH first" {

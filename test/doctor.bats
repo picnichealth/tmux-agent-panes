@@ -90,13 +90,17 @@ doctor_in_pane() { TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= tap doctor;
 @test "teardown leaves a tap-other server alone when isolate didn't make its directory" {
   # Stands in for the developer's socket directory, with a server named as the
   # second server these tests start.
+  # Every step that can fail is run with `run`, so the server and directory
+  # are removed before any assertion stops the test.
   developer="$(mktemp -d /tmp/tapd.XXXXXX)"
-  TMUX_TMPDIR="$developer" tmux -f /dev/null -L tap-other new-session -d 'sleep 60'
+  TMUX_TMPDIR="$developer" run tmux -f /dev/null -L tap-other new-session -d 'sleep 60'
+  started="$status"
   # What teardown sees when isolate failed before it made TMUX_TMPDIR.
   TAP_TMUX_TMPDIR="" TMUX_TMPDIR="$developer" teardown
   TMUX_TMPDIR="$developer" run tmux -L tap-other has-session
   TMUX_TMPDIR="$developer" tmux -L tap-other kill-server >/dev/null 2>&1 || true
   rm -rf "$developer"
+  [ "$started" -eq 0 ]
   [ "$status" -eq 0 ]
 }
 
