@@ -386,12 +386,15 @@ PY
   run tap save
   [ "$status" -eq 0 ]
   python3 - "$(snapshot)" "$HOME" <<'PY'
-import json, sys
+import json, os, sys
 path, home = sys.argv[1:3]
 panes = [p for s in json.load(open(path))["sessions"] for w in s["windows"] for p in w["panes"]
          if not p["session_id"]]
 assert len(panes) == 1, panes
-assert (panes[0]["cwd"], panes[0]["title"]) == (home, ""), panes[0]
+# Compared with symlinks resolved, because macOS's temporary directory is
+# under a symlink.
+assert os.path.realpath(panes[0]["cwd"]) == os.path.realpath(home), panes[0]
+assert panes[0]["title"] == "", panes[0]
 PY
 }
 
