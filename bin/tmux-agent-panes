@@ -277,11 +277,18 @@ comm_of() {
 # Process start time, in whatever form the platform reports it. Compared
 # against the registry's procStart by session_info_for_pid, which knows how to
 # interpret each platform's format.
+#
+# On Linux it is field 22 of /proc/<pid>/stat. Field 2 is the process name in
+# parentheses, which can hold spaces, such as Claude Code's "claude bg-spare",
+# so the fields are counted from after the last `)`, where the start time is
+# the 20th.
 proc_start_of() {
   if [ "$UNAME" = "Darwin" ]; then
     ps -p "$1" -o lstart= 2>/dev/null || true
   else
-    awk '{print $22}' /proc/"$1"/stat 2>/dev/null || true
+    local stat
+    stat="$(cat /proc/"$1"/stat 2>/dev/null)" || return 0
+    printf '%s\n' "${stat##*) }" | awk '{print $20}'
   fi
 }
 
@@ -317,12 +324,13 @@ pid_in_tmux() {
 # check rather than an oversight. README.md states it too, because
 # a limit recorded only here is one nobody finds.
 #
-# The value is normalised before comparing, so that spelling the default with a
-# trailing slash does not read as private. Getting that wrong is quiet and
+# The value is compared by its canonical path when both directories exist, so
+# that spelling the default another way, with a trailing slash, a doubled one or
+# through a symlink, does not read as private. Getting that wrong is quiet and
 # expensive: every pane would count as isolated, none would be recorded, and
 # save would skip on every run while the snapshot silently froze.
 pid_has_custom_claude_config() {
-  local envfile="/proc/$1/environ" dump line val
+  local envfile="/proc/$1/environ" dump line val canon default
   { [ "$UNAME" != "Darwin" ] && [ -r "$envfile" ]; } || return 1
   dump="$(tr '\0' '\n' < "$envfile" 2>/dev/null || true)"
   while IFS= read -r line; do
@@ -332,6 +340,11 @@ pid_has_custom_claude_config() {
         while [ "${val%/}" != "$val" ]; do val="${val%/}"; done
         [ -n "$val" ] || return 1
         [ "$val" != "${HOME%/}/.claude" ] || return 1
+        if canon="$(cd "$val" 2>/dev/null && pwd -P)" &&
+           default="$(cd "$HOME/.claude" 2>/dev/null && pwd -P)" &&
+           [ "$canon" = "$default" ]; then
+          return 1
+        fi
         return 0
         ;;
     esac
@@ -585,7 +598,11 @@ live_bg_job_for_session() {
 #   codex_session_by_name fails with 2 when that id can't be trusted.
 codex_session_for_pid() {
   local info uuid="" rc=0
-  info="$(codex_session_from_open_files "$1")" || info=""
+  info="$(codex_session_from_open_files "$1")" || rc=$?
+  # The process holds the rollouts of more than one session, so it could be
+  # running either, and neither of the lookups below can say which.
+  [ "$rc" -ne 2 ] || return 1
+  rc=0
   if [ -z "$info" ]; then
     uuid="$(uuid_from_pid "$1" codex)"
     info="$(codex_session_by_name "${2:-}" "${3:-}" "$uuid")" || rc=$?
@@ -677,8 +694,12 @@ if resumed and not (named and named[0]) and any(not name and i != resumed for i,
 # own id for the top-level thread, the parent's for a sub-agent. So the id comes
 # from that field, and the file name is only the fallback for a rollout written
 # before the field existed.
+#
+# Every open rollout is read, and they have to agree. A process that holds the
+# rollouts of two top-level sessions could be running either, so that fails
+# with 2, and the pane is recorded with no id.
 codex_session_from_open_files() {
-  local path base uuid owner owner_path
+  local path base uuid owner owner_path found="" found_path=""
   while IFS= read -r path; do
     case "$path" in */rollout-*.jsonl) ;; *) continue ;; esac
     base="$(basename "$path" .jsonl)"
@@ -697,10 +718,14 @@ except Exception:
       uuid="$owner"
       [ -z "$owner_path" ] || path="$owner_path"
     fi
-    printf '%s\x1f%s\n' "$uuid" "$path"
-    return 0
+    if [ -z "$found" ]; then
+      found="$uuid" found_path="$path"
+    elif [ "$uuid" != "$found" ]; then
+      return 2
+    fi
   done < <(open_paths_of "$1")
-  return 1
+  [ -n "$found" ] || return 1
+  printf '%s\x1f%s\n' "$found" "$found_path"
 }
 
 # The rollout file for codex session $1, or nothing. Codex files them by date,

@@ -292,3 +292,18 @@ PY
   assert_contains "$(cat "$HOME/stub-launches.log")" "--resume $b"
   refute_contains "$(cat "$HOME/stub-launches.log")" "--resume $a"
 }
+
+@test "a CLAUDE_CONFIG_DIR that names the default directory another way is not private (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  ln -s "$HOME/.claude" "$HOME/claude-link"
+  tx new-window -d -t work -n linked "CLAUDE_CONFIG_DIR=$HOME/claude-link claude --resume $a"
+  tx new-window -d -t work -n doubled "CLAUDE_CONFIG_DIR=$HOME//.claude claude --resume $b"
+  wait_until 10 claude_running "$a"
+  wait_until 10 claude_running "$b"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "saved 2 pane(s)"
+}

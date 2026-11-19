@@ -188,3 +188,23 @@ PY
   tap save >/dev/null
   assert_contains "$(snapshot_panes)" "claude $A"
 }
+
+@test "a background session whose process name has a space is found (Linux)" {
+  # On Linux, the start time that guards against a reused pid is read from
+  # /proc/<pid>/stat, where the process name is a field of its own.
+  [ "$(uname)" = Linux ] || skip "the start time is read from /proc, which macOS doesn't have"
+  A="$(new_uuid)"; JOB="${A:0:8}"
+  write_transcript "$A" "$HOME"
+  start_bg_session "$A" "$JOB" "claude bg-x"
+  tx new-window -d -t work -n forked -c "$HOME" "claude attach $JOB"
+  wait_until 10 attach_running "$JOB"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "claude $A"
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" ":: attach $JOB"
+}

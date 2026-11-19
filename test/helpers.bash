@@ -245,9 +245,12 @@ PY
 }
 
 # Start session $1 as a background session under job $2, the way a /fork
-# runs: a process named claude with a registry entry of kind "bg". Sets BG_PID.
+# runs: a process named claude with a registry entry of kind "bg". With $3, the
+# process is named that instead. Sets BG_PID.
 start_bg_session() {
-  "$HOME/.stub/sleepers/claude" "$HOME/.stub/sleep-for" 900 >/dev/null 2>&1 3>&- &
+  BG_COMM="${3:-claude}"
+  [ -x "$HOME/.stub/sleepers/$BG_COMM" ] || cp /bin/bash "$HOME/.stub/sleepers/$BG_COMM"
+  "$HOME/.stub/sleepers/$BG_COMM" "$HOME/.stub/sleep-for" 900 >/dev/null 2>&1 3>&- &
   BG_PID=$!
   wait_until 10 bg_session_ready
   python3 - "$HOME/.claude/sessions/$BG_PID.json" "$BG_PID" "$1" "$2" \
@@ -259,7 +262,7 @@ json.dump({"pid": int(pid), "sessionId": sid, "name": "forked", "cwd": "",
            "startedAt": int(time.time() * 1000)}, open(path, "w"))
 PY
 }
-bg_session_ready() { [ "$(ps -o comm= -p "$BG_PID" | sed 's|.*/||')" = claude ]; }
+bg_session_ready() { [ "$(ps -o comm= -p "$BG_PID" | sed 's|.*/||')" = "$BG_COMM" ]; }
 
 # True once a `claude attach $1` client is running.
 attach_running() { pgrep -f "claude attach $1" >/dev/null 2>&1; }

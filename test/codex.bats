@@ -390,3 +390,21 @@ restored_client_that_moved_on() {
   run tap save
   assert_contains "$output" "has no recoverable codex session id"
 }
+
+@test "a Codex process holding two sessions' rollouts is saved with no id, and save warns" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  ra="$(write_rollout "$a" "$HOME")"; rb="$(write_rollout "$b" "$HOME")"
+  # The shared server has one of them open under the name in the pane's
+  # title, which the lookup by name would otherwise settle on.
+  write_thread "$a" "Shown name" "$HOME"
+  start_codex_server "$ra"
+  tx new-window -d -t work -n two -c "$HOME" \
+    "exec 3<\"$ra\" 4<\"$rb\"; exec \"$HOME/.stub/sleepers/codex\" \"$HOME/.stub/sleep-for\" 900"
+  wait_until 10 pane_runs work:two codex
+  tx select-pane -t work:two -T "Shown name | project"
+
+  run tap save
+  assert_contains "$output" "has no recoverable codex session id"
+  refute_contains "$(snapshot_panes 2>/dev/null)" "$a"
+  refute_contains "$(snapshot_panes 2>/dev/null)" "$b"
+}
