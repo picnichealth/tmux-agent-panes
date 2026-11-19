@@ -2072,8 +2072,14 @@ cmd_restore() {
 
     if ! tmux_cmd has-session -t "=$sess" 2>/dev/null; then
       # Detached, and remember the window tmux makes with it: an empty shell
-      # that would otherwise sit in front of the restored windows.
-      placeholders="${placeholders}$(tmux_cmd new-session -d -P -F '#{window_id}' -s "$(tmux_literal "$sess")")"$'\n'
+      # that would otherwise sit in front of the restored windows. tmux's
+      # error names the session, so it is printed through printable.
+      local placeholder
+      if ! placeholder="$(tmux_cmd new-session -d -P -F '#{window_id}' -s "$(tmux_literal "$sess")" 2>&1)"; then
+        printf '%s\n' "$(printable "$placeholder")" >&2
+        exit 1
+      fi
+      placeholders="${placeholders}${placeholder}"$'\n'
       created="$created $sess"
     fi
     [ -n "$first_sess" ] || first_sess="$sess"

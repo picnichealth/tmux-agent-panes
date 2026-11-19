@@ -384,8 +384,11 @@ PY2
   sleep 1
   [ ! -e "$HOME/out/ran" ]
   [ "$(tx list-panes -a -F '#{session_name}|#{window_name}|#{pane_title}')" = 'se#S|wi#S|na#S' ]
-  [ "$(tx list-panes -a -F '#{pane_current_path}')" = "$d" ]
-  assert_contains "$(launches)" "$d :: --resume $A"
+  # Compared with symlinks resolved, because macOS's temporary directory is
+  # under a symlink.
+  [ "$(cd "$(tx list-panes -a -F '#{pane_current_path}')" && pwd -P)" = "$(cd "$d" && pwd -P)" ]
+  launched_in="$(sed -n "s/ :: --resume $A\$//p" "$HOME/stub-launches.log")"
+  [ "$(cd "$launched_in" && pwd -P)" = "$(cd "$d" && pwd -P)" ]
 }
 
 @test "a pane whose directory is gone opens in its checkout" {
@@ -414,13 +417,15 @@ PY
 
 @test "restore's messages show control characters in names and directories as escapes" {
   # A session id with no transcript, so restore warns, naming the pane, and a
-  # directory that is gone, beside a checkout that isn't.
+  # directory that is gone, beside a checkout that isn't. The session's own
+  # name is plain, because tmux 3.8 refuses one with a control character.
   make_checkout
   write_snapshot_with_escapes "$(new_uuid)"
   python3 - "$(snapshot)" "$CHECKOUT" <<'PY'
 import json, sys
 path, checkout = sys.argv[1:3]
 d = json.load(open(path))
+d["sessions"][0]["name"] = "plain"
 d["sessions"][0]["windows"][0]["panes"][0]["repo"] = checkout
 json.dump(d, open(path, "w"))
 PY
@@ -429,6 +434,18 @@ PY
   run tap restore
   assert_contains "$output" "has no transcript for session"
   assert_contains "$output" "is gone — opening in"
+  refute_contains "$output" $'\033'
+}
+
+@test "restore shows a control character in a session's name as an escape, in tmux's errors too" {
+  # tmux 3.8 refuses such a name, and earlier versions store it escaped, so
+  # restore can't find the session it made. Either way it fails, and says so.
+  write_snapshot_with_escapes "$(new_uuid)"
+  tx kill-server
+
+  run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" 'se\E]0;set-by-a-name\a'
   refute_contains "$output" $'\033'
 }
 

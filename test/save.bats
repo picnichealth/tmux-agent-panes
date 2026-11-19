@@ -260,18 +260,21 @@ PY
   mkdir -p "$d"
   write_transcript "$a" "$d"
   # tmux prints a window name given with -n with its tabs, as it does a
-  # directory.
-  pane="$(tx new-window -d -P -F '#{pane_id}' -t work -n "ta"$'\t'"b"$'\t'"bed" -c "$d" "claude --resume $a")"
+  # directory. tmux 3.8 refuses such a name, so there only the directory is
+  # checked.
+  wname="ta b bed"
+  pane="$(tx new-window -d -P -F '#{pane_id}' -t work -n "ta"$'\t'"b"$'\t'"bed" -c "$d" "claude --resume $a" 2>/dev/null)" ||
+    { wname="tabbed"; pane="$(tx new-window -d -P -F '#{pane_id}' -t work -n tabbed -c "$d" "claude --resume $a")"; }
   wait_until 10 claude_running "$a"
   title="$(tx display-message -p -t "$pane" '#{pane_title}')"
 
   run tap save
   [ "$status" -eq 0 ]
-  python3 - "$(snapshot)" "$a" "$HOME/t X Y codex" "$title" <<'PY'
+  python3 - "$(snapshot)" "$a" "$HOME/t X Y codex" "$title" "$wname" <<'PY'
 import json, sys
-path, sid, cwd, title = sys.argv[1:5]
+path, sid, cwd, title, wname = sys.argv[1:6]
 windows = [w for s in json.load(open(path))["sessions"] for w in s["windows"]]
-assert [w["name"] for w in windows] == ["ta b bed"], windows
+assert [w["name"] for w in windows] == [wname], windows
 panes = [p for w in windows for p in w["panes"]]
 assert len(panes) == 1, panes
 p = panes[0]
