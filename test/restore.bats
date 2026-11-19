@@ -504,3 +504,37 @@ PY
     [ "$(grep -c -- "--resume $id" "$HOME/stub-launches.log")" -eq 1 ]
   done
 }
+
+@test "restore --session rebuilds only the session named" {
+  save_pair
+  O="$(new_uuid)"; write_transcript "$O" "$HOME"
+  tx new-session -d -s other -n solo -c "$HOME" "claude --resume $O"
+  wait_until 10 claude_running "$O"
+  tap save >/dev/null
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore --session other
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "restored 1 window(s)"
+  [ "$(tx list-sessions -F '#{session_name}')" = other ]
+  assert_contains "$(launches)" "--resume $O"
+  refute_contains "$(launches)" "--resume $A"
+
+  run tap restore --session nosuch
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "nothing to restore for session 'nosuch'"
+}
+
+@test "restore run inside tmux doesn't attach, even with a terminal for its output" {
+  command -v script >/dev/null || skip "no script command"
+  save_pair
+  tx kill-server
+  tx new-session -d -s elsewhere
+  inside="$(tx display-message -p '#{socket_path}'),0,0"
+
+  TMUX="$inside" run restore_on_a_terminal
+  assert_contains "$output" "restored 1 window(s)"
+  refute_contains "$output" "attaching to"
+  refute_contains "$output" "attach with:"
+}

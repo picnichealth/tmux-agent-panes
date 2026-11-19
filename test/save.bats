@@ -168,11 +168,29 @@ PY
 @test "retention keeps the newest 30 generations" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window gen "$a"
+  written=()
   for i in $(seq 1 35); do
     tx select-pane -t work:gen -T "title-$i"
     tap save >/dev/null
+    # The generation this save wrote, which is the newest by its name.
+    written+=("$(ls "$(SNAPSHOT_DIR)" | grep '^state\.[0-9]\{8\}-[0-9]\{6\}\.json$' | sort | tail -1)")
   done
   [ "$(generation_count)" -eq 30 ]
+  for i in 0 1 2 3 4; do [ ! -e "$(SNAPSHOT_DIR)/${written[$i]}" ]; done
+  for ((i = 5; i < 35; i++)); do [ -e "$(SNAPSHOT_DIR)/${written[$i]}" ]; done
+}
+
+@test "the snapshot, its generations and the timer's log are readable only by their owner" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window private "$a"
+  tap save >/dev/null
+  generation="$(ls "$(SNAPSHOT_DIR)" | grep '^state\.[0-9]\{8\}-[0-9]\{6\}\.json$' | head -1)"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 test -s "$HOME/.local/state/tmux-agent-panes/daemon.log"
+
+  [ "$(mode_of "$(snapshot)")" = 600 ]
+  [ "$(mode_of "$(SNAPSHOT_DIR)/$generation")" = 600 ]
+  [ "$(mode_of "$HOME/.local/state/tmux-agent-panes/daemon.log")" = 600 ]
 }
 
 @test "a save whose only change is a pane's status writes no generation" {

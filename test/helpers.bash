@@ -472,3 +472,8 @@ json.dump({"version": 1, "sessions": [{"name": "se" + e, "windows": [
     {"index": "1", "name": "wi" + e, "layout": "", "panes": panes}]}]}, open(path, "w"))
 PY
 }
+
+# A file's permission bits, in octal, such as 600.
+mode_of() {
+  if [ "$(uname)" = Darwin ]; then stat -f %Lp "$1"; else stat -c %a "$1"; fi
+}
