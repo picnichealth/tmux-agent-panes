@@ -41,7 +41,9 @@ doctor_in_pane() { TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= tap doctor;
   env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
   wait_until 10 timer_server_recorded
   run doctor_in_pane
-  assert_contains "$output" "it watches the tmux server at $TMUX_TMPDIR"
+  # The path with symlinks resolved, as tmux resolves it, because macOS's /tmp
+  # is a symlink.
+  assert_contains "$output" "it watches the tmux server at $(cd "$TMUX_TMPDIR" && pwd -P)/tmux-$(id -u)/default"
   assert_contains "$output" "/default, which has no panes"
   assert_contains "$output" "set TMUX_AGENT_PANES_SOCKET"
   assert_contains "$output" "tmux-agent-panes-daemon restart"
