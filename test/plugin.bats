@@ -300,3 +300,14 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   refute_contains "$env_of_timer" " TMUX="
   refute_contains "$env_of_timer" " TMUX_PANE="
 }
+
+@test "the timer the hook starts watches the server TMUX_AGENT_PANES_SOCKET names" {
+  # The README tells someone whose tmux server runs on a named socket to set
+  # the variable in the environment Claude Code runs in, which the hook passes
+  # on to the timer.
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_AGENT_PANES_SOCKET=tap-named
+  wait_until 15 timer_runs_from "$REPO"
+  pid="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
+  wait_until 10 grep -qx "$pid" "$HOME/.local/state/tmux-agent-panes/daemon.server"
+  [ "$(sed -n 2p "$HOME/.local/state/tmux-agent-panes/daemon.server")" = tap-named ]
+}

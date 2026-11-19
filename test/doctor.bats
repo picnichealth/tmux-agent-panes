@@ -28,6 +28,30 @@ teardown() { tmux -L tap-other kill-server >/dev/null 2>&1 || true; cleanup; }
   assert_contains "$output" "timer running"
 }
 
+# TMUX as a pane of the test's server sees it, so doctor runs as if in one.
+test_pane_tmux() { printf '%s,0,0' "$(tx display-message -p '#{socket_path}')"; }
+timer_server_recorded() { [ -n "$(sed -n 1p "$HOME/.local/state/tmux-agent-panes/daemon.server" 2>/dev/null)" ]; }
+
+@test "doctor warns when the timer watches a server with no panes and this pane's server has some" {
+  # Started without TMUX_AGENT_PANES_SOCKET, the timer watches the default
+  # server under this test's TMUX_TMPDIR, where nothing runs.
+  env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  TMUX="$(test_pane_tmux)" run tap doctor
+  assert_contains "$output" "it watches the default tmux server, which has no panes"
+  assert_contains "$output" "set TMUX_AGENT_PANES_SOCKET"
+  assert_contains "$output" "tmux-agent-panes-daemon restart"
+}
+
+@test "doctor doesn't warn when the timer watches the server this pane runs in" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  [ "$(sed -n 2p "$HOME/.local/state/tmux-agent-panes/daemon.server")" = "$SOCK" ]
+  TMUX="$(test_pane_tmux)" run tap doctor
+  assert_contains "$output" "timer running (pid"
+  refute_contains "$output" "TMUX_AGENT_PANES_SOCKET"
+}
+
 @test "doctor reports every live session as saved" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window one "$a"

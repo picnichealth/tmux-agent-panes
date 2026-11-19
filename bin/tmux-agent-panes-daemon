@@ -62,6 +62,11 @@ validate_interval() {
 # directory, which is where pidfiles and logs belong.
 PIDFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.pid"
 LOGFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.log"
+# Which tmux server the running timer watches, for `doctor`: the timer's pid on
+# the first line, and on the second the TMUX_AGENT_PANES_SOCKET it started
+# with, empty for the default server. A timer keeps the environment it started
+# with, so doctor reads this file rather than its own environment.
+SERVERFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.server"
 OPTOUT_MARKER="${HOME}/.claude/no-tmux-agent-panes"
 
 # This script's own path, made absolute, because the timer starts it again from
@@ -184,7 +189,8 @@ is_running_here() {
 # The socket has to be selected the same way the tool selects it, or the probe
 # and the save ask two different servers: the tool routes every tmux call
 # through `tmux -L "$TMUX_AGENT_PANES_SOCKET"` when that variable is set, which
-# is what a test run does to point the timer at a throwaway server. It passes
+# is how someone whose tmux server runs on a named socket points the timer at
+# it, and how a test run points it at a throwaway server. It passes
 # -u like the tool's tmux_cmd, so the two make the same kind of client call.
 #
 # Bounded like the save below, because a server that has stopped answering would
@@ -283,6 +289,7 @@ SAVE_OUT=""
 run_daemon() {
   validate_interval
   log "Daemon started (PID: $$, interval: ${INTERVAL}s, tool: ${TOOL:-none})"
+  printf '%s\n%s\n' "$$" "${TMUX_AGENT_PANES_SOCKET:-}" > "$SERVERFILE" 2>/dev/null || true
 
   cleanup() {
     trap - TERM INT EXIT
@@ -292,6 +299,7 @@ run_daemon() {
     [ -z "$SAVE_OUT" ] || rm -f "$SAVE_OUT"
     # Only our own pidfile. One naming another daemon belongs to that daemon.
     [ "$(cat "$PIDFILE" 2>/dev/null)" != "$$" ] || rm -f "$PIDFILE"
+    [ "$(sed -n 1p "$SERVERFILE" 2>/dev/null)" != "$$" ] || rm -f "$SERVERFILE"
     exit 0
   }
   trap cleanup TERM INT EXIT
