@@ -235,3 +235,60 @@ PY
   assert_contains "$output" "has a transcript with no cwd"
   refute_contains "$output" $'\033'
 }
+
+@test "a tab in a pane's directory or its window's name doesn't move values into other saved fields" {
+  a="$(new_uuid)"
+  d="$HOME/t"$'\t'"X"$'\t'"Y"$'\t'"codex"
+  mkdir -p "$d"
+  write_transcript "$a" "$d"
+  # tmux prints a window name given with -n with its tabs, as it does a
+  # directory.
+  pane="$(tx new-window -d -P -F '#{pane_id}' -t work -n "ta"$'\t'"b"$'\t'"bed" -c "$d" "claude --resume $a")"
+  wait_until 10 claude_running "$a"
+  title="$(tx display-message -p -t "$pane" '#{pane_title}')"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" "$a" "$HOME/t X Y codex" "$title" <<'PY'
+import json, sys
+path, sid, cwd, title = sys.argv[1:5]
+windows = [w for s in json.load(open(path))["sessions"] for w in s["windows"]]
+assert [w["name"] for w in windows] == ["ta b bed"], windows
+panes = [p for w in windows for p in w["panes"]]
+assert len(panes) == 1, panes
+p = panes[0]
+assert (p["session_id"], p["tool"], p["active"], p["status"]) == (sid, "claude", True, "idle"), p
+assert p["cwd"] == cwd, p
+assert p["title"] == title, p
+PY
+}
+
+@test "a line or record separator in a session name stays inside its own pane" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  claude_window two "$b"
+  # A record separator followed by the other session's id, a Unicode line
+  # separator, a carriage return and a tab.
+  set_registry_field "$b" name "nice"$'\x1e'"$a"$'\xe2\x80\xa8'"tail"$'\r'"cr"$'\t'"tab"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" "$a" "$b" "$HOME" <<'PY'
+import json, sys
+path, a, b, home = sys.argv[1:5]
+d = json.load(open(path))
+assert [s["name"] for s in d["sessions"]] == ["work"], d
+panes = {p["session_id"]: p for s in d["sessions"] for w in s["windows"] for p in w["panes"]}
+assert set(panes) == {a, b}, panes
+assert panes[b]["name"] == f"nice {a} tail cr tab", panes[b]
+assert panes[b]["cwd"] == home, panes[b]
+PY
+
+  tx kill-window -t work:two
+  : > "$HOME/stub-launches.log"
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(cat "$HOME/stub-launches.log")" "--resume $b"
+  refute_contains "$(cat "$HOME/stub-launches.log")" "--resume $a"
+}

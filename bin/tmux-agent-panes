@@ -883,16 +883,15 @@ print(found)
   printf '%s\n' "$cwd"
 }
 
-# Strip what would corrupt the rows file cmd_save builds: it is tab-delimited
-# and newline-separated, and the rows restore reads are \x1f-joined.
-# session_info_for_pid strips tab and \x1f from the registry fields it returns —
-# not newline, which survives there only because the `read` that consumes its
-# output truncates at one. A value that reaches a row without any of this shifts
-# every field after itself, or splits one pane into two.
+# Replace with a space each control character in $1, which would corrupt the
+# rows file cmd_save builds: it is tab-delimited and newline-separated, Python
+# reads a carriage return in it as a newline, and the rows restore reads are
+# \x1f-joined and \x1e-separated. A value that reaches a row without this
+# shifts every field after itself, or splits one pane into two. The Python that
+# reads the rows replaces the Unicode line separators too, because a bash
+# pattern can't be relied on to match a multibyte character.
 sanitize_field() {
-  local v="$1"
-  v="${v//$'\t'/ }"; v="${v//$'\n'/ }"; v="${v//$'\x1f'/ }"
-  printf '%s' "$v"
+  printf '%s' "${1//[[:cntrl:]]/ }"
 }
 
 # Print the main checkout that directory $1 belongs to, or nothing.
@@ -1321,8 +1320,13 @@ cmd_save() {
   # the exit status never reaches the loop, so a server that stops answering
   # between the probe above and this call would otherwise be reported as a
   # server holding no agent panes.
+  #
+  # The directory comes last, because tmux prints it with any tab in it, and
+  # the `read` below gives the last field the rest of the line. A window name
+  # keeps its tabs too, so it is read from the layouts below instead. tmux
+  # escapes a session name and refuses a title with a control character.
   local panes_raw
-  panes_raw="$(tmux_cmd list-panes -a -F '#{session_name}	#{window_index}	#{window_name}	#{pane_id}	#{pane_pid}	#{pane_current_path}	#{pane_title}' 2>/dev/null)" ||
+  panes_raw="$(tmux_cmd list-panes -a -F '#{session_name}	#{window_index}	#{pane_id}	#{pane_pid}	#{pane_title}	#{pane_current_path}' 2>/dev/null)" ||
     die "could not read panes from the tmux server — leaving the snapshot untouched"
 
   # What the previous snapshot recorded, as "<session id><tab><checkout>" lines.
@@ -1346,8 +1350,8 @@ cmd_save() {
   prev_repos="$(snapshot_repos "$SNAP_DIR/$STATE_NAME.json" 2>/dev/null || true)"
 
   local rows="" total=0 unresolved=0 unidentified=0 substantive=0 isolated=0
-  local sess widx wname pane_id pane_pid pane_path pane_title agent cpid tool uuid sname scwd sstatus info active lcwd lcwd_rc live_cwd srepo
-  while IFS=$'\t' read -r sess widx wname pane_id pane_pid pane_path pane_title; do
+  local sess widx pane_id pane_pid pane_path pane_title agent cpid tool uuid sname scwd sstatus info active lcwd lcwd_rc live_cwd srepo
+  while IFS=$'\t' read -r sess widx pane_id pane_pid pane_title pane_path; do
     [ -n "$pane_pid" ] || continue
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
     [ -n "$agent" ] || continue
@@ -1439,7 +1443,12 @@ cmd_save() {
     elif session_has_activity "$uuid"; then
       substantive=$((substantive + 1)); active=1
     fi
-    rows+="$sess"$'\t'"$widx"$'\t'"$wname"$'\t'"$uuid"$'\t'"$sname"$'\t'"$scwd"$'\t'"$srepo"$'\t'"$pane_title"$'\t'"$active"$'\t'"$tool"$'\t'"$sstatus"$'\n'
+    # Every field goes through sanitize_field, which the row's format needs.
+    local field row=""
+    for field in "$sess" "$widx" "$uuid" "$sname" "$scwd" "$srepo" "$pane_title" "$active" "$tool" "$sstatus"; do
+      row+="${row:+$'\t'}$(sanitize_field "$field")"
+    done
+    rows+="$row"$'\n'
   done <<<"$panes_raw"
 
   # A save that found no agent panes is ignored, whatever the reason. A zero
@@ -1499,7 +1508,9 @@ cmd_save() {
   # empty result reads as every window having no layout, and every window would
   # then be written with an empty one, costing the geometry of a restore.
   local layouts
-  layouts="$(tmux_cmd list-windows -a -F '#{session_name}	#{window_index}	#{window_layout}' 2>/dev/null)" ||
+  # The window's name comes last, for the reason the pane walk puts the
+  # directory last.
+  layouts="$(tmux_cmd list-windows -a -F '#{session_name}	#{window_index}	#{window_layout}	#{window_name}' 2>/dev/null)" ||
     die "could not read window layouts from the tmux server — leaving the snapshot untouched"
 
   # The snapshot records its format as "version", SNAPSHOT_VERSION. The rules
@@ -1521,18 +1532,27 @@ cmd_save() {
 import json, os, re, sys, tempfile
 out, rowsfile = sys.argv[1:3]
 
-layouts = {}
-for line in os.environ.get("TCP_LAYOUTS", "").splitlines():
-    parts = line.split("\t")
-    if len(parts) == 3:
+# Each field without the characters that end a line or a record: the control
+# characters, which the shell replaced already, and the Unicode line and
+# paragraph separators. Split on "\n" only, because splitlines() also splits
+# on those characters, and a session name holding one became a pane of its own.
+def clean(field):
+    return re.sub("[\x00-\x1f\x7f\x85\u2028\u2029]", " ", field)
+
+layouts, names = {}, {}
+for line in os.environ.get("TCP_LAYOUTS", "").split("\n"):
+    parts = line.split("\t", 3)
+    if len(parts) == 4:
         layouts[(parts[0], parts[1])] = parts[2]
+        names[(parts[0], parts[1])] = clean(parts[3])
 
 sessions = {}
-for line in open(rowsfile).read().splitlines():
+for line in open(rowsfile).read().split("\n"):
     if not line.strip():
         continue
-    parts = (line.split("\t") + [""] * 11)[:11]
-    sess, widx, wname, uuid, name, cwd, repo, title, active, tool, status = parts
+    parts = [clean(f) for f in (line.split("\t") + [""] * 10)[:10]]
+    sess, widx, uuid, name, cwd, repo, title, active, tool, status = parts
+    wname = names.get((sess, widx), "")
     # Strip the status prefix Claude puts on a pane title (spinner braille, "✳ ").
     title = re.sub(r"^[\s✀-➿⠀-⣿*·]+", "", title) or title
     win = sessions.setdefault(sess, {}).setdefault(widx, {
@@ -1634,7 +1654,8 @@ quote_resume_arg() {
 # recovery after a reboot: nothing is live, so nothing is skipped.
 live_agent_panes() {
   local pane_pid win pane_title pane_path agent cpid tool info sid
-  while IFS=$'\t' read -r pane_pid win pane_path pane_title; do
+  # The directory comes last, for the reason cmd_save's pane walk gives.
+  while IFS=$'\t' read -r pane_pid win pane_title pane_path; do
     [ -n "$pane_pid" ] || continue
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
     [ -n "$agent" ] || continue
@@ -1653,7 +1674,7 @@ live_agent_panes() {
     fi
     [ -n "$sid" ] || continue
     printf '%s\t%s\n' "$sid" "$win"
-  done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{session_name}:#{window_index}	#{pane_current_path}	#{pane_title}' 2>/dev/null || true)
+  done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{session_name}:#{window_index}	#{pane_title}	#{pane_current_path}' 2>/dev/null || true)
   return 0
 }
 
@@ -1884,7 +1905,7 @@ import json, os, sys
 # the window holding its survivors, so the window is discarded here — see "A
 # partly-live window gets its missing panes in a new window" in README.md.
 live = set()
-for line in os.environ.get("TCP_LIVE_PANES", "").splitlines():
+for line in os.environ.get("TCP_LIVE_PANES", "").split("\n"):
     sid, _, _win = line.partition("\t")
     if sid:
         live.add(sid)
@@ -2520,7 +2541,7 @@ cmd_doctor() {
     # snapshot. As in save, only the shallowest agent in a pane counts, so a
     # `codex exec` run inside a Claude session isn't taken for a session of its
     # own. Claude panes attached to a background session are found here too.
-    while IFS=$'\t' read -r cxpane cxpath cxtitle; do
+    while IFS=$'\t' read -r cxpane cxtitle cxpath; do
       [ -n "$cxpane" ] || continue
       cxagent="$(agent_pid_for_pane "$cxpane" || true)"
       [ -n "$cxagent" ] || continue
@@ -2547,7 +2568,7 @@ cmd_doctor() {
       fi
       sid="${cxinfo%%$'\x1f'*}"
       live_in_tmux="${live_in_tmux}${sid}	codex"$'\n'
-    done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{pane_current_path}	#{pane_title}' 2>/dev/null || true)
+    done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{pane_title}	#{pane_current_path}' 2>/dev/null || true)
 
     # A Claude process whose registry entry gives no session id, or that no
     # entry describes, which save and restore identify by the session id in its
@@ -2643,7 +2664,7 @@ for f, v in newer:
 # Live sessions, resolved and classified by the shell above.
 def sessions(var):
     out = {}
-    for line in os.environ.get(var, '').splitlines():
+    for line in os.environ.get(var, '').split('\n'):
         if not line:
             continue
         sid, _, name = line.partition('\t')
