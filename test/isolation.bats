@@ -28,6 +28,18 @@ teardown() { cleanup; }
   refute_contains "$output" "PATH resolves tmux-agent-panes"
 }
 
+@test "cleanup leaves a TMUX_TMPDIR alone when isolate hasn't run" {
+  # A fixture that fails before isolate leaves the developer's own settings in
+  # place, which teardown's cleanup then sees. These stand in for them.
+  export HOME="$BATS_TEST_TMPDIR/developer-home" XDG_STATE_HOME="$BATS_TEST_TMPDIR/developer-home/.local/state"
+  export TMUX_TMPDIR="$BATS_TEST_TMPDIR/developer-tmux"
+  mkdir -p "$TMUX_TMPDIR" "$HOME"
+
+  cleanup
+
+  [ -d "$TMUX_TMPDIR" ]
+}
+
 @test "isolate keeps the bash that was first on PATH first" {
   # CI picks the bash a run uses by putting it first on PATH, so the scripts'
   # `#!/usr/bin/env bash` has to keep finding it.

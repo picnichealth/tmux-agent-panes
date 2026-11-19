@@ -1721,6 +1721,9 @@ live_agent_panes() {
       if [ -z "$info" ]; then
         local candidate
         while IFS= read -r candidate; do
+          # A second read can find one session left, printed with its rollout
+          # path after a unit separator, and that session is running too.
+          candidate="${candidate%%$'\x1f'*}"
           [ -z "$candidate" ] || printf '%s\t%s\n' "$candidate" "$win"
         done < <(codex_session_from_open_files "$cpid" || true)
         continue
@@ -2585,41 +2588,35 @@ cmd_doctor() {
   # the one it started with. A timer that recorded nothing, or a doctor run
   # outside tmux, is not checked.
   #
-  # The two servers are compared by socket path. With TMUX_AGENT_PANES_SOCKET
-  # set, doctor reaches only the server it names, as every other call here
-  # does, so a timer that watches any other server is reported without asking
-  # that server anything. With it unset, doctor's server is the pane's, and the
-  # timer's server is asked whether it has panes, which is the one tmux call in
-  # this file that bypasses tmux_cmd on purpose: it reads, and only a server
-  # the timer itself already talks to.
+  # The two servers are compared by socket path: the one the timer recorded,
+  # and the one tmux reports for doctor's own server. With
+  # TMUX_AGENT_PANES_SOCKET set, doctor reaches only the server it names, as
+  # every other call here does, so a timer that watches any other server is
+  # reported without asking that server anything. With it unset, doctor's
+  # server is the pane's, and the timer's server is asked whether it has
+  # panes, which is the one tmux call in this file that bypasses tmux_cmd on
+  # purpose: it reads, and only a server the timer itself already talks to.
   local timer_server_file="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.server"
   local timer_label="" timer_path="" doctor_path=""
-  # The socket path of the tmux server named $1, as `tmux -L` finds it: under
-  # tmux-<uid> in TMUX_TMPDIR, which tmux resolves through symlinks.
-  tmux_socket_path_named() {
-    local dir="${TMUX_TMPDIR:-/tmp}"
-    dir="$(cd "$dir" 2>/dev/null && pwd -P)" || dir="${TMUX_TMPDIR:-/tmp}"
-    printf '%s/tmux-%s/%s' "${dir%/}" "$(id -u)" "$1"
-  }
   # True when the timer watches another server than the one doctor checks, and
   # doctor's server has panes. With TMUX_AGENT_PANES_SOCKET unset, also only
   # when the timer's server has none.
   timer_watches_another_server() {
-    local name path out probe_bin
+    local name out probe_bin
     [ -n "$daemon_pid" ] && [ -n "${TMUX:-}" ] && [ -f "$timer_server_file" ] || return 1
     [ "$(sed -n 1p "$timer_server_file" 2>/dev/null)" = "$daemon_pid" ] || return 1
     name="$(sed -n 2p "$timer_server_file" 2>/dev/null)"
-    path="$(sed -n 3p "$timer_server_file" 2>/dev/null)"
+    timer_path="$(sed -n 3p "$timer_server_file" 2>/dev/null)"
+    [ -n "$timer_path" ] || return 1
     if [ -n "$name" ]; then
-      timer_path="$(tmux_socket_path_named "$name")" timer_label="the tmux server named '$(printable "$name")'"
-    elif [ -n "$path" ]; then
-      timer_path="$path" timer_label="the tmux server at $(printable "$path")"
+      timer_label="the tmux server named '$(printable "$name")'"
     else
-      timer_path="$(tmux_socket_path_named default)" timer_label="the default tmux server"
+      timer_label="the tmux server at $(printable "$timer_path")"
     fi
-    if [ -n "$TMUX_SOCKET" ]; then doctor_path="$(tmux_socket_path_named "$TMUX_SOCKET")"; else doctor_path="${TMUX%%,*}"; fi
-    [ "$timer_path" != "$doctor_path" ] || return 1
-    [ -n "$(tmux_cmd list-panes -a 2>/dev/null)" ] || return 1
+    # The first pane's socket path, which is also whether doctor's server has
+    # a pane. sed rather than head, so tmux isn't cut off mid-write.
+    doctor_path="$(tmux_cmd list-panes -a -F '#{socket_path}' 2>/dev/null | sed -n 1p)" || return 1
+    [ -n "$doctor_path" ] && [ "$timer_path" != "$doctor_path" ] || return 1
     [ -z "$TMUX_SOCKET" ] || return 0
     # Bounded where timeout or gtimeout exists, because a server that has
     # stopped answering would otherwise hold doctor.

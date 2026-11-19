@@ -41,7 +41,8 @@ doctor_in_pane() { TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= tap doctor;
   env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
   wait_until 10 timer_server_recorded
   run doctor_in_pane
-  assert_contains "$output" "it watches the default tmux server, which has no panes"
+  assert_contains "$output" "it watches the tmux server at $TMUX_TMPDIR"
+  assert_contains "$output" "/default, which has no panes"
   assert_contains "$output" "set TMUX_AGENT_PANES_SOCKET"
   assert_contains "$output" "tmux-agent-panes-daemon restart"
 }
@@ -58,8 +59,30 @@ doctor_in_pane() { TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= tap doctor;
   env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
   wait_until 10 timer_server_recorded
   TMUX="$(test_pane_tmux)" run tap doctor
-  assert_contains "$output" "it watches the default tmux server, not the one TMUX_AGENT_PANES_SOCKET names here ('$SOCK')"
+  assert_contains "$output" "/default, not the one TMUX_AGENT_PANES_SOCKET names here ('$SOCK')"
   assert_contains "$output" "tmux-agent-panes-daemon restart"
+}
+
+@test "doctor with TMUX_AGENT_PANES_SOCKET set doesn't ask the timer's server anything" {
+  # The timer's server has a pane, so a doctor that asked it would find one
+  # and say nothing.
+  tmux -L tap-other new-session -d -s other
+  TMUX_AGENT_PANES_SOCKET=tap-other TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  TMUX="$(test_pane_tmux)" run tap doctor
+  assert_contains "$output" "it watches the tmux server named 'tap-other', not the one TMUX_AGENT_PANES_SOCKET names here ('$SOCK')"
+}
+
+@test "doctor tells a timer's server by its socket path, not only its name" {
+  # Another TMUX_TMPDIR, so the timer's tap-test is another server than
+  # doctor's tap-test.
+  other="$(mktemp -d /tmp/tapo.XXXXXX)"
+  TMUX_TMPDIR="$other" TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  TMUX="$(test_pane_tmux)" run tap doctor
+  "$DAEMON" stop >/dev/null
+  rm -r "$other"
+  assert_contains "$output" "it watches the tmux server named '$SOCK', not the one TMUX_AGENT_PANES_SOCKET names here ('$SOCK')"
 }
 
 @test "doctor doesn't warn about a timer started by hand inside the pane's server" {

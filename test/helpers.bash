@@ -36,8 +36,10 @@ isolate() {
   export XDG_STATE_HOME="$HOME/.local/state"
   # A short path of its own: a unix socket path is limited to about 100
   # characters, and BATS_TEST_TMPDIR on macOS is long.
-  TMUX_TMPDIR="$(mktemp -d /tmp/tapt.XXXXXX)"
+  TMUX_TMPDIR="$(mktemp -d /tmp/tapt.XXXXXX)" || return 1
   export TMUX_TMPDIR
+  # What cleanup removes, recorded only once the directory is this test's own.
+  TAP_TMUX_TMPDIR="$TMUX_TMPDIR"
   export TMUX_AGENT_PANES_SOCKET="$SOCK"
   export SHELL=/bin/bash
   export TAP_TEST=1
@@ -126,8 +128,11 @@ kill_test_timers() {
   return 0
 }
 
+# Only after isolate made the directories its own. A fixture that fails before
+# isolate leaves the developer's HOME and TMUX_TMPDIR in place, and stopping
+# the timer or removing that directory would act on theirs.
 cleanup() {
-  [ -n "${TMUX_TMPDIR:-}" ] || return 0
+  [ -n "${TAP_TMUX_TMPDIR:-}" ] && [ "${TMUX_TMPDIR:-}" = "$TAP_TMUX_TMPDIR" ] || return 0
   "$DAEMON" stop >/dev/null 2>&1 || true
   kill_test_timers
   tmux -L "$SOCK" kill-server >/dev/null 2>&1 || true
