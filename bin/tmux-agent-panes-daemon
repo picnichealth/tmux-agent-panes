@@ -63,9 +63,12 @@ validate_interval() {
 PIDFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.pid"
 LOGFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.log"
 # Which tmux server the running timer watches, for `doctor`: the timer's pid on
-# the first line, and on the second the TMUX_AGENT_PANES_SOCKET it started
-# with, empty for the default server. A timer keeps the environment it started
-# with, so doctor reads this file rather than its own environment.
+# the first line, the TMUX_AGENT_PANES_SOCKET it started with on the second, and
+# on the third, when that is empty, the socket path in the TMUX it started
+# with. A timer started by hand inside a pane keeps that pane's TMUX, and every
+# bare tmux call follows it. Both empty means the default server. A timer keeps
+# the environment it started with, so doctor reads this file rather than its
+# own environment.
 SERVERFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.server"
 OPTOUT_MARKER="${HOME}/.claude/no-tmux-agent-panes"
 
@@ -289,7 +292,9 @@ SAVE_OUT=""
 run_daemon() {
   validate_interval
   log "Daemon started (PID: $$, interval: ${INTERVAL}s, tool: ${TOOL:-none})"
-  printf '%s\n%s\n' "$$" "${TMUX_AGENT_PANES_SOCKET:-}" > "$SERVERFILE" 2>/dev/null || true
+  local inherited=""
+  [ -n "${TMUX_AGENT_PANES_SOCKET:-}" ] || inherited="${TMUX:-}"
+  printf '%s\n%s\n%s\n' "$$" "${TMUX_AGENT_PANES_SOCKET:-}" "${inherited%%,*}" > "$SERVERFILE" 2>/dev/null || true
 
   cleanup() {
     trap - TERM INT EXIT

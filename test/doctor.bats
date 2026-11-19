@@ -43,6 +43,23 @@ timer_server_recorded() { [ -n "$(sed -n 1p "$HOME/.local/state/tmux-agent-panes
   assert_contains "$output" "tmux-agent-panes-daemon restart"
 }
 
+@test "doctor doesn't warn about a timer started by hand inside the pane's server" {
+  # Started inside a pane with no TMUX_AGENT_PANES_SOCKET, the timer follows
+  # TMUX to that pane's server, while the default server has nothing.
+  TMUX="$(test_pane_tmux)" env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  TMUX="$(test_pane_tmux)" run tap doctor
+  assert_contains "$output" "timer running (pid"
+  refute_contains "$output" "TMUX_AGENT_PANES_SOCKET"
+}
+
+@test "doctor's warning names the socket of the pane's server" {
+  env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  TMUX="$(test_pane_tmux)" run tap doctor
+  assert_contains "$output" "'$SOCK' if it was started with tmux -L $SOCK"
+}
+
 @test "doctor doesn't warn when the timer watches the server this pane runs in" {
   TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
   wait_until 10 timer_server_recorded

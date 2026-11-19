@@ -2576,15 +2576,16 @@ cmd_doctor() {
     ns_daemon="$(readlink "$proc_dir/$daemon_pid/ns/mnt" 2>/dev/null || true)"
   fi
   # A timer watches one tmux server: the one TMUX_AGENT_PANES_SOCKET named in
-  # the environment it started with, or else the default server. It doesn't
-  # follow the pane it was started from, so where the tmux server runs on a
-  # named socket and the variable wasn't set for the timer, the timer saves
-  # nothing. The timer records the server it watches in daemon.server beside
-  # its pidfile. doctor's own environment can differ from the timer's, which
-  # keeps the one it started with. A timer that recorded nothing, or a doctor
-  # run outside tmux, is not checked.
+  # the environment it started with, else the one TMUX named there, which is a
+  # timer started by hand inside a pane, else the default server. The plugin's
+  # hook starts it without TMUX, so where the tmux server runs on a named
+  # socket and the variable wasn't set for the timer, the timer saves nothing.
+  # The timer records the server it watches in daemon.server beside its
+  # pidfile. doctor's own environment can differ from the timer's, which keeps
+  # the one it started with. A timer that recorded nothing, or a doctor run
+  # outside tmux, is not checked.
   local timer_server_file="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.server"
-  local timer_socket="" probe_bin
+  local timer_socket="" timer_socket_path="" probe_bin
   probe_bin="$(command -v timeout || command -v gtimeout || true)"
   # Whether the server that the tmux command in "$@" reaches has a pane. Bounded
   # where timeout or gtimeout exists, because a server that has stopped
@@ -2601,9 +2602,12 @@ cmd_doctor() {
     [ -n "$daemon_pid" ] && [ -n "${TMUX:-}" ] && [ -f "$timer_server_file" ] || return 1
     [ "$(sed -n 1p "$timer_server_file" 2>/dev/null)" = "$daemon_pid" ] || return 1
     timer_socket="$(sed -n 2p "$timer_server_file" 2>/dev/null)"
+    timer_socket_path="$(sed -n 3p "$timer_server_file" 2>/dev/null)"
     tmux_has_panes tmux -u -S "${TMUX%%,*}" list-panes -a || return 1
     if [ -n "$timer_socket" ]; then
       if tmux_has_panes env -u TMUX -u TMUX_PANE tmux -u -L "$timer_socket" list-panes -a; then return 1; fi
+    elif [ -n "$timer_socket_path" ]; then
+      if tmux_has_panes env -u TMUX -u TMUX_PANE tmux -u -S "$timer_socket_path" list-panes -a; then return 1; fi
     else
       if tmux_has_panes env -u TMUX -u TMUX_PANE tmux -u list-panes -a; then return 1; fi
     fi
@@ -2619,11 +2623,16 @@ cmd_doctor() {
     say_warn "timer running (pid $daemon_pid) from ${daemon_script/#$HOME/$tilde}, which no longer exists — every save it starts fails"
     printf '          replace it: %s restart\n' "$(dirname "$self")/tmux-agent-panes-daemon"
   elif timer_watches_another_server; then
-    local watched="the default tmux server"
-    [ -z "$timer_socket" ] || watched="the tmux server named '$(printable "$timer_socket")'"
-    say_warn "timer running (pid $daemon_pid), but it watches $watched, which has no panes, while the server this pane runs in ($(printable "${TMUX%%,*}")) has some — the timer snapshots nothing"
-    printf '          set TMUX_AGENT_PANES_SOCKET to the name this server was started with (tmux -L <name>) where the timer starts, then run: %s restart\n' \
-      "$(dirname "$self")/tmux-agent-panes-daemon"
+    local watched="the default tmux server" pane_socket="${TMUX%%,*}"
+    if [ -n "$timer_socket" ]; then
+      watched="the tmux server named '$(printable "$timer_socket")'"
+    elif [ -n "$timer_socket_path" ]; then
+      watched="the tmux server at $(printable "$timer_socket_path")"
+    fi
+    say_warn "timer running (pid $daemon_pid), but it watches $watched, which has no panes, while the server this pane runs in ($(printable "$pane_socket")) has some — the timer snapshots nothing"
+    # A server started with `tmux -L <name>` listens on a socket named <name>.
+    printf "          where the timer starts, set TMUX_AGENT_PANES_SOCKET to this server's name, '%s' if it was started with tmux -L %s, then run: %s restart\n" \
+      "$(printable "${pane_socket##*/}")" "$(printable "${pane_socket##*/}")" "$(dirname "$self")/tmux-agent-panes-daemon"
   elif [ -n "$daemon_pid" ]; then
     say_ok "timer running (pid $daemon_pid) — a closed pane is recorded within its interval"
   elif [ "$plugin_on" -eq 1 ] && [ ! -e "$HOME/.claude/no-tmux-agent-panes" ]; then

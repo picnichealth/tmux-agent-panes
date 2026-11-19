@@ -420,13 +420,13 @@ restored_client_that_moved_on() {
   tx new-window -d -t work -n two -c "$HOME" \
     "exec 3<\"$ra\" 4<\"$rb\"; exec \"$HOME/.stub/sleepers/codex\" \"$HOME/.stub/sleep-for\" 900"
   wait_until 10 pane_runs work:two codex
-  # A snapshot from before the process held both, with one of them.
+  # A snapshot from before the process held both, with each of them in a pane.
   mkdir -p "$(SNAPSHOT_DIR)"
-  python3 - "$(snapshot)" "$a" "$HOME" <<'PY'
+  python3 - "$(snapshot)" "$a" "$b" "$HOME" <<'PY'
 import json, sys
-path, sid, home = sys.argv[1:4]
+path, sa, sb, home = sys.argv[1:5]
 panes = [{"session_id": sid, "name": None, "cwd": home, "repo": "", "title": "t",
-          "active": True, "tool": "codex", "status": None}]
+          "active": True, "tool": "codex", "status": None} for sid in (sa, sb)]
 json.dump({"version": 1, "sessions": [{"name": "work", "windows": [
     {"index": "7", "name": "older", "layout": "", "panes": panes}]}]}, open(path, "w"))
 PY
@@ -435,4 +435,5 @@ PY
   run tap restore
   [ "$status" -eq 0 ]
   refute_contains "$(cat "$HOME/stub-launches.log")" "codex resume $a"
+  refute_contains "$(cat "$HOME/stub-launches.log")" "codex resume $b"
 }
