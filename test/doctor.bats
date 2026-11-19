@@ -4,7 +4,7 @@
 load helpers
 
 setup() { isolate; start_server; }
-teardown() { tmux -L tap-other kill-server >/dev/null 2>&1 || true; cleanup; }
+teardown() { cleanup; }
 
 @test "doctor finds the save hooks for Claude Code and Codex" {
   mkdir -p "$HOME/.codex"
@@ -85,6 +85,19 @@ doctor_in_pane() { TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= tap doctor;
   "$DAEMON" stop >/dev/null
   rm -r "$other"
   assert_contains "$output" "it watches the tmux server named '$SOCK', not the one TMUX_AGENT_PANES_SOCKET names here ('$SOCK')"
+}
+
+@test "teardown leaves a tap-other server alone when isolate didn't make its directory" {
+  # Stands in for the developer's socket directory, with a server named as the
+  # second server these tests start.
+  developer="$(mktemp -d /tmp/tapd.XXXXXX)"
+  TMUX_TMPDIR="$developer" tmux -f /dev/null -L tap-other new-session -d 'sleep 60'
+  # What teardown sees when isolate failed before it made TMUX_TMPDIR.
+  TAP_TMUX_TMPDIR="" TMUX_TMPDIR="$developer" teardown
+  TMUX_TMPDIR="$developer" run tmux -L tap-other has-session
+  TMUX_TMPDIR="$developer" tmux -L tap-other kill-server >/dev/null 2>&1 || true
+  rm -rf "$developer"
+  [ "$status" -eq 0 ]
 }
 
 @test "doctor doesn't warn about a timer started by hand inside the pane's server" {

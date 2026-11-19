@@ -15,6 +15,8 @@ TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 # server, and a bare `tmux` command follows it whatever TMUX_TMPDIR says.
 isolate() {
   unset TMUX TMUX_PANE
+  # cleanup acts on both, so neither may come from the developer's shell.
+  unset STANDIN TAP_TMUX_TMPDIR
   # BASH_ENV names a file every non-interactive bash sources, and a pane's
   # `bash -c "claude …"` is one. A user's rc file there can define a `claude`
   # function that would run instead of the stub.
@@ -136,6 +138,8 @@ cleanup() {
   "$DAEMON" stop >/dev/null 2>&1 || true
   kill_test_timers
   tmux -L "$SOCK" kill-server >/dev/null 2>&1 || true
+  # The second server some doctor tests start.
+  tmux -L tap-other kill-server >/dev/null 2>&1 || true
   pkill -f "$HOME/.stub/sleepers/" >/dev/null 2>&1 || true
   [ -z "${STANDIN:-}" ] || kill "$STANDIN" >/dev/null 2>&1 || true
   rm -rf "$TMUX_TMPDIR"
