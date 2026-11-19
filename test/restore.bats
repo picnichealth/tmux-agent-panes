@@ -56,11 +56,21 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
 }
 
+# Start a process that looks like a running restore, a script named
+# tmux-agent-panes run with `restore`, and set holder to its pid. It sleeps a
+# second at a time, so that no child outlives it once it is killed, and fd 3,
+# which bats reads, is closed.
+start_restore_holder() {
+  mkdir -p "$HOME/holder"
+  printf 'while :; do sleep 1; done\n' > "$HOME/holder/tmux-agent-panes"
+  bash "$HOME/holder/tmux-agent-panes" restore 3>&- &
+  holder=$!
+}
+
 @test "restore refuses to run while another restore holds the lock" {
   save_pair
   tx kill-server
-  sleep 300 &
-  holder=$!
+  start_restore_holder
   mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
   printf '%s' "$holder" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
   : > "$HOME/stub-launches.log"
@@ -75,8 +85,7 @@ launches() { cat "$HOME/stub-launches.log"; }
 @test "restore refuses a held lock where mkdir doesn't fail on an existing directory" {
   save_pair
   tx kill-server
-  sleep 300 &
-  holder=$!
+  start_restore_holder
   mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
   printf '%s' "$holder" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
   : > "$HOME/stub-launches.log"
@@ -87,6 +96,23 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$status" -ne 0 ]
   assert_contains "$output" "another restore is running (pid $holder)"
   [ ! -s "$HOME/stub-launches.log" ]
+}
+
+@test "restore takes over a lock whose pid now belongs to something else" {
+  # After a restart, the pid a lock names can belong to an unrelated process.
+  save_pair
+  tx kill-server
+  sleep 300 3>&- &
+  other=$!
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  printf '%s' "$other" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  kill "$other"
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "another restore"
+  assert_contains "$(launches)" "--resume $A"
 }
 
 @test "restore takes over a lock whose restore is gone, and releases it" {
@@ -170,6 +196,29 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
   # Both windows carry the saved name, each with one pane.
   [ "$(tx list-windows -t work -F '#{window_name} #{window_panes}')" = "$(printf 'pair 1\npair 1')" ]
+}
+
+@test "a partly running window's missing panes get an even split, not part of the saved layout" {
+  A="$(new_uuid)"; B="$(new_uuid)"; C="$(new_uuid)"
+  for id in "$A" "$B" "$C"; do write_transcript "$id" "$HOME"; done
+  claude_window trio "$A"
+  claude_split trio "$B"
+  claude_split trio "$C"
+  # Stacked, which an even split of the two missing panes, side by side, isn't.
+  tx select-layout -t work:trio even-vertical
+  tap save >/dev/null
+  tx kill-pane -t work:trio.1
+  tx kill-pane -t work:trio.1
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 2 ]
+  rebuilt="$(tx list-windows -t work -F '#{window_index} #{window_panes}' | awk '$2 == 2 { print $1 }')"
+  [ -n "$rebuilt" ]
+  got="$(tx display-message -p -t "work:$rebuilt" '#{window_layout}')"
+  tx select-layout -t "work:$rebuilt" even-horizontal
+  [ "$got" = "$(tx display-message -p -t "work:$rebuilt" '#{window_layout}')" ]
 }
 
 @test "a session with no transcript is resumed by name" {

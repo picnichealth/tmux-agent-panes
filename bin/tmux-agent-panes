@@ -1012,9 +1012,9 @@ trap cleanup_on_exit EXIT
 LOCK_STALE_SECONDS=60
 
 # Seconds since $1 was last modified, or empty if it does not exist. `find
-# -mmin` is not used here: it takes whole minutes and rounds toward zero, so
-# `-mmin +1` does not fire until roughly two minutes have passed — nearly a
-# minute later than a "locks go stale after a minute" rule implies.
+# -mmin` is not used for an age: it rounds the age to whole minutes, and which
+# way depends on the find. macOS's rounds up, and some Linux builds, such as
+# bfs, round down, so `-mmin +1` would fire anywhere from one to two minutes.
 age_seconds() {
   "$PY_BIN" - "$1" <<'PY'
 import os, sys, time
@@ -1165,7 +1165,7 @@ cleanup_restore_lock() {
 
 # Take the restore lock for snapshot $1, or print why not and fail.
 acquire_restore_lock() {
-  local lock="$SNAP_DIR/$1.restore.lock" owner age
+  local lock="$SNAP_DIR/$1.restore.lock" owner age args
   mkdir -p "$SNAP_DIR"
   if ! make_lock_dir "$lock"; then
     # No directory there means the lock couldn't be made at all, not that
@@ -1183,10 +1183,15 @@ acquire_restore_lock() {
           return 1
         fi ;;
       *)
-        if kill -0 "$owner" 2>/dev/null; then
+        # The lock is on the home volume, so it outlives a restart, after
+        # which its pid can belong to an unrelated process. A restore is one
+        # whose command line names this tool.
+        args=""
+        ! kill -0 "$owner" 2>/dev/null || args="$(ps -ww -p "$owner" -o args= 2>/dev/null || true)"
+        case "$args" in *tmux-agent-panes*)
           echo "another restore is running (pid $owner) — wait for it to finish, or remove $lock if it isn't" >&2
-          return 1
-        fi ;;
+          return 1 ;;
+        esac ;;
     esac
     # Abandoned. Claimed by renaming, as the snapshot lock is, so two
     # restores that both find it abandoned can't both remove it. As with the
@@ -1207,9 +1212,10 @@ acquire_restore_lock() {
 
 # True while a restore of $1 is still settling (see RESTORE_SETTLE_MINUTES).
 restore_settling() {
-  local m; m="$(restore_marker "$1")"
+  local m age; m="$(restore_marker "$1")"
   [ -f "$m" ] || return 1
-  [ -z "$(find "$m" -mmin +"$RESTORE_SETTLE_MINUTES" -print -quit 2>/dev/null)" ]
+  age="$(age_seconds "$m")"
+  [ -n "$age" ] && [ "$age" -lt $((10#$RESTORE_SETTLE_MINUTES * 60)) ]
 }
 
 # Keep the newest $KEEP_GENERATIONS generations, delete the rest. The rationale
@@ -1317,6 +1323,11 @@ PY
 }
 
 cmd_save() {
+  # Checked before it is used, because a value that isn't a number would read
+  # as "still settling" on every save after a restore, and nothing would say so.
+  case "$RESTORE_SETTLE_MINUTES" in
+    '' | *[!0-9]*) die "TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES must be a whole number of minutes, got '$RESTORE_SETTLE_MINUTES'" ;;
+  esac
   mkdir -p "$SNAP_DIR"
 
   # A restore is still bringing windows up, so the state is halfway to being
@@ -1703,16 +1714,18 @@ live_agent_panes() {
   return 0
 }
 
-# restore_one_window <continue-busy> <session> <window-name> <layout> <pane-row>...
+# restore_one_window <continue-busy> <session> <window-name> <layout> <saved-panes> <pane-row>...
 # — build one window and launch its panes. <continue-busy> is 1 to give a pane
-# saved as busy CONTINUE_PROMPT, 0 otherwise. Prints the target on success.
+# saved as busy CONTINUE_PROMPT, 0 otherwise. <saved-panes> is how many panes
+# the saved window had, which is more than the rows when some are already
+# running elsewhere. Prints the target on success.
 #
 # It works in four steps: decide each pane's launch line, build every pane,
 # apply the layout, then type the launch lines and confirm them. Building every
 # pane before launching any means a window tmux has no room for is found while
 # its panes are still empty shells, and each agent starts at its final size.
 restore_one_window() {
-  local continue_busy="$1" sess="$2" wname="$3" layout="$4"; shift 4
+  local continue_busy="$1" sess="$2" wname="$3" layout="$4" saved_panes="$5"; shift 5
   local target id sname cwd repo title tool status idfallback launch label shown job filter pid pickers=0 continued=0 attached=0
   local launches=() cwds=() titles=() tools=() panes=() unbuilt=()
 
@@ -1855,15 +1868,18 @@ restore_one_window() {
     unbuilt+=("$(printable "${titles[$i]}"): cd $(printf '%q' "${cwds[$i]}") && ${launches[$i]}")
   done
 
-  # The saved layout only fits when the pane count matches. A window rebuilt
-  # with fewer panes because some are already live gets an even split
-  # instead. One that ran out of room keeps the tiled layout the splits were
-  # made in, because an even split puts every pane in one row, and in a
-  # window that small each pane would be about a column wide.
+  # The saved layout only fits when every saved pane was built. tmux applies
+  # a layout with more cells than the window has panes without complaint, as
+  # a trimmed copy, so a window rebuilt with fewer panes because some are
+  # already live gets an even split instead. One that ran out of room keeps
+  # the tiled layout the splits were made in, because an even split puts
+  # every pane in one row, and in a window that small each pane would be
+  # about a column wide.
   if [ "${#panes[@]}" -gt 1 ]; then
     if [ "${#unbuilt[@]}" -gt 0 ]; then
       tmux_cmd select-layout -t "$target" tiled 2>/dev/null || true
-    elif [ -z "$layout" ] || ! tmux_cmd select-layout -t "$target" "$layout" 2>/dev/null; then
+    elif [ -z "$layout" ] || [ "${#panes[@]}" != "$saved_panes" ] ||
+         ! tmux_cmd select-layout -t "$target" "$layout" 2>/dev/null; then
       tmux_cmd select-layout -t "$target" even-horizontal 2>/dev/null || true
     fi
   fi
@@ -1967,7 +1983,7 @@ for sess in d.get("sessions", []):
                             + [(p.get("tool") or "claude").replace("\x1f", " "),
                                (p.get("status") or "").replace("\x1f", " ")]) for p in keep]
         lines.append("\x1e".join([sess["name"], win.get("index", ""), win.get("name", ""),
-                                  win.get("layout", ""), *rows]))
+                                  win.get("layout", ""), str(len(win.get("panes", []))), *rows]))
 
 print(skipped)
 for ln in lines:
@@ -2039,7 +2055,7 @@ cmd_restore() {
   mkdir -p "$SNAP_DIR"
   : > "$(restore_marker "$STATE_NAME")"
 
-  local line sess widx wname layout created="" first_sess="" placeholders=""
+  local line sess widx wname layout saved_panes created="" first_sess="" placeholders=""
   local built=0 failed=0
   while IFS= read -r line; do
     [ -n "$line" ] || continue
@@ -2048,9 +2064,10 @@ cmd_restore() {
     # newline, so `read` hits EOF and the loop body never runs.
     local fields=()
     IFS=$'\x1e' read -r -a fields <<<"$line"
-    [ "${#fields[@]}" -gt 4 ] || continue
+    [ "${#fields[@]}" -gt 5 ] || continue
     sess="${fields[0]}"; widx="${fields[1]}"; wname="${fields[2]}"; layout="${fields[3]}"
-    local panes=("${fields[@]:4}")
+    saved_panes="${fields[4]}"
+    local panes=("${fields[@]:5}")
 
     if ! tmux_cmd has-session -t "=$sess" 2>/dev/null; then
       # Detached, and remember the window tmux makes with it: an empty shell
@@ -2060,7 +2077,7 @@ cmd_restore() {
     fi
     [ -n "$first_sess" ] || first_sess="$sess"
 
-    if restore_one_window "$continue_busy" "$sess" "$wname" "$layout" "${panes[@]}"; then
+    if restore_one_window "$continue_busy" "$sess" "$wname" "$layout" "$saved_panes" "${panes[@]}"; then
       built=$((built + 1))
     else
       failed=$((failed + 1))
@@ -2230,7 +2247,13 @@ blocks = [(load(primary), f"snapshot  saved {saved}")]
 if show_all:
     for path in gens:
         ts = os.path.basename(path)[:-len(".json")].split(".")[-1]
-        blocks.append((load(path), f"generation {ts}"))
+        # A generation is written in place, so one whose write was cut short
+        # is left truncated. It is listed as unreadable, and the rest still are.
+        try:
+            block = load(path)
+        except (OSError, ValueError, AttributeError) as err:
+            block = err
+        blocks.append((block, f"generation {ts}"))
 
 # A cwd shared by more than one pane becomes the default: stated once up top,
 # omitted per pane. Every pane sharing one checkout is the normal case, and
@@ -2238,7 +2261,7 @@ if show_all:
 # matters, because a pane in a worktree may not come back on restore. Counted
 # across every block about to print, not just the newest: a moment when one
 # pane is open would otherwise flip the whole listing back to repeating it.
-cwds = [c for block, _ in blocks if block is not None for c in all_cwds(block)]
+cwds = [c for block, _ in blocks if isinstance(block, list) for c in all_cwds(block)]
 common = ""
 if cwds:
     top = max(set(cwds), key=cwds.count)
@@ -2270,6 +2293,9 @@ for block, label in blocks[1:]:
     print()
     if block is None:
         print(f"{label}  ·  written by a newer tmux-agent-panes — update to list or restore it")
+        continue
+    if isinstance(block, Exception):
+        print(f"{label}  ·  unreadable ({shown(str(block))})")
         continue
     print(headline(block, label))
     tree(block, common)

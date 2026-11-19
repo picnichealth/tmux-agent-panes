@@ -307,3 +307,50 @@ PY
   [ "$status" -eq 0 ]
   assert_contains "$output" "saved 2 pane(s)"
 }
+
+@test "a save runs once a restore has settled for its whole minutes, not a minute later" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window settled "$a"
+  mkdir -p "$(SNAPSHOT_DIR)"
+  # A restore that started 70 seconds ago, with a one-minute settle time.
+  : > "$(SNAPSHOT_DIR)/.state.restoring"
+  python3 -c 'import os, sys, time; t = time.time() - 70; os.utime(sys.argv[1], (t, t))' \
+    "$(SNAPSHOT_DIR)/.state.restoring"
+
+  # find's -mmin rounds an age to whole minutes, up on macOS and down in some
+  # Linux builds, such as bfs, which reads 70 seconds as one minute, not more.
+  # The settle time doesn't depend on find, so a find that matches nothing
+  # changes nothing.
+  mkdir -p "$HOME/rounding-find"
+  printf '#!/bin/sh\nexit 0\n' > "$HOME/rounding-find/find"
+  chmod +x "$HOME/rounding-find/find"
+
+  PATH="$HOME/rounding-find:$PATH" TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES=1 run tap save
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "still settling"
+  assert_contains "$output" "saved 1 pane(s)"
+}
+
+@test "save refuses a settle time that isn't a whole number of minutes" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window settled "$a"
+  mkdir -p "$(SNAPSHOT_DIR)"
+  : > "$(SNAPSHOT_DIR)/.state.restoring"
+  touch -t 202001010000 "$(SNAPSHOT_DIR)/.state.restoring"
+
+  TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES=2m run tap save
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES must be a whole number of minutes"
+}
+
+@test "list --all shows a generation it can't read as unreadable, and lists the rest" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window listed "$a"
+  tap save >/dev/null
+  printf '{"version": 1, "sess' > "$(SNAPSHOT_DIR)/state.20200101-000000.json"
+
+  run tap list --all
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "generation 20200101-000000  ·  unreadable"
+  assert_contains "$output" "${a:0:8}"
+}
