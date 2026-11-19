@@ -402,9 +402,37 @@ restored_client_that_moved_on() {
     "exec 3<\"$ra\" 4<\"$rb\"; exec \"$HOME/.stub/sleepers/codex\" \"$HOME/.stub/sleep-for\" 900"
   wait_until 10 pane_runs work:two codex
   tx select-pane -t work:two -T "Shown name | project"
+  # A prompted Claude session beside it, so the save writes a snapshot.
+  c="$(new_uuid)"; write_transcript "$c" "$HOME"
+  claude_window one "$c"
 
   run tap save
+  [ "$status" -eq 0 ]
   assert_contains "$output" "has no recoverable codex session id"
-  refute_contains "$(snapshot_panes 2>/dev/null)" "$a"
-  refute_contains "$(snapshot_panes 2>/dev/null)" "$b"
+  assert_contains "$(snapshot_panes)" "codex None"
+  refute_contains "$(snapshot_panes)" "$a"
+  refute_contains "$(snapshot_panes)" "$b"
+}
+
+@test "restore doesn't resume either session of a live Codex process holding two" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  ra="$(write_rollout "$a" "$HOME")"; rb="$(write_rollout "$b" "$HOME")"
+  tx new-window -d -t work -n two -c "$HOME" \
+    "exec 3<\"$ra\" 4<\"$rb\"; exec \"$HOME/.stub/sleepers/codex\" \"$HOME/.stub/sleep-for\" 900"
+  wait_until 10 pane_runs work:two codex
+  # A snapshot from before the process held both, with one of them.
+  mkdir -p "$(SNAPSHOT_DIR)"
+  python3 - "$(snapshot)" "$a" "$HOME" <<'PY'
+import json, sys
+path, sid, home = sys.argv[1:4]
+panes = [{"session_id": sid, "name": None, "cwd": home, "repo": "", "title": "t",
+          "active": True, "tool": "codex", "status": None}]
+json.dump({"version": 1, "sessions": [{"name": "work", "windows": [
+    {"index": "7", "name": "older", "layout": "", "panes": panes}]}]}, open(path, "w"))
+PY
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  refute_contains "$(cat "$HOME/stub-launches.log")" "codex resume $a"
 }

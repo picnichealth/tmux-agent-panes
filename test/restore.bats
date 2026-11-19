@@ -547,7 +547,9 @@ PY
   command -v script >/dev/null || skip "no script command"
   save_pair
   tx kill-server
-  tx new-session -d -s elsewhere
+  # A server that is still exiting refuses the new session, so try until it
+  # exists.
+  wait_until 10 bash -c "tmux -L $SOCK has-session -t elsewhere 2>/dev/null || tmux -L $SOCK new-session -d -s elsewhere 2>/dev/null"
   inside="$(tx display-message -p '#{socket_path}'),0,0"
 
   TMUX="$inside" run restore_on_a_terminal

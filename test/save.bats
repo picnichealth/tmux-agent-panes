@@ -375,3 +375,50 @@ PY
   assert_contains "$output" "generation 20200101-000000  ·  unreadable"
   assert_contains "$output" "${a:0:8}"
 }
+
+@test "an empty pane title doesn't move the pane's directory into its title" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  # No registry entry, so the pane's own directory is what save records.
+  argv_claude_window two
+  tx select-pane -t work:two -T ''
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" "$HOME" <<'PY'
+import json, sys
+path, home = sys.argv[1:3]
+panes = [p for s in json.load(open(path))["sessions"] for w in s["windows"] for p in w["panes"]
+         if not p["session_id"]]
+assert len(panes) == 1, panes
+assert (panes[0]["cwd"], panes[0]["title"]) == (home, ""), panes[0]
+PY
+}
+
+@test "a relative CLAUDE_CONFIG_DIR stays private, whatever directory save runs in (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  mkdir -p "$HOME/project/.claude"
+  tx new-window -d -t work -n relative -c "$HOME/project" "CLAUDE_CONFIG_DIR=.claude claude --resume $a"
+  wait_until 10 claude_running "$a"
+
+  # The timer runs save from HOME, where .claude names the default directory.
+  cd "$HOME"
+  run tap save
+  assert_contains "$output" "skip: the only claude pane(s) run against a private CLAUDE_CONFIG_DIR"
+}
+
+@test "a Unicode line separator in a session's name keeps its window's layout and name" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  tx new-session -d -s "lin"$'\xe2\x80\xa8'"sep" -n named -c "$HOME" "claude --resume $a"
+  wait_until 10 claude_running "$a"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" <<'PY'
+import json, sys
+windows = [w for s in json.load(open(sys.argv[1]))["sessions"] for w in s["windows"]]
+assert len(windows) == 1, windows
+assert windows[0]["name"] == "named" and windows[0]["layout"], windows[0]
+PY
+}
