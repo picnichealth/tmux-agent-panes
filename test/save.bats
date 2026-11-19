@@ -213,3 +213,25 @@ PY
   run tap save
   assert_contains "$output" "skip: the only claude pane(s) run against a private CLAUDE_CONFIG_DIR"
 }
+
+@test "list shows control characters in names and directories as escapes" {
+  write_snapshot_with_escapes
+  run tap list
+  [ "$status" -eq 0 ]
+  refute_contains "$output" $'\033'
+  assert_contains "$output" 'se\x1b]0;set-by-a-name\x07'
+  assert_contains "$output" 'wi\x1b]0;set-by-a-name\x07'
+  assert_contains "$output" 'na\x1b]0;set-by-a-name\x07'
+  assert_contains "$output" 'di\x1b]0;set-by-a-name\x07'
+}
+
+@test "save's warnings show control characters in a name as escapes" {
+  a="$(new_uuid)"
+  # No cwd in the transcript, so save warns, naming the session.
+  write_transcript "$a" ""
+  claude_window escaped "$a"
+  set_registry_field "$a" name $'na\033]0;set-by-a-name\007'
+  run tap save
+  assert_contains "$output" "has a transcript with no cwd"
+  refute_contains "$output" $'\033'
+}

@@ -427,3 +427,18 @@ start_standin_timer() {
   echo "$STANDIN" > "$HOME/.local/state/tmux-agent-panes/daemon.pid"
   wait_until 5 bash -c "ps -p $STANDIN -o args= | grep -q 'tmux-agent-panes-daemon _run'"
 }
+
+# A snapshot holding an escape sequence in every name and directory list
+# prints. save can no longer store one, but an older snapshot can hold it.
+write_snapshot_with_escapes() {
+  mkdir -p "$(SNAPSHOT_DIR)"
+  python3 - "$(snapshot)" "$HOME" "${1:-}" <<'PY'
+import json, sys
+path, home, sid = sys.argv[1:4]
+e = "\x1b]0;set-by-a-name\x07"
+panes = [{"session_id": sid or None, "name": "na" + e, "cwd": home + "/di" + e, "repo": "",
+          "title": "ti" + e, "active": True, "tool": "claude", "status": None}]
+json.dump({"version": 1, "sessions": [{"name": "se" + e, "windows": [
+    {"index": "1", "name": "wi" + e, "layout": "", "panes": panes}]}]}, open(path, "w"))
+PY
+}

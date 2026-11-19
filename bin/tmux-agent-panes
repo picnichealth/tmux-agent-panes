@@ -167,6 +167,17 @@ CONTINUE_PROMPT="The workspace restarted while you were working, so your last st
 
 die() { echo "tmux-agent-panes: $*" >&2; exit 1; }
 
+# Value $1 as it is safe to print to a terminal. A directory name or a session
+# name can hold an escape sequence, which the terminal would act on, so a value
+# with a control character in it is printed the way printf %q quotes it, which
+# shows each one as a visible escape. Any other value is printed as is.
+printable() {
+  case "$1" in
+    *[[:cntrl:]]*) printf '%q' "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 # NOTHING here may define a shell function named `tmux`, which is why the
 # wrapper below is `tmux_cmd`.
 #
@@ -1381,9 +1392,9 @@ cmd_save() {
     if [ -n "$lcwd" ]; then
       scwd="$(sanitize_field "$lcwd")"
     elif [ "$lcwd_rc" -eq 2 ]; then
-      echo "  warn: pane $pane_id ('${sname:-$pane_title}') has a transcript with no cwd in its first 200 lines — recording $scwd, which is where the session is now rather than where it was launched" >&2
+      echo "  warn: pane $pane_id ('$(printable "${sname:-$pane_title}")') has a transcript with no cwd in its first 200 lines — recording $(printable "$scwd"), which is where the session is now rather than where it was launched" >&2
     elif [ "$lcwd_rc" -eq 3 ]; then
-      echo "  warn: pane $pane_id ('${sname:-$pane_title}') has a transcript that could not be read — recording $scwd, which is where the session is now rather than where it was launched" >&2
+      echo "  warn: pane $pane_id ('$(printable "${sname:-$pane_title}")') has a transcript that could not be read — recording $(printable "$scwd"), which is where the session is now rather than where it was launched" >&2
     fi
     # A launch directory is recorded even when it has been deleted, because a
     # worktree is recreated under the same path often enough that a restore
@@ -1407,9 +1418,9 @@ cmd_save() {
     if [ -z "$uuid" ] && [ -z "$sname" ]; then
       unresolved=$((unresolved + 1))
       if [ "$tool" = "codex" ]; then
-        echo "  warn: pane $pane_id ('$pane_title') has no recoverable codex session id — restore will open a fresh codex" >&2
+        echo "  warn: pane $pane_id ('$(printable "$pane_title")') has no recoverable codex session id — restore will open a fresh codex" >&2
       else
-        echo "  warn: pane $pane_id ('$pane_title') has no recoverable session id or name — restore will use its pane title as a /resume filter (or open fresh)" >&2
+        echo "  warn: pane $pane_id ('$(printable "$pane_title")') has no recoverable session id or name — restore will use its pane title as a /resume filter (or open fresh)" >&2
       fi
     fi
     # A pane whose session id would not resolve is recorded, but it does not
@@ -1591,6 +1602,13 @@ print(re.sub(r"^[\u2733\u2800-\u28ff]\s*", "", t).strip())
 ' "$1"
 }
 
+# Value $1 written so that tmux takes it as is. tmux expands formats in the
+# values of -c, -s, -n and -T, and before 3.5 a #(command) in one runs the
+# command. A directory, a name or a title comes from the snapshot, and a
+# directory name can hold anything, so each # is doubled, which tmux expands
+# back to one #.
+tmux_literal() { printf '%s' "${1//\#/##}"; }
+
 quote_resume_arg() {
   local q
   q="$(printf '%q' "$1")"
@@ -1649,7 +1667,7 @@ live_agent_panes() {
 # its panes are still empty shells, and each agent starts at its final size.
 restore_one_window() {
   local continue_busy="$1" sess="$2" wname="$3" layout="$4"; shift 4
-  local target id sname cwd repo title tool status idfallback launch label job filter pid pickers=0 continued=0 attached=0
+  local target id sname cwd repo title tool status idfallback launch label shown job filter pid pickers=0 continued=0 attached=0
   local launches=() cwds=() titles=() tools=() panes=() unbuilt=()
 
   local row
@@ -1658,6 +1676,7 @@ restore_one_window() {
     # A snapshot written before panes carried a tool is a Claude-only one.
     [ -n "$tool" ] || tool="claude"
     label="${sname:-$title}"
+    shown="$(printable "$label")"
     idfallback="resuming by name instead"
     [ "$tool" != "codex" ] || idfallback="starting a fresh codex"
     # A saved directory that no longer exists is usually a deleted worktree, so
@@ -1665,7 +1684,7 @@ restore_one_window() {
     # written before the repo field existed simply have nothing here.
     if [ ! -d "$cwd" ]; then
       if [ -n "$repo" ] && [ -d "$repo" ]; then
-        echo "  note: pane '$label' saved cwd $cwd is gone — opening in $repo" >&2
+        echo "  note: pane '$shown' saved cwd $(printable "$cwd") is gone — opening in $(printable "$repo")" >&2
         cwd="$repo"
       else
         cwd="$HOME"
@@ -1673,9 +1692,11 @@ restore_one_window() {
     fi
     # The id is typed into a shell by send-keys below, so it has to be a UUID
     # and nothing else — a corrupt or hand-edited snapshot would otherwise put
-    # arbitrary text on a command line for the shell to interpret.
-    if [ -n "$id" ] && ! printf '%s' "$id" | grep -qE "^$UUID_RE$"; then
-      echo "  warn: pane '$label' has a session id that is not a UUID — $idfallback" >&2
+    # arbitrary text on a command line for the shell to interpret. Matched by
+    # bash, not grep, because grep matches a line at a time, so a value with
+    # a UUID on one of its lines would pass.
+    if [ -n "$id" ] && ! [[ "$id" =~ ^$UUID_RE$ ]]; then
+      echo "  warn: pane '$shown' has a session id that is not a UUID — $idfallback" >&2
       id=""
     fi
     if [ "$tool" = "codex" ]; then
@@ -1683,11 +1704,11 @@ restore_one_window() {
       # dies at a shell prompt, and Codex has no name-based picker to fall back
       # to, so an id we cannot use means a fresh codex instead.
       if [ -n "$id" ] && ! codex_session_has_transcript "$id"; then
-        echo "  warn: pane '$label' has no rollout for codex session $id — starting a fresh codex" >&2
+        echo "  warn: pane '$shown' has no rollout for codex session $id — starting a fresh codex" >&2
         id=""
       fi
       if [ -n "$id" ] && ! claim_resume_id "$id"; then
-        echo "  warn: pane '$label' holds codex session $id, which another pane is resuming — starting a fresh codex" >&2
+        echo "  warn: pane '$shown' holds codex session $id, which another pane is resuming — starting a fresh codex" >&2
         id=""
       fi
       if [ -n "$id" ]; then
@@ -1700,13 +1721,13 @@ restore_one_window() {
       [ -z "$id" ] || job="$(live_bg_job_for_session "$id")"
       # A well-formed id with no transcript resumes into an error, not a session.
       if [ -n "$id" ] && [ -z "$job" ] && ! session_has_transcript "$id"; then
-        echo "  warn: pane '$label' has no transcript for session $id — resuming by name instead" >&2
+        echo "  warn: pane '$shown' has no transcript for session $id — resuming by name instead" >&2
         id=""
       fi
       # Attaching twice is fine, because both panes are clients of the one
       # background process. Resuming twice would start two processes.
       if [ -n "$id" ] && [ -z "$job" ] && ! claim_resume_id "$id"; then
-        echo "  warn: pane '$label' holds session $id, which another pane is resuming — resuming by name instead" >&2
+        echo "  warn: pane '$shown' holds session $id, which another pane is resuming — resuming by name instead" >&2
         id=""
       fi
       if [ -n "$job" ]; then
@@ -1729,6 +1750,13 @@ restore_one_window() {
         # starts a fresh claude.
         filter="${sname:-}"
         [ -n "$filter" ] || [ -z "$title" ] || filter="$(title_for_resume "$title")"
+        # claude reads a filter that starts with a dash as an option, and a
+        # pane's title is set by whatever runs in it, so such a filter could
+        # turn off permission checks. That pane starts a fresh claude instead.
+        case "$filter" in -*)
+          echo "  warn: pane '$shown' would be searched for by a name that starts with '-' — starting a fresh claude" >&2
+          filter="" ;;
+        esac
         if [ -n "$filter" ]; then
           launch="claude --resume $(quote_resume_arg "$filter")"
           pickers=$((pickers + 1))
@@ -1742,8 +1770,13 @@ restore_one_window() {
   [ "${#launches[@]}" -gt 0 ] || return 1
 
   # Build every pane. new-window and split-window get the pane's directory
-  # with -c, so the shells start where their sessions belong.
-  target="$(tmux_cmd new-window -P -F '#{session_name}:#{window_index}' -t "=$sess:" -n "${wname:-claude}" -c "${cwds[0]}")" || return 1
+  # with -c, so the shells start where their sessions belong. tmux's error
+  # names the session, so it is printed through printable.
+  if ! target="$(tmux_cmd new-window -P -F '#{session_name}:#{window_index}' -t "=$sess:" \
+      -n "$(tmux_literal "${wname:-claude}")" -c "$(tmux_literal "${cwds[0]}")" 2>&1)"; then
+    printf '%s\n' "$(printable "$target")" >&2
+    return 1
+  fi
   panes+=("$(tmux_cmd list-panes -t "$target" -F '#{pane_id}' | head -1)")
   # Build at the size the window was saved at, which a saved layout starts
   # with ("cdd3,178x47,..."). A restore after the server died runs in a
@@ -1763,7 +1796,7 @@ restore_one_window() {
     # answers "no space for new pane" — six panes in a detached 80-column
     # window. Retiling first gives the split the room of an even share.
     tmux_cmd select-layout -t "$target" tiled 2>/dev/null || true
-    pid="$(tmux_cmd split-window -h -t "$target" -c "${cwds[$i]}" -P -F '#{pane_id}' 2>/dev/null || true)"
+    pid="$(tmux_cmd split-window -h -t "$target" -c "$(tmux_literal "${cwds[$i]}")" -P -F '#{pane_id}' 2>/dev/null || true)"
     # A failed split must stop here, not leave an empty id for send-keys:
     # `-t ""` resolves to tmux's current pane, so the launch line would be
     # typed into whichever agent already runs there, and the check below would
@@ -1773,7 +1806,7 @@ restore_one_window() {
     panes+=("$pid")
   done
   for ((; i < ${#launches[@]}; i++)); do
-    unbuilt+=("${titles[$i]}: cd $(printf '%q' "${cwds[$i]}") && ${launches[$i]}")
+    unbuilt+=("$(printable "${titles[$i]}"): cd $(printf '%q' "${cwds[$i]}") && ${launches[$i]}")
   done
 
   # The saved layout only fits when the pane count matches. A window rebuilt
@@ -1792,7 +1825,7 @@ restore_one_window() {
   tmux_cmd set-option -t "$target" pane-border-status bottom 2>/dev/null || true
 
   for i in "${!panes[@]}"; do
-    tmux_cmd select-pane -t "${panes[$i]}" -T "${titles[$i]}"
+    tmux_cmd select-pane -t "${panes[$i]}" -T "$(tmux_literal "${titles[$i]}")"
     tmux_cmd send-keys -t "${panes[$i]}" "${launches[$i]}" C-m
   done
 
@@ -1834,7 +1867,7 @@ restore_one_window() {
   fi
   if [ "${#pending[@]}" -gt 0 ]; then
     echo "  $target: ${#live[@]} of ${#panes[@]} pane(s) came up; no agent in:" >&2
-    for i in "${pending[@]}"; do echo "      ${titles[$i]}" >&2; done
+    for i in "${pending[@]}"; do echo "      $(printable "${titles[$i]}")" >&2; done
   fi
   return 1
 }
@@ -1976,7 +2009,7 @@ cmd_restore() {
     if ! tmux_cmd has-session -t "=$sess" 2>/dev/null; then
       # Detached, and remember the window tmux makes with it: an empty shell
       # that would otherwise sit in front of the restored windows.
-      placeholders="${placeholders}$(tmux_cmd new-session -d -P -F '#{window_id}' -s "$sess")"$'\n'
+      placeholders="${placeholders}$(tmux_cmd new-session -d -P -F '#{window_id}' -s "$(tmux_literal "$sess")")"$'\n'
       created="$created $sess"
     fi
     [ -n "$first_sess" ] || first_sess="$sess"
@@ -1985,7 +2018,7 @@ cmd_restore() {
       built=$((built + 1))
     else
       failed=$((failed + 1))
-      echo "  (incomplete: $sess:$widx '$wname')" >&2
+      echo "  (incomplete: $(printable "$sess"):$widx '$(printable "$wname")')" >&2
     fi
   done <<<"$plan_rows"
 
@@ -2013,7 +2046,7 @@ cmd_restore() {
   # are printed above, and tmux would cover them and replace this process's exit
   # status with its own.
   if [ -t 1 ] && [ "$failed" -eq 0 ]; then
-    echo "attaching to $first_sess"
+    echo "attaching to $(printable "$first_sess")"
     # exec skips the EXIT trap, so the lock is released here.
     cleanup_restore_lock
     if [ -n "$TMUX_SOCKET" ]; then
@@ -2021,7 +2054,7 @@ cmd_restore() {
     fi
     exec tmux -u attach -t "=$first_sess"
   fi
-  echo "$summary — attach with: tmux${socket_flag} attach -t $first_sess"
+  echo "$summary — attach with: tmux${socket_flag} attach -t $(printable "$first_sess")"
   [ "$failed" -eq 0 ] || return 1
 }
 
@@ -2064,10 +2097,16 @@ HOME = os.path.expanduser("~")
 SUPPORTED = int(os.environ["TCP_SNAPSHOT_VERSION"])
 
 
+def shown(s):
+    """s with each character that can't be printed, such as the escape that
+    starts a terminal escape sequence, written as a visible escape instead."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in s)
+
+
 def tilde(p):
     if p == HOME:
         return "~"
-    return "~" + p[len(HOME):] if p.startswith(HOME + os.sep) else p
+    return shown("~" + p[len(HOME):] if p.startswith(HOME + os.sep) else p)
 
 
 def plural(n, word):
@@ -2100,7 +2139,7 @@ def headline(sessions, label):
 def tree(sessions, common):
     """Print one snapshot as a session > window > pane tree."""
     for s in sessions:
-        print(s["name"])
+        print(shown(s["name"]))
         windows = s.get("windows", [])
         for wi, w in enumerate(windows):
             wlast = wi == len(windows) - 1
@@ -2109,7 +2148,7 @@ def tree(sessions, common):
             # both would say the same thing twice. Show the name only once
             # someone has renamed the window to something meaningful.
             name = w.get("name") or ""
-            label = f":{idx}" if name in ("", f"{s['name']}_{idx}") else f":{idx}  {name}"
+            label = f":{idx}" if name in ("", f"{s['name']}_{idx}") else f":{idx}  {shown(name)}"
             print(f"{'└─' if wlast else '├─'} {label}")
             pad = "   " if wlast else "│  "
             ps = w.get("panes", [])
@@ -2131,7 +2170,7 @@ def tree(sessions, common):
                 if p.get("status") == "busy":
                     tag += "  (busy)"
                 print(f"{pad}{'└─' if plast else '├─'} {sid:8}  "
-                      f"{p.get('name') or p.get('title') or ''}{tag}")
+                      f"{shown(p.get('name') or p.get('title') or '')}{tag}")
                 cwd = p.get("cwd", "")
                 if cwd and cwd != common:
                     # 10 spaces lines the cwd up under the pane name: the two
@@ -2628,7 +2667,7 @@ elif live and not missing:
 elif missing:
     print(f"  WARN  {len(missing)} of {len(live)} live session(s) are in NO snapshot:")
     for sid, name in list(missing.items())[:6]:
-        print(f"          {sid[:8]}  {name}")
+        print(f"          {sid[:8]}  {''.join(c if c.isprintable() else repr(c)[1:-1] for c in name)}")
     print("        run `save` — or the hook and the timer are both not firing")
 if unidentified:
     print(f"  WARN  {unidentified} live Codex pane(s) have no session id, so a restore would open a fresh codex there")

@@ -286,6 +286,59 @@ PY2
   [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
 }
 
+@test "a pane title that starts with a dash starts a fresh claude, not an option" {
+  untitled_pane_restore "--dangerously-skip-permissions"
+  [ "$status" -eq 0 ]
+  wait_until 10 bash -c "grep -qE ' :: \$' '$HOME/stub-launches.log'"
+  refute_contains "$(launches)" "--resume -"
+  [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
+}
+
+@test "a session name that starts with a dash starts a fresh claude, not an option" {
+  save_pair
+  python3 - "$(snapshot)" "$A" <<'PY2'
+import json, sys
+path, sid = sys.argv[1:3]
+d = json.load(open(path))
+for s in d["sessions"]:
+    for w in s["windows"]:
+        for p in w["panes"]:
+            if p.get("session_id") == sid:
+                p["session_id"], p["name"] = "", "--mcp-config={}"
+json.dump(d, open(path, "w"))
+PY2
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+  run tap restore
+  [ "$status" -eq 0 ]
+  wait_until 10 bash -c "grep -qE ' :: \$' '$HOME/stub-launches.log'"
+  refute_contains "$(launches)" "--resume -"
+}
+
+@test "a # in a directory, a session, a window or a name is restored as written, and #() runs nothing" {
+  A="$(new_uuid)"
+  mkdir -p "$HOME/out"
+  d="$HOME/proj#S#(touch $HOME/out/ran)"
+  mkdir -p "$d"
+  write_transcript "$A" "$d"
+  # tmux expands formats in these values, so the test doubles each # to make
+  # them, as restore has to.
+  tx new-session -d -s 'se##S' -n 'wi##S' -c "${d//\#/##}" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  set_registry_field "$A" name 'na#S'
+  tap save >/dev/null
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  sleep 1
+  [ ! -e "$HOME/out/ran" ]
+  [ "$(tx list-panes -a -F '#{session_name}|#{window_name}|#{pane_title}')" = 'se#S|wi#S|na#S' ]
+  [ "$(tx list-panes -a -F '#{pane_current_path}')" = "$d" ]
+  assert_contains "$(launches)" "$d :: --resume $A"
+}
+
 @test "a pane whose directory is gone opens in its checkout" {
   make_checkout
   A="$(new_uuid)"; write_transcript "$A" "$CHECKOUT"
@@ -308,6 +361,26 @@ PY
   assert_contains "$output" "is gone — opening in"
   launched_in="$(sed -n 's/ :: .*//p' "$HOME/stub-launches.log" | head -1)"
   [ "$(cd "$launched_in" && pwd -P)" = "$(cd "$CHECKOUT" && pwd -P)" ]
+}
+
+@test "restore's messages show control characters in names and directories as escapes" {
+  # A session id with no transcript, so restore warns, naming the pane, and a
+  # directory that is gone, beside a checkout that isn't.
+  make_checkout
+  write_snapshot_with_escapes "$(new_uuid)"
+  python3 - "$(snapshot)" "$CHECKOUT" <<'PY'
+import json, sys
+path, checkout = sys.argv[1:3]
+d = json.load(open(path))
+d["sessions"][0]["windows"][0]["panes"][0]["repo"] = checkout
+json.dump(d, open(path, "w"))
+PY
+  tx kill-server
+
+  run tap restore
+  assert_contains "$output" "has no transcript for session"
+  assert_contains "$output" "is gone — opening in"
+  refute_contains "$output" $'\033'
 }
 
 @test "restore reports a pane whose agent did not start" {
