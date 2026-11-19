@@ -136,7 +136,7 @@ set -euo pipefail
 
 # The release workflow refuses a tag that doesn't match this, so a release
 # always reports the version it was tagged as. CONTRIBUTING.md has the steps.
-VERSION="0.2.0"
+VERSION="0.2.1"
 # The snapshot format this copy writes and the newest one it reads. cmd_save,
 # where a snapshot is written, has the rules for changing it.
 SNAPSHOT_VERSION=1
