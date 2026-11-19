@@ -4,16 +4,33 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs it on the tagged commit before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
+
+# A pinned release, so a new ShellCheck with new checks can't turn this check red
+# with no change here. CONTRIBUTING.md names the version. The checksum is of
+# the release's linux.x86_64 archive.
+env:
+  SHELLCHECK_VERSION: v0.11.0
+  SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
 
 jobs:
   shellcheck:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - name: Install shellcheck
-        run: command -v shellcheck || (sudo apt-get update && sudo apt-get install -y shellcheck)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install ShellCheck
+        run: |
+          archive="$RUNNER_TEMP/shellcheck.tar.xz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
+          echo "$SHELLCHECK_SHA256  $archive" | sha256sum -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
+      - name: ShellCheck version
+        run: shellcheck --version
       - name: Run shellcheck
         run: shellcheck -e SC2016 bin/tmux-agent-panes bin/tmux-agent-panes-daemon scripts/session-start test/helpers.bash test/setup_suite.bash test/stubs/claude test/stubs/codex test/run-in-docker test/manual-check

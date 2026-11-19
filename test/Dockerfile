@@ -9,8 +9,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends tmux python3 git ca-certificates procps util-linux \
  && rm -rf /var/lib/apt/lists/*
 
-ARG BATS_VERSION=v1.14.0
-RUN git clone --depth 1 --branch "$BATS_VERSION" https://github.com/bats-core/bats-core.git /tmp/bats \
+# bats-core v1.14.0, checked out by its commit, because a tag can be moved.
+ARG BATS_COMMIT=eb7f42f8d608ac693d7a4b67474f6714ea68cfc5
+RUN git init -q /tmp/bats \
+ && git -C /tmp/bats fetch -q --depth 1 https://github.com/bats-core/bats-core.git "$BATS_COMMIT" \
+ && git -C /tmp/bats checkout -q FETCH_HEAD \
  && /tmp/bats/install.sh /usr/local \
  && rm -rf /tmp/bats
 
