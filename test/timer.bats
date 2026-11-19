@@ -53,8 +53,7 @@ teardown() { cleanup; }
   [ "$(daemon_log | grep -c 'no tmux server visible from this container')" -eq 1 ]
 }
 
-@test "start replaces a timer running in another container (Linux)" {
-  can_unshare || skip "this machine doesn't allow an unprivileged mount namespace"
+@test "start replaces a timer running in another container" {
   start_standin_timer
   run "$DAEMON" status
   assert_contains "$output" "ANOTHER container"
@@ -160,4 +159,85 @@ log_has() { daemon_log | grep -qF "$1"; }
 
   run tap doctor
   assert_contains "$output" "timer running (pid $pid)"
+}
+
+@test "a timer started by a relative path from any directory runs from HOME, by an absolute path" {
+  # A timer keeps the directory it was started in. Once that is a deleted
+  # worktree, every save it starts fails to read its directory.
+  mkdir -p "$BATS_TEST_TMPDIR/worktree"
+  cp -R "$REPO/bin" "$BATS_TEST_TMPDIR/worktree/"
+  ( cd "$BATS_TEST_TMPDIR/worktree" &&
+    TMUX_AGENT_PANES_SYNC_INTERVAL=300 bin/tmux-agent-panes-daemon start >/dev/null )
+  pid="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
+  [ "$(cwd_of "$pid")" = "$(cd "$HOME" && pwd -P)" ]
+  [ "$(ps -ww -p "$pid" -o args=)" = "bash $BATS_TEST_TMPDIR/worktree/bin/tmux-agent-panes-daemon _run" ]
+}
+
+@test "status leaves the pidfile alone" {
+  # A start can write the pidfile between status finding no timer and status
+  # acting on it, and the timer that start launched would then be lost.
+  sleep 0 & gone=$!; wait "$gone"
+  mkdir -p "$HOME/.local/state/tmux-agent-panes"
+  echo "$gone" > "$HOME/.local/state/tmux-agent-panes/daemon.pid"
+  run "$DAEMON" status
+  assert_contains "$output" "Daemon is not running"
+  [ "$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")" = "$gone" ]
+}
+
+@test "start takes over a start lock left more than a minute ago" {
+  # find's -mmin rounds to whole minutes, and some builds round 70 seconds
+  # down to one, so the lock's age doesn't come from find.
+  mkdir -p "$HOME/rounding-find" "$HOME/.local/state/tmux-agent-panes/daemon.pid.starting"
+  printf '#!/bin/sh\nexit 0\n' > "$HOME/rounding-find/find"
+  chmod +x "$HOME/rounding-find/find"
+  python3 -c 'import os, sys, time; t = time.time() - 70; os.utime(sys.argv[1], (t, t))' \
+    "$HOME/.local/state/tmux-agent-panes/daemon.pid.starting"
+
+  PATH="$HOME/rounding-find:$PATH" TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" start
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "too long"
+  [ "$(timers_running)" -eq 1 ]
+}
+
+@test "stop leaves alone a process whose arguments only contain the timer's" {
+  # Such as an editor open on the script, given a pid a timer once had.
+  mkdir -p "$HOME/x"
+  printf 'while :; do sleep 1; done\n' > "$HOME/x/tmux-agent-panes-daemon"
+  bash "$HOME/x/tmux-agent-panes-daemon" _run --not-the-timer >/dev/null 2>&1 3>&- &
+  other=$!
+  mkdir -p "$HOME/.local/state/tmux-agent-panes"
+  echo "$other" > "$HOME/.local/state/tmux-agent-panes/daemon.pid"
+
+  run "$DAEMON" stop
+  assert_contains "$output" "Daemon is not running"
+  kill -0 "$other"
+  kill "$other"
+}
+
+@test "an interrupted restart leaves no start lock behind" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  lock="$HOME/.local/state/tmux-agent-panes/daemon.pid.starting"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" restart >/dev/null 2>&1 3>&- &
+  restarter=$!
+  wait_until 10 test -d "$lock"
+  sleep 0.3
+  kill -TERM "$restarter"
+  wait "$restarter" || true
+  [ ! -e "$lock" ]
+}
+
+@test "stop ends a timer in the middle of a slow save at once, and the save with it" {
+  slow="$BATS_TEST_TMPDIR/slow"
+  mkdir -p "$slow/bin"
+  cp "$DAEMON" "$slow/bin/"
+  printf '#!/usr/bin/env bash\necho "$$" > "%s/save.pid"\nexec sleep 37\n' "$HOME" > "$slow/bin/tmux-agent-panes"
+  chmod +x "$slow/bin/tmux-agent-panes"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$slow/bin/tmux-agent-panes-daemon" start >/dev/null
+  wait_until 15 test -s "$HOME/save.pid"
+
+  run "$slow/bin/tmux-agent-panes-daemon" stop
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Daemon stopped"
+  refute_contains "$output" "forced"
+  wait_until 5 bash -c "! kill -0 $(cat "$HOME/save.pid") 2>/dev/null"
 }

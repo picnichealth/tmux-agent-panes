@@ -2,7 +2,11 @@
 #
 # tmux-agent-panes-daemon — re-snapshot every live Claude and Codex window on a timer.
 #
-#   tmux-agent-panes-daemon start|stop|status|restart
+#   tmux-agent-panes-daemon start|stop|status|restart [--if-other-copy]
+#
+# restart --if-other-copy restarts the timer only when it runs from another copy
+# of this script, which is how the Claude Code plugin's hook replaces a timer
+# from an older version without replacing its own.
 #
 # Why a timer, when a save already runs on SessionStart:
 #
@@ -60,9 +64,13 @@ PIDFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.pid"
 LOGFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.log"
 OPTOUT_MARKER="${HOME}/.claude/no-tmux-agent-panes"
 
+# This script's own path, made absolute, because the timer starts it again from
+# $HOME, where a relative path would name nothing.
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
 # Resolved once, at start: the copy beside this script, or else whichever one is
 # on PATH.
-TOOL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tmux-agent-panes"
+TOOL="$(dirname "$SELF")/tmux-agent-panes"
 [ -x "$TOOL" ] || TOOL="$(command -v tmux-agent-panes 2>/dev/null || true)"
 
 # `timeout` is GNU coreutils. macOS ships neither, and installs it as `gtimeout`
@@ -108,18 +116,27 @@ trim_log() {
 # name falls off the end.
 pid_is_daemon() {
   [ -n "$1" ] && kill -0 "$1" 2>/dev/null || return 1
-  # Captured and matched with `case` rather than piped into `grep -q`, which
-  # exits on the first match and can SIGPIPE `ps` — under `pipefail` that turns
-  # a match into a pipeline failure, inverting the answer.
-  local args
+  timer_script_of "$1" >/dev/null
+}
+
+# The script a timer runs, when process $1 is a timer, or nothing. A timer's
+# command line is exactly `bash <path>/tmux-agent-panes-daemon _run`, which is
+# matched whole: an editor open on this file, a shellcheck run against it, or a
+# concurrent `status` all carry the name in their arguments, and a recycled pid
+# landing on one of those would report a stopped timer as running, or, from
+# `stop`, signal something unrelated. Captured and matched with `case` rather
+# than piped into `grep -q`, which exits on the first match and can SIGPIPE
+# `ps`, and under `pipefail` that turns a match into a failure.
+timer_script_of() {
+  local args script
   args="$(ps -ww -p "$1" -o args= 2>/dev/null || true)"
-  # Matched through the `_run` subcommand, not on the script name alone: an
-  # editor open on this file, a shellcheck run against it, or a concurrent
-  # `status` all carry the name in their argv, and a recycled pid landing on one
-  # of those would report a stopped timer as running — or, from `stop`, signal
-  # something unrelated. The real daemon is always `bash <path>/...-daemon _run`.
-  case "$args" in *tmux-agent-panes-daemon\ _run*) return 0 ;; esac
-  return 1
+  case "$args" in "bash "*" _run") ;; *) return 1 ;; esac
+  script="${args#bash }"
+  script="${script% _run}"
+  case "$script" in
+    tmux-agent-panes-daemon | */tmux-agent-panes-daemon) printf '%s\n' "$script" ;;
+    *) return 1 ;;
+  esac
 }
 
 is_running() {
@@ -140,10 +157,15 @@ is_running() {
 # "Cannot tell" has to mean "same". macOS has no /proc at all, and treating an
 # unreadable link as a foreign daemon there would leave `stop` and `status`
 # unable to find their own — a worse failure than the one this guards against.
+#
+# TMUX_AGENT_PANES_PROC_DIR stands in for /proc here, and only here, so the
+# tests can give a process a namespace of its own without the privileges a
+# real one needs.
+PROC_DIR="${TMUX_AGENT_PANES_PROC_DIR:-/proc}"
 pid_is_local() {
   local mine theirs
-  mine="$(readlink "/proc/self/ns/mnt" 2>/dev/null)" || return 0
-  theirs="$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" || return 0
+  mine="$(readlink "$PROC_DIR/self/ns/mnt" 2>/dev/null)" || return 0
+  theirs="$(readlink "$PROC_DIR/$1/ns/mnt" 2>/dev/null)" || return 0
   [ -n "$mine" ] && [ -n "$theirs" ] || return 0
   [ "$mine" = "$theirs" ]
 }
@@ -171,10 +193,26 @@ is_running_here() {
 # Exits 124, the timeout's own status, when the server doesn't answer in time.
 tmux_server_visible() {
   if [ -n "${TMUX_AGENT_PANES_SOCKET:-}" ]; then
-    "$TIMEOUT_BIN" 10 tmux -u -L "$TMUX_AGENT_PANES_SOCKET" list-panes -a >/dev/null 2>&1
+    run_waited "$TIMEOUT_BIN" 10 tmux -u -L "$TMUX_AGENT_PANES_SOCKET" list-panes -a >/dev/null 2>&1
   else
-    "$TIMEOUT_BIN" 10 tmux -u list-panes -a >/dev/null 2>&1
+    run_waited "$TIMEOUT_BIN" 10 tmux -u list-panes -a >/dev/null 2>&1
   fi
+}
+
+# Run a command in the background and wait for it, returning its status. bash
+# runs a trap only once the foreground command returns, and a bounded save can
+# run for a minute, while `stop` escalates to SIGKILL after 5 seconds, which
+# would leave the save running with no timer. `wait` returns as soon as a
+# trapped signal arrives, and cleanup stops CHILD_PID. `timeout` passes the
+# signal on to the command it runs.
+CHILD_PID=""
+run_waited() {
+  local rc=0
+  "$@" &
+  CHILD_PID=$!
+  wait "$CHILD_PID" || rc=$?
+  CHILD_PID=""
+  return "$rc"
 }
 
 # Whether the last cycle could see a server: "" before the first cycle, then yes,
@@ -226,13 +264,21 @@ run_cycle() {
   # line to stderr before anything else, so keeping only the first line reports
   # that warning in place of the outcome — and on the failure branch, in place of
   # the reason the save died. This log is the only record that the timer ran.
-  local out
-  if out="$("$TIMEOUT_BIN" 60 "$TOOL" save 2>&1)"; then
+  #
+  # The save runs in the background, so its output goes to a file beside the
+  # log, which run_daemon's umask keeps private.
+  local out rc=0
+  SAVE_OUT="$(mktemp "$(dirname "$LOGFILE")/save.XXXXXX")" || { log "can't create a file for the save's output — skipping this cycle"; return 0; }
+  run_waited "$TIMEOUT_BIN" 60 "$TOOL" save >"$SAVE_OUT" 2>&1 || rc=$?
+  out="$(cat "$SAVE_OUT")"
+  rm -f "$SAVE_OUT"; SAVE_OUT=""
+  if [ "$rc" -eq 0 ]; then
     log "$out"
   else
     log "save failed: $out"
   fi
 }
+SAVE_OUT=""
 
 run_daemon() {
   validate_interval
@@ -242,6 +288,8 @@ run_daemon() {
     trap - TERM INT EXIT
     log "Daemon stopping..."
     [ -n "${SLEEP_PID:-}" ] && kill "$SLEEP_PID" 2>/dev/null
+    [ -n "$CHILD_PID" ] && kill "$CHILD_PID" 2>/dev/null
+    [ -z "$SAVE_OUT" ] || rm -f "$SAVE_OUT"
     # Only our own pidfile. One naming another daemon belongs to that daemon.
     [ "$(cat "$PIDFILE" 2>/dev/null)" != "$$" ] || rm -f "$PIDFILE"
     exit 0
@@ -276,7 +324,7 @@ start_daemon() {
   }
   local rc=0
   start_daemon_locked || rc=$?
-  rmdir "$STARTLOCK" 2>/dev/null || true
+  release_start_lock
   return "$rc"
 }
 
@@ -285,13 +333,32 @@ start_daemon() {
 # lock, a restart's stop could remove the pidfile a concurrent start had just
 # written, and the timer that start launched would run on with no pidfile,
 # invisible to `stop` and `status`, beside the next one.
+#
+# With --if-other-copy, it restarts only a timer that runs from another copy of
+# this script, which it checks under the lock. Several Claude Code sessions
+# starting at once each run the plugin's hook, which each find the old timer,
+# and without the check each would replace the timer the one before had
+# just started.
 restart_daemon() {
+  local if_other=0 arg running
+  for arg in "$@"; do
+    case "$arg" in
+      --if-other-copy) if_other=1 ;;
+      *) usage >&2; exit 2 ;;
+    esac
+  done
   validate_interval
   acquire_start_lock || {
     [ "$?" -eq 2 ] || echo "Another start has held $STARTLOCK for too long — not restarting." >&2
     return 1
   }
   local rc=0
+  if [ "$if_other" -eq 1 ] && is_running_here &&
+     running="$(timer_script_of "$(cat "$PIDFILE" 2>/dev/null)")" && [ "$running" -ef "$SELF" ]; then
+    echo "Daemon is already running from this copy (PID: $(cat "$PIDFILE"))"
+    release_start_lock
+    return 0
+  fi
   # Bail if the old daemon outlived `stop`: it kept its pidfile on purpose, so a
   # start would report "already running" and restart would exit 0 having
   # restarted nothing.
@@ -303,7 +370,7 @@ restart_daemon() {
   else
     rc=1
   fi
-  rmdir "$STARTLOCK" 2>/dev/null || true
+  release_start_lock
   return "$rc"
 }
 
@@ -346,13 +413,32 @@ start_allowed() {
 # the mkdir system call is atomic on Linux and macOS alike, where flock is not
 # portable. make_lock_dir makes that call through python3, not the mkdir
 # program, for the reason the tool's make_lock_dir gives. A start holds
-# the lock for about a second, so one still there after a couple of minutes
-# (`-mmin +1` rounds up) was left by a start that was killed, and is claimed by
-# renaming it, as the snapshot lock does. That has the snapshot lock's limit
+# the lock for about a second, and a restart for a few, so one still there
+# after a minute was left by a start that was killed, and is claimed by
+# renaming it, as the snapshot lock does. Its age comes from age_seconds, for
+# the reason the tool's age_seconds gives. That has the snapshot lock's limit
 # too, described at acquire_snapshot_lock in the tool: a start that renames the
 # lock just after another start re-took it moves the fresh lock, and both
 # starts go ahead.
+#
+# While the lock is held, a trap removes it if the start or restart is
+# interrupted, so the next start doesn't wait for it to go stale.
 STARTLOCK="${PIDFILE}.starting"
+STARTLOCK_STALE_SECONDS=60
+STARTLOCK_HELD=0
+release_start_lock() {
+  trap - INT TERM EXIT
+  [ "$STARTLOCK_HELD" -eq 1 ] || return 0
+  STARTLOCK_HELD=0
+  rmdir "$STARTLOCK" 2>/dev/null || true
+}
+age_seconds() {
+  python3 -c 'import os, sys, time
+try:
+    print(int(time.time() - os.stat(sys.argv[1]).st_mtime))
+except OSError:
+    pass' "$1" 2>/dev/null
+}
 # Exits 1 when the directory already exists, and with another non-zero status
 # when it can't be created at all, such as when python3 is missing.
 make_lock_dir() {
@@ -367,17 +453,24 @@ except OSError:
 # Returns 1 when another start held the lock for too long, and 2 when the lock
 # can't be taken at all, which waiting wouldn't change.
 acquire_start_lock() {
-  local waited=0 rc
+  local waited=0 rc age
   mkdir -p "$(dirname "$PIDFILE")"
+  trap 'release_start_lock; exit 130' INT
+  trap 'release_start_lock; exit 143' TERM
+  trap release_start_lock EXIT
   while :; do
     rc=0
     make_lock_dir "$STARTLOCK" || rc=$?
-    [ "$rc" -ne 0 ] || return 0
+    if [ "$rc" -eq 0 ]; then
+      STARTLOCK_HELD=1
+      return 0
+    fi
     if [ "$rc" -ne 1 ]; then
       echo "Couldn't create $STARTLOCK, and it doesn't exist: check that python3 is on PATH and that $(dirname "$PIDFILE") is writable." >&2
       return 2
     fi
-    if [ -n "$(find "$STARTLOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] &&
+    age="$(age_seconds "$STARTLOCK")"
+    if [ -n "$age" ] && [ "$age" -gt "$STARTLOCK_STALE_SECONDS" ] &&
        mv "$STARTLOCK" "$STARTLOCK.stale.$$" 2>/dev/null; then
       rmdir "$STARTLOCK.stale.$$" 2>/dev/null || true
       continue
@@ -404,7 +497,10 @@ start_daemon_locked() {
 
   mkdir -p "$(dirname "$PIDFILE")" "$(dirname "$LOGFILE")"
   echo "Starting tmux-agent-panes daemon..."
-  nohup bash "$0" _run >> "$LOGFILE" 2>&1 &
+  # From $HOME, which outlives the directory `start` was run in. A timer keeps
+  # its directory for life, and once that is a deleted worktree, every shell
+  # and python3 a save starts fails to read it, so every save skips.
+  ( cd "$HOME" 2>/dev/null || cd /; exec nohup bash "$SELF" _run ) >> "$LOGFILE" 2>&1 &
   echo $! > "$PIDFILE"
 
   sleep 1
@@ -464,10 +560,12 @@ status_daemon() {
     # Keep the pidfile: the daemon it names is alive, and a `start` from here
     # needs it to find and stop that daemon.
     echo "Daemon (PID: $(cat "$PIDFILE")) is running in ANOTHER container, where it cannot reach this container's tmux server — it snapshots nothing."
-    echo "Replace it with: $0 start"   # full path, not the basename: this script is not on PATH
+    echo "Replace it with: $SELF start"   # full path, not the basename: this script may not be on PATH
   else
+    # The pidfile is left alone. A start can write its timer's pid there after
+    # the check above, and removing it would leave that timer running where
+    # nothing can find it. The next start replaces a stale one.
     echo "Daemon is not running"
-    rm -f "$PIDFILE" 2>/dev/null || true
   fi
   echo "Tool:   ${TOOL:-none found}"
   echo "Opt out: touch $OPTOUT_MARKER"
@@ -478,7 +576,7 @@ status_daemon() {
 
 # ─── Main ────────────────────────────────────────────────────────────────────
 
-usage() { echo "Usage: $(basename "$0") start|stop|status|restart"; }
+usage() { echo "Usage: $(basename "$0") start|stop|status|restart [--if-other-copy]"; }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   # Check every argument, not only $1: `start --help` would otherwise start the timer.
@@ -491,7 +589,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     status)  status_daemon ;;
     # The interval is checked before anything stops, because a start would
     # otherwise reject it after the stop and leave nothing running.
-    restart) restart_daemon ;;
+    restart) shift; restart_daemon "$@" ;;
     _run)    run_daemon ;;
     *) usage >&2; exit 2 ;;
   esac

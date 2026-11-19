@@ -106,8 +106,7 @@ PY
   refute_contains "$output" "ffffffff"
 }
 
-@test "doctor reports a timer in another container (Linux)" {
-  can_unshare || skip "this machine doesn't allow an unprivileged mount namespace"
+@test "doctor reports a timer in another container" {
   start_standin_timer
   run tap doctor
   assert_contains "$output" "in ANOTHER container"
@@ -363,4 +362,27 @@ handoff_on_path() {
   PATH="$HOME/pathbin:$PATH" run tap doctor
   assert_contains "$output" "DIFFERENT content"
   [ ! -e "$HOME/ran" ]
+}
+
+@test "doctor warns when pgrep is missing" {
+  PATH="$(path_without pgrep)" run tap doctor
+  assert_contains "$output" "WARN  pgrep missing"
+}
+
+@test "doctor says why the plugin's timer can't start without timeout or gtimeout" {
+  install_plugin_records
+  PATH="$(path_without timeout gtimeout)" run tap doctor
+  assert_contains "$output" "WARN  timer not running, and the plugin can't start it: neither timeout nor gtimeout is on PATH"
+}
+
+@test "doctor says why the plugin's timer can't start with a bad interval" {
+  install_plugin_records
+  TMUX_AGENT_PANES_SYNC_INTERVAL=0 run tap doctor
+  assert_contains "$output" "WARN  timer not running, and the plugin can't start it: TMUX_AGENT_PANES_SYNC_INTERVAL"
+}
+
+@test "doctor says the plugin starts a timer that isn't running yet" {
+  install_plugin_records
+  run tap doctor
+  assert_contains "$output" "timer not running — the plugin starts it"
 }

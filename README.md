@@ -217,7 +217,7 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time 
 
 **After you upgrade either CLI, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check. The check sets `TMUX_AGENT_PANES_NO_TIMER` in its server, so the Claude Code plugin's hook, if you installed it, saves to the check's snapshots and leaves your timer alone.
 
-Two tests also need an unprivileged mount namespace (`unshare -r --mount`), and skip themselves where it isn't allowed. Three more are Linux-only: two because their check reads `/proc`, and one because macOS's `ps` joins a command line's arguments with spaces.
+Five tests are Linux-only: four because what they check reads `/proc`, and one because macOS's `ps` joins a command line's arguments with spaces.
 
 ## Maintenance
 

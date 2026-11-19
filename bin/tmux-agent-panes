@@ -2393,6 +2393,10 @@ cmd_doctor() {
   else say_warn "python3 missing — every subcommand will fail"; fi
   if command -v tmux >/dev/null 2>&1; then say_ok "tmux present"
   else say_warn "tmux missing"; fi
+  # Without pgrep, save can't walk a pane's processes to its agent, so every
+  # save finds no agent panes and skips.
+  if command -v pgrep >/dev/null 2>&1; then say_ok "pgrep present"
+  else say_warn "pgrep missing — save can't find the agent in a pane, so it saves nothing (install procps)"; fi
 
   # 2. Shadowing. Another copy earlier on PATH runs instead of this one, and
   # nothing says so.
@@ -2510,18 +2514,21 @@ cmd_doctor() {
   if [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null; then
     daemon_args="$(ps -ww -p "$daemon_pid" -o args= 2>/dev/null || true)"
   fi
-  case "$daemon_args" in
-    *tmux-agent-panes-daemon\ _run*) : ;;
-    *) daemon_pid="" ;;
-  esac
-  # The script the timer runs, which is what lies between `bash ` and ` _run`.
-  # A plugin update deletes the directory an older timer runs from, and every
-  # save that timer starts then fails while it keeps running.
+  # A timer's command line is exactly `bash <path>/tmux-agent-panes-daemon
+  # _run`, as the timer's own pid_is_daemon matches it. The script the timer
+  # runs is what lies between `bash ` and ` _run`. A plugin update deletes the
+  # directory an older timer runs from, and every save that timer starts then
+  # fails while it keeps running.
   local daemon_script=""
-  if [ -n "$daemon_pid" ]; then
-    daemon_script="${daemon_args% _run*}"
-    daemon_script="${daemon_script#*bash }"
-  fi
+  case "$daemon_args" in
+    "bash "*" _run")
+      daemon_script="${daemon_args#bash }"
+      daemon_script="${daemon_script% _run}" ;;
+  esac
+  case "$daemon_script" in
+    tmux-agent-panes-daemon | */tmux-agent-panes-daemon) ;;
+    *) daemon_pid="" daemon_script="" ;;
+  esac
   # A live process with the right argv is still not a working timer. The
   # Kubernetes pod shares its PID namespace across containers while giving each
   # its own /tmp, so a daemon started in a sidecar answers `kill -0` and `ps` from here while
@@ -2529,11 +2536,12 @@ cmd_doctor() {
   # nothing while this check reported it running. Mount namespaces tell the two
   # apart. An unreadable link has to read as
   # "same": macOS has no /proc, and warning every Mac about a healthy daemon
-  # would be the worse error.
-  local ns_self="" ns_daemon=""
+  # would be the worse error. TMUX_AGENT_PANES_PROC_DIR stands in for /proc,
+  # as it does in the timer, for the tests.
+  local ns_self="" ns_daemon="" proc_dir="${TMUX_AGENT_PANES_PROC_DIR:-/proc}"
   if [ -n "$daemon_pid" ]; then
-    ns_self="$(readlink "/proc/self/ns/mnt" 2>/dev/null || true)"
-    ns_daemon="$(readlink "/proc/$daemon_pid/ns/mnt" 2>/dev/null || true)"
+    ns_self="$(readlink "$proc_dir/self/ns/mnt" 2>/dev/null || true)"
+    ns_daemon="$(readlink "$proc_dir/$daemon_pid/ns/mnt" 2>/dev/null || true)"
   fi
   if [ -n "$daemon_pid" ] && [ -n "$ns_self" ] && [ -n "$ns_daemon" ] && [ "$ns_self" != "$ns_daemon" ]; then
     say_warn "timer running (pid $daemon_pid) in ANOTHER container — it cannot reach this container's tmux server, so nothing is being snapshotted on a timer"
@@ -2546,6 +2554,19 @@ cmd_doctor() {
     printf '          replace it: %s restart\n' "$(dirname "$self")/tmux-agent-panes-daemon"
   elif [ -n "$daemon_pid" ]; then
     say_ok "timer running (pid $daemon_pid) — a closed pane is recorded within its interval"
+  elif [ "$plugin_on" -eq 1 ] && [ ! -e "$HOME/.claude/no-tmux-agent-panes" ]; then
+    # The plugin's hook starts the timer, and sends what `start` prints to
+    # /dev/null, so a timer that can't start has no symptom but this. The
+    # checks are made in this shell, whose environment can differ from the one
+    # Claude Code runs the hook in.
+    local interval="${TMUX_AGENT_PANES_SYNC_INTERVAL:-300}"
+    if ! command -v timeout >/dev/null 2>&1 && ! command -v gtimeout >/dev/null 2>&1; then
+      say_warn "timer not running, and the plugin can't start it: neither timeout nor gtimeout is on PATH (install GNU coreutils)"
+    elif case "$interval" in '' | *[!0-9]*) true ;; *) [ "$interval" -lt 1 ] ;; esac; then
+      say_warn "timer not running, and the plugin can't start it: TMUX_AGENT_PANES_SYNC_INTERVAL is '$interval', not a whole number of seconds of 1 or more"
+    else
+      say_info "timer not running — the plugin starts it the next time a Claude Code session starts in a tmux pane"
+    fi
   else
     say_info "timer not running — start it with tmux-agent-panes-daemon start, or a pane you close stays in the snapshot until a session starts"
   fi

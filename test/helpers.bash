@@ -414,21 +414,48 @@ codex_client_pane() {
 
 daemon_log() { cat "$HOME/.local/state/tmux-agent-panes/daemon.log" 2>/dev/null; }
 
-# Whether this machine lets an unprivileged user make a mount namespace.
-can_unshare() {
-  [ "$(uname)" = Linux ] && command -v unshare >/dev/null 2>&1 &&
-    unshare -r --mount --propagation unchanged true 2>/dev/null
-}
-
 # Start a stand-in for a timer running in another container: a process whose
-# arguments match the timer's, in a mount namespace of its own. Sets STANDIN.
+# arguments are a timer's, `bash <path>/tmux-agent-panes-daemon _run`. The
+# timer and doctor read mount namespaces under TMUX_AGENT_PANES_PROC_DIR, which
+# this exports, pointing at a directory where this process's namespace differs
+# from everyone else's. Sets STANDIN.
 start_standin_timer() {
-  mkdir -p "$HOME/.local/state/tmux-agent-panes"
-  unshare -r --mount --propagation unchanged \
-    bash -c 'exec -a "bash /elsewhere/tmux-agent-panes-daemon _run" sleep 600' &
+  mkdir -p "$HOME/.local/state/tmux-agent-panes" "$HOME/elsewhere"
+  printf 'while :; do sleep 1; done\n' > "$HOME/elsewhere/tmux-agent-panes-daemon"
+  bash "$HOME/elsewhere/tmux-agent-panes-daemon" _run >/dev/null 2>&1 3>&- &
   STANDIN=$!
   echo "$STANDIN" > "$HOME/.local/state/tmux-agent-panes/daemon.pid"
-  wait_until 5 bash -c "ps -p $STANDIN -o args= | grep -q 'tmux-agent-panes-daemon _run'"
+  mkdir -p "$HOME/proc/self/ns" "$HOME/proc/$STANDIN/ns"
+  ln -s "mnt:[4026531841]" "$HOME/proc/self/ns/mnt"
+  ln -s "mnt:[4026532999]" "$HOME/proc/$STANDIN/ns/mnt"
+  export TMUX_AGENT_PANES_PROC_DIR="$HOME/proc"
+}
+
+# Print a directory holding a link to every command on PATH except the ones
+# named, to put in PATH's place.
+path_without() {
+  local dir="$BATS_TEST_TMPDIR/path-without" d f name skip
+  mkdir -p "$dir"
+  local IFS=:
+  for d in $PATH; do
+    for f in "$d"/*; do
+      [ -x "$f" ] && [ ! -d "$f" ] || continue
+      name="${f##*/}"
+      [ ! -e "$dir/$name" ] || continue
+      for skip in "$@"; do [ "$name" != "$skip" ] || continue 2; done
+      ln -s "$f" "$dir/$name"
+    done
+  done
+  echo "$dir"
+}
+
+# The working directory of process $1, with symlinks resolved.
+cwd_of() {
+  if [ "$(uname)" = Darwin ]; then
+    lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'
+  else
+    readlink "/proc/$1/cwd"
+  fi
 }
 
 # A snapshot holding an escape sequence in every name and directory list

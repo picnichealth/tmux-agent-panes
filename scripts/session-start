@@ -48,31 +48,34 @@ daemon="$root/bin/tmux-agent-panes-daemon"
 # shell and python3 the timer starts would then fail to read its directory.
 cd "$HOME" 2>/dev/null || cd / || exit 0
 
-# The script path of the running timer, or nothing. The timer runs as
-# `bash <script> _run`, so the path is what lies between those two words,
-# which keeps a path with spaces whole.
+# The script path of the running timer, or nothing. The timer runs as exactly
+# `bash <path>/tmux-agent-panes-daemon _run`, so the path is what lies between
+# `bash ` and ` _run`, which keeps a path with spaces whole. Any other command
+# line is not a timer's.
 running_timer_script() {
   local pidfile="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.pid" pid args
   pid="$(cat "$pidfile" 2>/dev/null)" || return 0
   case "$pid" in '' | *[!0-9]*) return 0 ;; esac
   args="$(ps -ww -p "$pid" -o args= 2>/dev/null)" || return 0
+  case "$args" in "bash "*" _run") ;; *) return 0 ;; esac
+  args="${args#bash }"
+  args="${args% _run}"
   case "$args" in
-    *' _run') args="${args% _run}" ;;
-    *) return 0 ;;
+    tmux-agent-panes-daemon | */tmux-agent-panes-daemon) printf '%s' "$args" ;;
   esac
-  args="${args#*bash }"
-  printf '%s' "$args"
 }
 
 # Start the timer when none is running. Replace it when it runs from another
 # copy, including one whose directory is already gone. A timer whose script
 # can't be read from `ps` is left to `start`, which leaves a running timer
 # alone, because replacing it on a guess could stop a timer that is working.
+# `restart --if-other-copy` checks again under the timer's start lock, because
+# several sessions starting at once all find the old timer here.
 ensure_timer() {
   local running
   running="$(running_timer_script)"
   if [ -n "$running" ] && ! [ "$running" -ef "$daemon" ]; then
-    "$daemon" restart
+    "$daemon" restart --if-other-copy
   else
     "$daemon" start
   fi
@@ -91,5 +94,10 @@ save() {
 }
 
 ( save & ) </dev/null >/dev/null 2>&1
-[ -n "${TMUX_AGENT_PANES_NO_TIMER:-}" ] || ( ensure_timer & ) </dev/null >/dev/null 2>&1
+# The timer outlives this session's pane, so it doesn't keep the pane's TMUX,
+# which would send every bare tmux call it makes to this pane's server rather
+# than the default one, or the one TMUX_AGENT_PANES_SOCKET names. The save
+# above keeps it, because it saves the server this session runs in.
+[ -n "${TMUX_AGENT_PANES_NO_TIMER:-}" ] ||
+  ( unset TMUX TMUX_PANE; ensure_timer & ) </dev/null >/dev/null 2>&1
 exit 0
