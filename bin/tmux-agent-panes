@@ -2597,7 +2597,7 @@ cmd_doctor() {
   # panes, which is the one tmux call in this file that bypasses tmux_cmd on
   # purpose: it reads, and only a server the timer itself already talks to.
   local timer_server_file="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.server"
-  local timer_label="" timer_path="" doctor_path=""
+  local timer_label="" timer_path="" doctor_path="" timer_same_name=0
   # True when the timer watches another server than the one doctor checks, and
   # doctor's server has panes. With TMUX_AGENT_PANES_SOCKET unset, also only
   # when the timer's server has none.
@@ -2608,7 +2608,12 @@ cmd_doctor() {
     name="$(sed -n 2p "$timer_server_file" 2>/dev/null)"
     timer_path="$(sed -n 3p "$timer_server_file" 2>/dev/null)"
     [ -n "$timer_path" ] || return 1
-    if [ -n "$name" ]; then
+    # A name the same as TMUX_AGENT_PANES_SOCKET's means the two sockets are
+    # in different directories, so the warning names the paths instead.
+    if [ -n "$name" ] && [ "$name" = "$TMUX_SOCKET" ]; then
+      timer_same_name=1
+    fi
+    if [ -n "$name" ] && [ "$timer_same_name" -eq 0 ]; then
       timer_label="the tmux server named '$(printable "$name")'"
     else
       timer_label="the tmux server at $(printable "$timer_path")"
@@ -2639,7 +2644,10 @@ cmd_doctor() {
     printf '          replace it: %s restart\n' "$(dirname "$self")/tmux-agent-panes-daemon"
   elif timer_watches_another_server; then
     local daemon_cmd; daemon_cmd="$(dirname "$self")/tmux-agent-panes-daemon"
-    if [ -n "$TMUX_SOCKET" ]; then
+    if [ -n "$TMUX_SOCKET" ] && [ "$timer_same_name" -eq 1 ]; then
+      say_warn "timer running (pid $daemon_pid), but it watches $timer_label, not the one TMUX_AGENT_PANES_SOCKET names here ('$(printable "$TMUX_SOCKET")', at $(printable "$doctor_path")) — the two have the same name in different socket directories, set by TMUX_TMPDIR, and the timer doesn't snapshot this one"
+      printf '          a running timer keeps the environment it started with; from a shell with the variable and TMUX_TMPDIR set as here, run: %s restart\n' "$daemon_cmd"
+    elif [ -n "$TMUX_SOCKET" ]; then
       say_warn "timer running (pid $daemon_pid), but it watches $timer_label, not the one TMUX_AGENT_PANES_SOCKET names here ('$(printable "$TMUX_SOCKET")') — the timer doesn't snapshot that server"
       printf '          a running timer keeps the environment it started with; from a shell with the variable set, run: %s restart\n' "$daemon_cmd"
     else

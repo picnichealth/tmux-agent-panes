@@ -78,13 +78,31 @@ doctor_in_pane() { TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= tap doctor;
 @test "doctor tells a timer's server by its socket path, not only its name" {
   # Another TMUX_TMPDIR, so the timer's tap-test is another server than
   # doctor's tap-test.
+  # Every step that can fail is run with `run`, so the timer is stopped and
+  # the directory removed before any assertion stops the test.
+  pane_tmux="$(test_pane_tmux)"
+  doctor_sock="${pane_tmux%%,*}"
   other="$(mktemp -d /tmp/tapo.XXXXXX)"
-  TMUX_TMPDIR="$other" TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
-  wait_until 10 timer_server_recorded
-  TMUX="$(test_pane_tmux)" run tap doctor
-  "$DAEMON" stop >/dev/null
-  rm -r "$other"
-  assert_contains "$output" "it watches the tmux server named '$SOCK', not the one TMUX_AGENT_PANES_SOCKET names here ('$SOCK')"
+  # The path with symlinks resolved, as the timer records it, because macOS's
+  # /tmp is a symlink.
+  other_real="$(cd "$other" && pwd -P)"
+  TMUX_TMPDIR="$other" TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" start
+  started="$status"
+  run wait_until 10 timer_server_recorded
+  recorded="$status"
+  TMUX="$pane_tmux" run tap doctor
+  doctor_output="$output"
+  "$DAEMON" stop >/dev/null 2>&1 || true
+  # Only the directory this test made.
+  case "$other" in
+    /tmp/tapo.??????)
+      TMUX_TMPDIR="$other" tmux -L "$SOCK" kill-server >/dev/null 2>&1 || true
+      rm -rf "$other" ;;
+  esac
+  [ "$started" -eq 0 ]
+  [ "$recorded" -eq 0 ]
+  assert_contains "$doctor_output" "it watches the tmux server at $other_real/tmux-$(id -u)/$SOCK, not the one TMUX_AGENT_PANES_SOCKET names here ('$SOCK', at $doctor_sock)"
+  assert_contains "$doctor_output" "with the variable and TMUX_TMPDIR set as here"
 }
 
 @test "teardown leaves a tap-other server alone when isolate didn't make its directory" {
