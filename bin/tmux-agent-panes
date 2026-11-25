@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# tmux-agent-panes — snapshot & restore every Claude Code, Codex and Grok pane in tmux.
+# tmux-agent-panes — snapshot & restore every Claude Code, Codex, Grok and
+# Antigravity pane in tmux.
 #
 #   tmux-agent-panes save                  snapshot the whole tmux state
 #   tmux-agent-panes restore [opts]        put it back — all of it, unless narrowed
@@ -490,8 +491,9 @@ claude_env_config_dir() {
   echo
 }
 
-# Every path a process has open. Only used to find codex rollout files, because
-# Codex's argv carries no session id for a fresh launch.
+# Every path a process has open. The Codex kind finds a rollout file with it,
+# because Codex's argv carries no session id for a fresh launch, and the
+# Antigravity kind a lock file.
 open_paths_of() {
   if [ "$UNAME" = "Darwin" ]; then
     lsof -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p' || true
@@ -806,7 +808,7 @@ codex_session_for_pid() {
   [ "$rc" -ne 2 ] || return 1
   rc=0
   if [ -z "$info" ]; then
-    uuid="$(uuid_from_pid "$1" codex)"
+    uuid="$(uuid_from_pid "$1" resume)"
     info="$(codex_session_by_name "${2:-}" "${3:-}" "$uuid")" || rc=$?
     if [ -z "$info" ] && [ "$rc" -ne 2 ] && [ -n "$uuid" ]; then
       info="$uuid"$'\x1f'"$(codex_rollout_for_session "$uuid")"
@@ -958,17 +960,17 @@ argv_of() {
 }
 
 # The session id a process was started with, read from its command line, or
-# nothing: the id after `--resume`, `-r` or `--session-id`, and for a Codex
-# process, given as $2, the id after `resume` in `codex resume <id>`. Only those
-# positions count, because a UUID anywhere else, such as in a config file's path
-# or a prompt, names something other than the session. `resume` is a Codex
-# subcommand and means nothing to Claude Code, so a Claude command line is never
-# read that way. A `--fork-session` launch runs under a new id, so it gives
+# nothing: the id after `--resume`, `-r` or `--session-id`, and the id after the
+# word given as $2, which is `resume` for `codex resume <id>` and
+# `--conversation` for `agy --conversation <id>`. Only those positions count,
+# because a UUID anywhere else, such as in a config file's path or a prompt,
+# names something other than the session. `resume` is a Codex subcommand and
+# means nothing to Claude Code, so a Claude command line is never read that
+# way. A `--fork-session` launch runs under a new id, so it gives
 # nothing. On macOS, a prompt that contains one of these words can still be
 # mistaken for it; see argv_of.
 uuid_from_pid() {
-  local i prev="" resume_word="--resume"
-  [ "${2:-}" != "codex" ] || resume_word="resume"
+  local i prev="" resume_word="${2:---resume}"
   argv_of "$1"
   [ "${#ARGV[@]}" -gt 0 ] || return 0
   for i in "${ARGV[@]}"; do
@@ -981,7 +983,7 @@ uuid_from_pid() {
         ;;
     esac
     case "$i" in
-      --resume=* | --session-id=*)
+      --resume=* | --session-id=* | "$resume_word"=*)
         if [[ "${i#*=}" =~ ^$UUID_RE$ ]]; then printf '%s\n' "${i#*=}"; return 0; fi
         ;;
     esac
@@ -1213,7 +1215,7 @@ GEN_GLOB='.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-
 #
 # To add a kind, add its entry and its functions, a stub and tests under
 # test/, and its internals to the list in README.md.
-AGENT_KINDS="claude:claude codex:codex grok:grok"
+AGENT_KINDS="claude:claude codex:codex grok:grok antigravity:agy"
 LAUNCH="" LAUNCH_NOTE=""
 
 # True when $1 is a kind in the table.
@@ -1601,6 +1603,164 @@ grok_session_exists() { [ -n "$(grok_session_dir "$1")" ]; }
 
 agent_grok_plan_launch() {
   plan_launch_by_id "$2" "$3" grok "$(grok_command)" --resume "grok session" "session files" grok_session_exists
+}
+
+# The Antigravity kind, for the Antigravity CLI, whose command is `agy`. It
+# keeps no registry of running sessions. A process holds a lock file open for
+# its conversation, <Antigravity home>/presence/<conversation id>.lock, and the
+# conversation itself is a SQLite file, conversations/<conversation id>.db. A
+# fresh agy has no conversation until its first prompt, and `/new` gives the
+# process another conversation and another lock in place of the first.
+agy_home() { printf '%s\n' "$HOME/.gemini/antigravity-cli"; }
+
+# The id of each conversation whose lock process $1 holds open, one on each
+# line, and each id once however many descriptors hold its lock. Matched by the
+# end of the path, because the home directory can reach an open file's path
+# through a symlink.
+agy_conversations_for_pid() {
+  local path base
+  while IFS= read -r path; do
+    case "$path" in */antigravity-cli/presence/*.lock) ;; *) continue ;; esac
+    base="$(basename "$path" .lock)"
+    if [[ "$base" =~ ^$UUID_RE$ ]]; then printf '%s\n' "$base"; fi
+  done < <(open_paths_of "$1") | sort -u
+  return 0
+}
+
+# Of the conversations given, print the ones that are not a sub-agent's. The
+# summaries database records a sub-agent's conversation with its parent's id.
+# A conversation it doesn't list, or a database that can't be read, leaves the
+# conversation in.
+agy_top_level_conversations() {
+  "$PY_BIN" - "$(agy_home)/conversation_summaries.db" "$@" <<'PY'
+import sqlite3, sys, urllib.parse
+path, ids = sys.argv[1], sys.argv[2:]
+children = set()
+try:
+    db = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True)
+    marks = ",".join("?" * len(ids))
+    children = {i for i, parent in db.execute(
+        "select conversation_id, parent_conversation_id from conversation_summaries "
+        "where conversation_id in (%s)" % marks, ids) if parent}
+except Exception:
+    pass
+for i in ids:
+    if i not in children:
+        print(i)
+PY
+}
+
+# The title the summaries database has for conversation $1, or nothing. It
+# becomes the pane's name, because agy leaves the pane's title alone, and list
+# would otherwise show the same host name for every agy pane.
+agy_conversation_title() {
+  "$PY_BIN" -c '
+import sqlite3, sys, urllib.parse
+try:
+    db = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True)
+    row = db.execute("select title from conversation_summaries "
+                     "where conversation_id = ?", (sys.argv[2],)).fetchone()
+except Exception:
+    row = None
+print(" ".join(str(row[0]).replace("\x1f", " ").split()) if row and row[0] else "")
+' "$(agy_home)/conversation_summaries.db" "$1" 2>/dev/null || true
+}
+
+# The conversation is the one whose lock the process holds. A process that
+# holds more than one is running sub-agents, and its own conversation is the
+# one that has no parent. When that leaves more than one, the lookup fails and
+# the pane is recorded with no id, because resuming the wrong conversation is
+# worse than a fresh agy.
+#
+# A process with no lock has no conversation yet. That is a known state and no
+# failure, so it prints an empty id and succeeds. The id in a restored pane's
+# command line, `agy --conversation <id>`, is not used here: it goes stale
+# once the pane runs `/new`, and a resumed agy holds its lock from the start.
+agent_antigravity_session_for_pid() {
+  local ids us=$'\x1f'
+  ids="$(agy_conversations_for_pid "$1")"
+  if [ -z "$ids" ]; then
+    printf '%s\n' "$us$us$us$us"
+    return 0
+  fi
+  # shellcheck disable=SC2086
+  [ "$(printf '%s\n' "$ids" | wc -l)" -eq 1 ] || ids="$(agy_top_level_conversations $ids)"
+  { [ -n "$ids" ] && [ "$(printf '%s\n' "$ids" | wc -l)" -eq 1 ]; } || return 1
+  printf '%s\n' "$ids$us$(agy_conversation_title "$ids")$us$us$us"
+}
+
+# Every conversation the process holds a lock for is running, a sub-agent's
+# included. With no lock, the id in the command line counts: a stale one can
+# only stop a resume, which is the safe direction.
+agent_antigravity_live_sessions() {
+  local ids
+  ids="$(agy_conversations_for_pid "$1")"
+  if [ -n "$ids" ]; then
+    printf '%s\n' "$ids"
+  else
+    uuid_from_pid "$1" --conversation
+  fi
+}
+
+# The summaries database records each conversation's workspace, as a list of
+# file:// URIs. The first one is where agy was started.
+agent_antigravity_launch_cwd() {
+  local db
+  db="$(agy_home)/conversation_summaries.db"
+  [ -f "$db" ] || return 1
+  "$PY_BIN" -c '
+import json, sqlite3, sys, urllib.parse
+path, conversation = sys.argv[1:3]
+try:
+    db = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True)
+    row = db.execute("select workspace_uris from conversation_summaries "
+                     "where conversation_id = ?", (conversation,)).fetchone()
+except Exception:
+    sys.exit(3)
+if not row:
+    sys.exit(1)
+try:
+    uris = json.loads(row[0] or "[]")
+except Exception:
+    uris = []
+for uri in uris if isinstance(uris, list) else []:
+    parts = urllib.parse.urlparse(uri) if isinstance(uri, str) else None
+    if parts and parts.scheme == "file" and parts.path:
+        print(urllib.parse.unquote(parts.path))
+        sys.exit(0)
+sys.exit(2)
+' "$db" "$1" 2>/dev/null
+}
+
+# A conversation's file holds one step for each message. `/new` makes the file
+# before the first prompt, so the file alone doesn't show a prompt. A file
+# whose steps can't be counted counts as prompted, so a change to Antigravity's
+# internals doesn't make every pane look fresh.
+agent_antigravity_has_activity() {
+  local file
+  file="$(agy_home)/conversations/$1.db"
+  [ -f "$file" ] || return 1
+  "$PY_BIN" -c '
+import sqlite3, sys, urllib.parse
+try:
+    db = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True)
+    steps = db.execute("select count(*) from steps").fetchone()[0]
+except Exception:
+    sys.exit(0)
+sys.exit(0 if steps > 0 else 1)
+' "$file" 2>/dev/null
+}
+
+agent_antigravity_unresolved_note() {
+  echo "has no conversation yet, or none that can be told from its sub-agents' — restore will open a fresh agy"
+}
+
+# True when the file of Antigravity conversation $1 exists. `agy --conversation
+# <id>` opens a conversation by its file.
+agy_conversation_exists() { [ -f "$(agy_home)/conversations/$1.db" ]; }
+
+agent_antigravity_plan_launch() {
+  plan_launch_by_id "$2" "$3" agy agy --conversation "agy conversation" "conversation file" agy_conversation_exists
 }
 
 # --- snapshot locking -----------------------------------------------------
@@ -3307,6 +3467,18 @@ cmd_doctor() {
       say_info "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings unless its Claude compatibility is off"
     else
       say_warn "Grok SessionStart save trigger not installed (${grok_dir/#$HOME/$tilde}/hooks) — a grok pane is then snapshotted only by the timer"
+    fi
+  fi
+
+  # Antigravity runs a SessionStart hook from the hooks.json in its config
+  # directory, when a conversation starts. Only asked about on a machine that
+  # has Antigravity at all.
+  local agy_hooks="$HOME/.gemini/config/hooks.json"
+  if [ -d "$(agy_home)" ]; then
+    if grep -q 'tmux-agent-panes' "$agy_hooks" 2>/dev/null; then
+      say_ok "Antigravity save trigger installed in ${agy_hooks/#$HOME/$tilde}"
+    else
+      say_warn "Antigravity SessionStart save trigger not installed (${agy_hooks/#$HOME/$tilde}) — an agy pane is then snapshotted only by the timer"
     fi
   fi
 

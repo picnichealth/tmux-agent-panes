@@ -13,7 +13,7 @@
         "url": "https://github.com/picnichealth/tmux-agent-panes.git",
         "ref": "v0.2.1"
       },
-      "description": "Snapshot every Claude Code, Codex and Grok pane in tmux, and restore them after a reboot."
+      "description": "Snapshot every Claude Code, Codex, Grok and Antigravity pane in tmux, and restore them after a reboot."
     }
   ]
 }
