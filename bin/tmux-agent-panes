@@ -66,6 +66,11 @@
 # lives outside the directory this tool reads, so a restore could only relaunch
 # it as an ordinary claude, in the directory the isolated work was happening in.
 #
+# A config directory named in the list of extra config directories is the
+# exception, for someone who keeps a second Claude account in one. Its panes
+# are saved with their directory, and restore brings each one back on it. See
+# load_config_dirs.
+#
 # TMUX_AGENT_PANES_SOCKET picks the tmux server to talk to (`tmux -L <name>`).
 # Unset means the default server, which is what most everyday use wants.
 # Someone whose tmux server runs on a named socket sets it to that name, where
@@ -138,9 +143,10 @@ set -euo pipefail
 # The release workflow refuses a tag that doesn't match this, so a release
 # always reports the version it was tagged as. CONTRIBUTING.md has the steps.
 VERSION="0.2.1"
-# The snapshot format this copy writes and the newest one it reads. cmd_save,
-# where a snapshot is written, has the rules for changing it.
-SNAPSHOT_VERSION=1
+# The newest snapshot format this copy reads. save writes format 1 unless the
+# snapshot holds something a copy that reads only format 1 would bring back
+# wrong. cmd_save, where a snapshot is written, has the rules.
+SNAPSHOT_VERSION=2
 
 SNAP_DIR="${TMUX_AGENT_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
 # Overridable so the resolution logic can be exercised against a fixture
@@ -148,6 +154,11 @@ SNAP_DIR="${TMUX_AGENT_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
 REGISTRY_DIR="${TMUX_AGENT_PANES_CLAUDE_SESSIONS_DIR:-$HOME/.claude/sessions}"
 # Same reason, for the transcripts that decide whether a session is active.
 PROJECTS_DIR="${TMUX_AGENT_PANES_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
+# The list of extra Claude config directories whose panes are saved and
+# restored too, one absolute path on each line. The two settings above are for
+# the default directory only: a listed directory is read at <dir>/sessions and
+# <dir>/projects. load_config_dirs has the format.
+CONFIG_DIRS_FILE="${TMUX_AGENT_PANES_CLAUDE_CONFIG_DIRS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/tmux-agent-panes/claude-config-dirs}"
 # Where Codex writes its rollout transcripts, which are to a codex pane what the
 # registry and the transcript together are to a claude one. Overridable for the
 # same reason as the two above: so the resolution logic can be exercised against
@@ -313,29 +324,136 @@ pid_in_tmux() {
   return 1
 }
 
-# Whether a Claude process runs against a non-default config directory, which
-# is one way to keep a session isolated from your everyday one. That
-# session's transcript and registry entry live under its own CLAUDE_CONFIG_DIR,
-# so this tool — which reads only the default one — cannot resolve its id and
-# would restore the pane as an ordinary `claude`, under the default config and
-# its account, in the directory the isolated work was happening in. Skipping
-# the pane is the conservative half of that trade: one that does not come back
-# beats one that comes back on the wrong key.
+# The extra Claude config directories, read from CONFIG_DIRS_FILE by
+# load_config_dirs. Element i of each array describes one listed directory:
+# its path as the list spells it, its launch command or an empty string, and
+# its canonical path. CONFIG_DIRS_NOTES holds one line for each line of the
+# file that was left out, for doctor to print: "warn" or "info", a tab, and
+# the reason. A line that can't name a directory is a warning. One that names
+# a directory the tool already reads is not.
+EXTRA_DIRS=() EXTRA_CMDS=() EXTRA_CANON=()
+CONFIG_DIRS_NOTES=""
+
+# $1 without the whitespace at either end.
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
+# The canonical path of directory $1, or $1 itself when it can't be entered.
+canonical_dir() {
+  (cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+}
+
+# Read the list of extra config directories. A person with two Claude accounts
+# on one machine keeps each one in its own config directory, and names the
+# second one here so that its panes are saved and restored as well. A config
+# directory that isn't listed stays out of every snapshot, which is what
+# someone who uses one to isolate a session wants.
 #
-# Unreadable environment counts as default, so a pane is only ever skipped on
+# Each line is an absolute path, or `<path>=<launch command>`. A `~/` at the
+# start of a path stands for the home directory. A blank line and a line that
+# starts with `#` are skipped. The path ends at the first `=`, so a directory
+# with one in its name can't be listed.
+#
+# restore types `env CLAUDE_CONFIG_DIR=<path> claude ...` into a pane on a
+# listed directory. With a launch command, it types `<launch command> ...`
+# instead, for a directory whose sessions need more than the variable. The
+# command is typed as the line gives it, so it has to select the config
+# directory itself. It is the user's own text in the user's own file, and it is
+# never read from a snapshot.
+#
+# The list is a file because save runs from the timer, from a hook and by hand,
+# and a running timer keeps the environment it started with. Saves that
+# disagree about the list would rewrite each other's snapshot.
+#
+# Called by each subcommand that reads the list, before anything runs in a
+# subshell, because a subshell can't hand the arrays back.
+load_config_dirs() {
+  EXTRA_DIRS=() EXTRA_CMDS=() EXTRA_CANON=()
+  CONFIG_DIRS_NOTES=""
+  [ -f "$CONFIG_DIRS_FILE" ] || return 0
+  local line dir cmd canon default_canon n=0 i dup
+  default_canon="$(canonical_dir "$HOME/.claude")"
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line="$(trim "$line")"
+    case "$line" in '' | '#'*) continue ;; esac
+    dir="$line" cmd=""
+    case "$line" in
+      *=*) dir="$(trim "${line%%=*}")"; cmd="$(trim "${line#*=}")" ;;
+    esac
+    case "$dir" in \~/*) dir="${HOME%/}/${dir:2}" ;; esac
+    while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+    # A control character can't be typed into a shell the same way by every
+    # shell, and save replaces each one in a field with a space.
+    case "$dir$cmd" in
+      *[[:cntrl:]]*)
+        CONFIG_DIRS_NOTES+="warn"$'\t'"line $n holds a control character"$'\n'
+        continue ;;
+    esac
+    case "$dir" in
+      /*) ;;
+      *)
+        CONFIG_DIRS_NOTES+="warn"$'\t'"line $n is not an absolute path"$'\n'
+        continue ;;
+    esac
+    canon="$(canonical_dir "$dir")"
+    if [ "$dir" = "${HOME%/}/.claude" ] || [ "$canon" = "$default_canon" ]; then
+      CONFIG_DIRS_NOTES+="info"$'\t'"line $n names the default config directory, which needs no line"$'\n'
+      continue
+    fi
+    dup=0
+    for ((i = 0; i < ${#EXTRA_DIRS[@]}; i++)); do
+      [ "${EXTRA_CANON[$i]}" != "$canon" ] || dup=1
+    done
+    if [ "$dup" -eq 1 ]; then
+      CONFIG_DIRS_NOTES+="info"$'\t'"line $n names a directory that an earlier line names"$'\n'
+      continue
+    fi
+    EXTRA_DIRS+=("$dir"); EXTRA_CMDS+=("$cmd"); EXTRA_CANON+=("$canon")
+  done < "$CONFIG_DIRS_FILE"
+}
+
+# Run "$2"... against the registry and the transcripts of config directory $1.
+# An empty $1 is the default directory, which the settings near the top name.
+# The two variables are local to this function, and every function it calls
+# reads them in place of the script's own.
+in_claude_dir() {
+  local dir="$1"; shift
+  if [ -n "$dir" ]; then
+    local REGISTRY_DIR="$dir/sessions" PROJECTS_DIR="$dir/projects"
+    "$@"
+  else
+    "$@"
+  fi
+}
+
+# The config directory a Claude process runs against, read from its
+# environment. Prints an empty line for the default directory, or a listed
+# directory as the list spells it. Returns 2 for any other directory, and 1
+# when the environment can't be read.
+#
+# A directory that is neither the default nor listed is one way to keep a
+# session isolated from your everyday one. Its pane is never snapshotted: one
+# that does not come back beats one that comes back on the wrong account.
+#
+# An unreadable environment says nothing, so a pane is only ever skipped on
 # positive evidence. That means NO SKIPPING ON DARWIN, where reading another
-# process's environment needs elevated privileges — on macOS such a pane is
-# snapshotted, and this is the known limit of the
-# check rather than an oversight. README.md states it too, because
-# a limit recorded only here is one nobody finds.
+# process's environment needs elevated privileges. On macOS a pane on a
+# directory that isn't listed is snapshotted as an ordinary one, and this is
+# the known limit of the check rather than an oversight. README.md states it
+# too, because a limit recorded only here is one nobody finds.
 #
-# The value is compared by its canonical path when both directories exist, so
-# that spelling the default another way, with a trailing slash, a doubled one or
-# through a symlink, does not read as private. Getting that wrong is quiet and
-# expensive: every pane would count as isolated, none would be recorded, and
-# save would skip on every run while the snapshot silently froze.
-pid_has_custom_claude_config() {
-  local envfile="/proc/$1/environ" dump line val canon default
+# The value is compared by its canonical path when the directories exist, so
+# that spelling a directory another way, with a trailing slash, a doubled one
+# or through a symlink, does not read as private. Getting that wrong for the
+# default is quiet and expensive: every pane would count as isolated, none
+# would be recorded, and save would skip on every run while the snapshot
+# silently froze.
+claude_env_config_dir() {
+  local envfile="/proc/$1/environ" dump line val canon i
   { [ "$UNAME" != "Darwin" ] && [ -r "$envfile" ]; } || return 1
   dump="$(tr '\0' '\n' < "$envfile" 2>/dev/null || true)"
   while IFS= read -r line; do
@@ -343,21 +461,22 @@ pid_has_custom_claude_config() {
       CLAUDE_CONFIG_DIR=*)
         val="${line#CLAUDE_CONFIG_DIR=}"
         while [ "${val%/}" != "$val" ]; do val="${val%/}"; done
-        [ -n "$val" ] || return 1
-        [ "$val" != "${HOME%/}/.claude" ] || return 1
+        if [ -z "$val" ] || [ "$val" = "${HOME%/}/.claude" ]; then echo; return 0; fi
         # Only an absolute path is canonicalised. A relative one is relative to
         # the Claude process's directory, not this one, so it stays private.
-        if case "$val" in /*) true ;; *) false ;; esac &&
-           canon="$(cd "$val" 2>/dev/null && pwd -P)" &&
-           default="$(cd "$HOME/.claude" 2>/dev/null && pwd -P)" &&
-           [ "$canon" = "$default" ]; then
-          return 1
-        fi
-        return 0
+        case "$val" in /*) ;; *) return 2 ;; esac
+        canon="$(canonical_dir "$val")"
+        if [ "$canon" = "$(canonical_dir "$HOME/.claude")" ]; then echo; return 0; fi
+        for ((i = 0; i < ${#EXTRA_DIRS[@]}; i++)); do
+          if [ "$val" = "${EXTRA_DIRS[$i]}" ] || [ "$canon" = "${EXTRA_CANON[$i]}" ]; then
+            printf '%s\n' "${EXTRA_DIRS[$i]}"; return 0
+          fi
+        done
+        return 2
         ;;
     esac
   done <<<"$dump"
-  return 1
+  echo
 }
 
 # Every path a process has open. Only used to find codex rollout files, because
@@ -482,6 +601,56 @@ session_info_for_pid() {
     registry_session_for_pid "$bgpid" && return 0
   done
   return 1
+}
+
+# Print "sessionId<US>name<US>cwd<US>status<US>config directory" for a live
+# claude PID. The last field is empty for the default config directory, and a
+# listed directory as the list spells it otherwise. The first four are empty
+# when the directory is known and no registry entry describes the process.
+#
+# Each config directory keeps its own registry, and a background session's
+# entry sits in the registry of the directory its client runs under. So
+# session_info_for_pid is asked once for each directory.
+#
+# On Linux the process's environment names its directory, and only that
+# registry is read. Where the environment can't be read, the default registry
+# and each listed one are searched, and the one that holds the entry is the
+# pane's directory.
+#
+# Returns 1 when nothing describes the process, and 3 when it runs against a
+# config directory that is neither the default nor listed, which save skips.
+# Returns 4, with the line still printed, when more than one directory holds
+# the entry. That happens when two of them share one sessions folder through a
+# symlink, and then nothing here says which one the pane runs under.
+# Returns 5 when no registry holds the entry, the environment can't be read,
+# and the list names a directory. The pane can then be on any of them, so save
+# records it with no session id: an id from its command line would be resumed
+# on the default directory, which can be the wrong account. A claude that
+# started a second ago is such a pane, and the next save places it.
+claude_session_for_pid() {
+  local pid="$1" dir info rc=0 i hits=0 first="" first_dir="" us=$'\x1f'
+  dir="$(claude_env_config_dir "$pid")" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    info="$(in_claude_dir "$dir" session_info_for_pid "$pid" || true)"
+    [ -n "$info" ] || info="$us$us$us"
+    printf '%s\n' "$info$us$dir"
+    return 0
+  fi
+  [ "$rc" -ne 2 ] || return 3
+  info="$(session_info_for_pid "$pid" || true)"
+  if [ -n "$info" ]; then hits=1; first="$info"; fi
+  for ((i = 0; i < ${#EXTRA_DIRS[@]}; i++)); do
+    info="$(in_claude_dir "${EXTRA_DIRS[$i]}" session_info_for_pid "$pid" || true)"
+    [ -n "$info" ] || continue
+    hits=$((hits + 1))
+    [ "$hits" -gt 1 ] || { first="$info"; first_dir="${EXTRA_DIRS[$i]}"; }
+  done
+  if [ "$hits" -eq 0 ]; then
+    [ "${#EXTRA_DIRS[@]}" -eq 0 ] || return 5
+    return 1
+  fi
+  printf '%s\n' "$first$us$first_dir"
+  [ "$hits" -eq 1 ] || return 4
 }
 
 # session_info_for_pid for a process that has a registry entry of its own,
@@ -1337,6 +1506,7 @@ cmd_save() {
     '' | *[!0-9]*) die "TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES must be a whole number of minutes, got '$RESTORE_SETTLE_MINUTES'" ;;
   esac
   mkdir -p "$SNAP_DIR"
+  load_config_dirs
 
   # A restore is still bringing windows up, so the state is halfway to being
   # itself. Saving now would record the half-built version over the thing being
@@ -1397,22 +1567,32 @@ cmd_save() {
   local prev_repos=""
   prev_repos="$(snapshot_repos "$SNAP_DIR/$STATE_NAME.json" 2>/dev/null || true)"
 
-  local rows="" total=0 unresolved=0 unidentified=0 substantive=0 isolated=0
-  local sess widx pane_id pane_pid pane_path pane_title agent cpid tool uuid sname scwd sstatus info active lcwd lcwd_rc live_cwd srepo
+  local rows="" total=0 unresolved=0 unidentified=0 substantive=0 isolated=0 ambiguous=0
+  local sess widx pane_id pane_pid pane_path pane_title agent cpid tool uuid sname scwd sstatus cfg info info_rc active lcwd lcwd_rc live_cwd srepo
   while IFS=$'\t' read -r sess widx pane_id pane_pid pane_title pane_path; do
     [ -n "$pane_pid" ] || continue
     pane_title="${pane_title#x}"
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
     [ -n "$agent" ] || continue
     IFS=$'\t' read -r cpid tool <<<"$agent"
+    uuid="" sname="" scwd="" sstatus="" cfg="" info="" info_rc=0
     # CLAUDE_CONFIG_DIR is a Claude notion; a codex pane can never be isolated
-    # this way, so the check is not asked about one.
-    if [ "$tool" = "claude" ] && pid_has_custom_claude_config "$cpid"; then
-      isolated=$((isolated + 1))
-      continue
+    # this way, so the question is not asked about one.
+    if [ "$tool" = "claude" ]; then
+      info="$(claude_session_for_pid "$cpid")" || info_rc=$?
+      if [ "$info_rc" -eq 3 ]; then
+        isolated=$((isolated + 1))
+        continue
+      fi
+      # Recording the pane under either directory would be a guess, and a
+      # wrong one brings the pane back on another account.
+      if [ "$info_rc" -eq 4 ]; then
+        ambiguous=$((ambiguous + 1))
+        echo "  warn: pane $pane_id ('$(printable "$pane_title")') runs a session whose registry entry more than one config directory holds, because they share one sessions folder — not saved" >&2
+        continue
+      fi
     fi
     total=$((total + 1))
-    uuid="" sname="" scwd="" sstatus=""
     if [ "$tool" = "codex" ]; then
       # Codex keeps no registry, so there is no name or current directory to
       # read: codex_session_for_pid supplies the id, and the first line of the
@@ -1420,9 +1600,10 @@ cmd_save() {
       info="$(codex_session_for_pid "$cpid" "$pane_title" "$pane_path" || true)"
       [ -z "$info" ] || uuid="${info%%$'\x1f'*}"
     else
-      info="$(session_info_for_pid "$cpid" || true)"
-      [ -z "$info" ] || IFS=$'\x1f' read -r uuid sname scwd sstatus <<<"$info"
-      [ -n "$uuid" ] || uuid="$(uuid_from_pid "$cpid")"
+      [ -z "$info" ] || IFS=$'\x1f' read -r uuid sname scwd sstatus cfg <<<"$info"
+      # Not when the pane's config directory is unknown: see
+      # claude_session_for_pid, which returns 5 then.
+      [ -n "$uuid" ] || [ "$info_rc" -eq 5 ] || uuid="$(uuid_from_pid "$cpid")"
     fi
     # Settle the fallbacks BEFORE the launch directory replaces them. The
     # warnings below have to name the directory actually recorded rather than
@@ -1439,7 +1620,7 @@ cmd_save() {
       if [ "$tool" = "codex" ]; then
         lcwd="$(codex_launch_cwd_for_session "$uuid")" || lcwd_rc=$?
       else
-        lcwd="$(launch_cwd_for_session "$uuid")" || lcwd_rc=$?
+        lcwd="$(in_claude_dir "$cfg" launch_cwd_for_session "$uuid")" || lcwd_rc=$?
       fi
     fi
     if [ -n "$lcwd" ]; then
@@ -1489,12 +1670,12 @@ cmd_save() {
       unidentified=$((unidentified + 1)); active=1
     elif [ "$tool" = "codex" ]; then
       if codex_session_has_activity "$uuid"; then substantive=$((substantive + 1)); active=1; fi
-    elif session_has_activity "$uuid"; then
+    elif in_claude_dir "$cfg" session_has_activity "$uuid"; then
       substantive=$((substantive + 1)); active=1
     fi
     # Every field goes through sanitize_field, which the row's format needs.
     local field row=""
-    for field in "$sess" "$widx" "$uuid" "$sname" "$scwd" "$srepo" "$pane_title" "$active" "$tool" "$sstatus"; do
+    for field in "$sess" "$widx" "$uuid" "$sname" "$scwd" "$srepo" "$pane_title" "$active" "$tool" "$sstatus" "$cfg"; do
       row+="${row:+$'\t'}$(sanitize_field "$field")"
     done
     rows+="$row"$'\n'
@@ -1513,6 +1694,8 @@ cmd_save() {
   if [ "$total" -eq 0 ]; then
     if [ "$isolated" -gt 0 ]; then
       echo "skip: the only claude pane(s) run against a private CLAUDE_CONFIG_DIR and are never snapshotted — leaving the snapshot untouched"
+    elif [ "$ambiguous" -gt 0 ]; then
+      echo "skip: the only claude pane(s) run against config directories that share one sessions folder, so none was saved — leaving the snapshot untouched"
     else
       echo "skip: no agent panes — leaving the snapshot untouched"
     fi
@@ -1570,6 +1753,12 @@ cmd_save() {
   # - Renaming or removing a field, or changing what one means, bumps the
   #   version, and the same change teaches every reader the version before it,
   #   so a snapshot written before an upgrade still restores.
+  # - A new field that an older copy must not ignore also takes a new version,
+  #   written only for a snapshot that holds the field. Format 2 is format 1
+  #   plus a pane's `config_dir`. A copy that reads only format 1 would ignore
+  #   the field and bring the pane back on the default config directory, which
+  #   can be another account, so it has to refuse the snapshot. A snapshot with
+  #   no such pane is still written as format 1, and every copy reads it.
   # - A snapshot with no "version" is version 1. Every snapshot written before
   #   the field existed has that format.
   # - restore and list refuse a snapshot newer than this copy reads, and say to
@@ -1602,8 +1791,8 @@ sessions = {}
 for line in open(rowsfile).read().split("\n"):
     if not line.strip():
         continue
-    parts = [clean(f) for f in (line.split("\t") + [""] * 10)[:10]]
-    sess, widx, uuid, name, cwd, repo, title, active, tool, status = parts
+    parts = [clean(f) for f in (line.split("\t") + [""] * 11)[:11]]
+    sess, widx, uuid, name, cwd, repo, title, active, tool, status, config_dir = parts
     wname = names.get((sess, widx), "")
     # Strip the status prefix Claude puts on a pane title (spinner braille, "✳ ").
     title = re.sub(r"^[\s✀-➿⠀-⣿*·]+", "", title) or title
@@ -1611,12 +1800,20 @@ for line in open(rowsfile).read().split("\n"):
         "index": widx, "name": wname,
         "layout": layouts.get((sess, widx), ""), "panes": [],
     })
-    win["panes"].append({"session_id": uuid or None, "name": name or None,
-                         "cwd": cwd, "repo": repo, "title": title,
-                         "active": active == "1", "tool": tool or "claude",
-                         "status": status or None})
+    pane = {"session_id": uuid or None, "name": name or None,
+            "cwd": cwd, "repo": repo, "title": title,
+            "active": active == "1", "tool": tool or "claude",
+            "status": status or None}
+    # An optional field, written only for a pane on a listed config directory,
+    # so a snapshot of panes on the default one is the same as before.
+    if config_dir:
+        pane["config_dir"] = config_dir
+    win["panes"].append(pane)
 
-state = {"version": int(os.environ["TAP_SNAPSHOT_VERSION"]), "sessions": [
+newest = int(os.environ["TAP_SNAPSHOT_VERSION"])
+needs_format_2 = any("config_dir" in p for ws in sessions.values()
+                     for w in ws.values() for p in w["panes"])
+state = {"version": min(newest, 2) if needs_format_2 else 1, "sessions": [
     {"name": s, "windows": [w for _, w in sorted(ws.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)]}
     for s, ws in sorted(sessions.items())
 ]}
@@ -1729,7 +1926,9 @@ live_agent_panes() {
         continue
       fi
     else
-      info="$(session_info_for_pid "$cpid" || true)"
+      # Whatever config directory the session runs under, and also when two
+      # directories hold its entry: a session that is running is never resumed.
+      info="$(claude_session_for_pid "$cpid" || true)"
     fi
     sid="${info%%$'\x1f'*}"
     # The same fallback save uses: a Claude pane with no registry entry is
@@ -1756,12 +1955,12 @@ live_agent_panes() {
 # its panes are still empty shells, and each agent starts at its final size.
 restore_one_window() {
   local continue_busy="$1" sess="$2" wname="$3" layout="$4" saved_panes="$5"; shift 5
-  local target id sname cwd repo title tool status idfallback launch label shown job filter pid pickers=0 continued=0 attached=0
+  local target id sname cwd repo title tool status cfg cdir prefix idfallback launch label shown job filter pid pickers=0 continued=0 attached=0
   local launches=() cwds=() titles=() tools=() panes=() unbuilt=()
 
   local row
   for row in "$@"; do
-    IFS=$'\x1f' read -r id sname cwd repo title tool status <<<"$row"
+    IFS=$'\x1f' read -r id sname cwd repo title tool status cfg <<<"$row"
     # A snapshot written before panes carried a tool is a Claude-only one.
     [ -n "$tool" ] || tool="claude"
     label="${sname:-$title}"
@@ -1806,10 +2005,26 @@ restore_one_window() {
         launch="codex"
       fi
     else
+      # A pane on a listed config directory. restore_plan gives the directory's
+      # position in the list, and the directory and its launch command are
+      # taken from the list here. So a snapshot, which anyone can edit, chooses
+      # among the directories the user listed and supplies no text of its own.
+      cdir="" prefix="claude"
+      case "$cfg" in
+        '' | *[!0-9]* | ??????*) ;;
+        *)
+          if [ "$cfg" -lt "${#EXTRA_DIRS[@]}" ]; then
+            cdir="${EXTRA_DIRS[$cfg]}"
+            prefix="${EXTRA_CMDS[$cfg]}"
+            # `env` rather than an assignment in front of the command, because
+            # bash, zsh and fish all run it the same way.
+            [ -n "$prefix" ] || prefix="env CLAUDE_CONFIG_DIR=$(printf '%q' "$cdir") claude"
+          fi ;;
+      esac
       job=""
-      [ -z "$id" ] || job="$(live_bg_job_for_session "$id")"
+      [ -z "$id" ] || job="$(in_claude_dir "$cdir" live_bg_job_for_session "$id")"
       # A well-formed id with no transcript resumes into an error, not a session.
-      if [ -n "$id" ] && [ -z "$job" ] && ! session_has_transcript "$id"; then
+      if [ -n "$id" ] && [ -z "$job" ] && ! in_claude_dir "$cdir" session_has_transcript "$id"; then
         echo "  warn: pane '$shown' has no transcript for session $id — resuming by name instead" >&2
         id=""
       fi
@@ -1822,10 +2037,10 @@ restore_one_window() {
       if [ -n "$job" ]; then
         # Still running in the background, as a /fork does: attach to it
         # rather than start a second process on the same transcript.
-        launch="claude attach $job"
+        launch="$prefix attach $job"
         attached=$((attached + 1))
       elif [ -n "$id" ]; then
-        launch="claude --resume $(printf '%q' "$id")"
+        launch="$prefix --resume $(printf '%q' "$id")"
         # Only an exact resume gets the prompt. A by-name resume opens the
         # picker, and a prompt there would go to whichever session you pick.
         if [ "$continue_busy" -eq 1 ] && [ "$status" = "busy" ]; then
@@ -1847,10 +2062,10 @@ restore_one_window() {
           filter="" ;;
         esac
         if [ -n "$filter" ]; then
-          launch="claude --resume $(quote_resume_arg "$filter")"
+          launch="$prefix --resume $(quote_resume_arg "$filter")"
           pickers=$((pickers + 1))
         else
-          launch="claude"
+          launch="$prefix"
         fi
       fi
     fi
@@ -1966,11 +2181,15 @@ restore_one_window() {
 
 # Plans a restore from the snapshot file $1, leaving out every pane whose
 # session is in the live_agent_panes output $2, and every session but the one
-# named $3 when $3 is set. A function rather than inline in cmd_restore's
-# $(...) for the bash 3.2 reason at snapshot_repos.
+# named $3 when $3 is set. $4 is the listed config directories, one on each
+# line. A pane saved on a config directory that is no longer listed is left out
+# too, and reported on stderr with the line that starts it by hand. A function
+# rather than inline in cmd_restore's $(...) for the bash 3.2 reason at
+# snapshot_repos.
 restore_plan() {
-  TAP_LIVE_PANES="$2" TAP_ONLY_SESSION="$3" "$PY_BIN" - "$1" <<'PY'
-import json, os, sys
+  TAP_LIVE_PANES="$2" TAP_ONLY_SESSION="$3" TAP_CONFIG_DIRS="$4" TAP_CONFIG_DIRS_FILE="$CONFIG_DIRS_FILE" \
+    "$PY_BIN" - "$1" <<'PY'
+import json, os, re, shlex, sys
 # Only the ids are used. live_agent_panes also reports the window each live
 # session sits in, but a window's missing panes are deliberately not rejoined to
 # the window holding its survivors, so the window is discarded here — see "A
@@ -1983,11 +2202,52 @@ for line in os.environ.get("TAP_LIVE_PANES", "").split("\n"):
 only = os.environ.get("TAP_ONLY_SESSION", "")
 d = json.load(open(sys.argv[1]))
 
-# First line is the count of panes skipped as already-live; the rest are the
-# windows to build. Emitting it on stdout rather than stderr keeps the whole
-# result in one command substitution.
+listed = [l for l in os.environ.get("TAP_CONFIG_DIRS", "").split("\n") if l]
+default_dir = os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def shown(s):
+    """s with each character that can't be printed written as a visible escape."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in s)
+
+
+def config_index(p):
+    """Where a pane's config directory is in the list, as a string: "" for the
+    default directory, and None for a directory the list doesn't name. Compared
+    by canonical path too, as save compares a process's directory."""
+    cfg = p.get("config_dir")
+    if not cfg or (p.get("tool") or "claude") != "claude":
+        return ""
+    if not isinstance(cfg, str) or not cfg.startswith("/"):
+        return None
+    cfg = cfg.rstrip("/")
+    real = os.path.realpath(cfg)
+    if cfg == default_dir or real == os.path.realpath(default_dir):
+        return ""
+    for i, l in enumerate(listed):
+        if cfg == l or real == os.path.realpath(l):
+            return str(i)
+    return None
+
+
+def by_hand(p):
+    """The line that starts an unlisted pane's session by hand."""
+    cfg = p.get("config_dir")
+    line = f"env CLAUDE_CONFIG_DIR={shlex.quote(cfg)} claude" if isinstance(cfg, str) else "claude"
+    sid = p.get("session_id") or ""
+    if isinstance(sid, str) and re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", sid):
+        line += f" --resume {sid}"
+    cwd = p.get("cwd")
+    return f"cd {shlex.quote(cwd)} && {line}" if isinstance(cwd, str) and cwd else line
+
+
+# First line is two counts: the panes skipped as already-live, and the panes
+# skipped because their config directory is no longer listed. The rest are the
+# windows to build. Emitting the counts on stdout rather than stderr keeps the
+# whole result in one command substitution.
 lines = []
 skipped = 0
+unlisted = 0
 for sess in d.get("sessions", []):
     if only and sess.get("name") != only:
         continue
@@ -2001,6 +2261,18 @@ for sess in d.get("sessions", []):
             if sid and sid in live:
                 skipped += 1
                 continue
+            # A saved directory is used only while the list names it, so an
+            # edited snapshot can't put a pane on a directory the user didn't
+            # choose. The pane is reported, and not started.
+            idx = config_index(p)
+            if idx is None:
+                unlisted += 1
+                label = p.get("name") or p.get("title") or ""
+                print(f"  skip: pane '{shown(str(label))}' was saved on config directory "
+                      f"{shown(str(p.get('config_dir')))}, which {shown(os.environ.get('TAP_CONFIG_DIRS_FILE', 'the list'))} "
+                      f"doesn't name — start it yourself: {shown(by_hand(p))}", file=sys.stderr)
+                continue
+            p["_config_index"] = idx
             keep.append(p)
         if not keep:
             continue
@@ -2011,11 +2283,12 @@ for sess in d.get("sessions", []):
         rows = ["\x1f".join([(p.get(k) or "").replace("\x1f", " ")
                              for k in ("session_id", "name", "cwd", "repo", "title")]
                             + [(p.get("tool") or "claude").replace("\x1f", " "),
-                               (p.get("status") or "").replace("\x1f", " ")]) for p in keep]
+                               (p.get("status") or "").replace("\x1f", " "),
+                               p["_config_index"]]) for p in keep]
         lines.append("\x1e".join([sess["name"], win.get("index", ""), win.get("name", ""),
                                   win.get("layout", ""), str(len(win.get("panes", []))), *rows]))
 
-print(skipped)
+print(skipped, unlisted)
 for ln in lines:
     print(ln)
 
@@ -2064,19 +2337,30 @@ cmd_restore() {
   # time can't be resuming them too.
   acquire_restore_lock "$STATE_NAME" || exit 1
   RESTORE_RESUMED_IDS=" "
+  load_config_dirs
+  local listed="" i
+  for ((i = 0; i < ${#EXTRA_DIRS[@]}; i++)); do listed+="${EXTRA_DIRS[$i]}"$'\n'; done
   local live_map; live_map="$(live_agent_panes)"
   local plan
-  plan="$(restore_plan "$file" "$live_map" "$only_session")"
-  local skipped="${plan%%$'\n'*}"
+  plan="$(restore_plan "$file" "$live_map" "$only_session" "$listed")"
+  local skipped unlisted
+  read -r skipped unlisted <<<"${plan%%$'\n'*}" || true
   case "$skipped" in ''|*[!0-9]*) skipped=0 ;; esac
+  case "$unlisted" in ''|*[!0-9]*) unlisted=0 ;; esac
   local plan_rows=""
   case "$plan" in *$'\n'*) plan_rows="${plan#*$'\n'}" ;; esac
 
   if [ -z "$plan_rows" ]; then
-    if [ "${skipped:-0}" -gt 0 ]; then
+    if [ "$skipped" -gt 0 ] && [ "$unlisted" -gt 0 ]; then
+      echo "already restored — $skipped session(s) in the snapshot are running, and $unlisted pane(s) were skipped for a config directory that is no longer listed"
+      return 0
+    fi
+    if [ "$skipped" -gt 0 ]; then
       echo "already restored — all $skipped session(s) in the snapshot are running"
       return 0
     fi
+    [ "$unlisted" -eq 0 ] ||
+      die "nothing to restore${only_session:+ for session '$only_session'}: $unlisted pane(s) are on a config directory that is no longer listed"
     die "nothing to restore${only_session:+ for session '$only_session'}"
   fi
 
@@ -2128,6 +2412,7 @@ cmd_restore() {
 
   local summary="restored $built window(s)"
   [ "$skipped" -eq 0 ] || summary="$summary ($skipped session(s) already running)"
+  [ "$unlisted" -eq 0 ] || summary="$summary ($unlisted pane(s) skipped for a config directory that is no longer listed)"
   [ "$failed" -eq 0 ] || summary="$summary, $failed failed"
 
   if [ -n "${TMUX:-}" ]; then
@@ -2143,8 +2428,10 @@ cmd_restore() {
   [ -z "$TMUX_SOCKET" ] || socket_flag=" -L $TMUX_SOCKET"
   # An incomplete restore doesn't attach: the panes it couldn't build or start
   # are printed above, and tmux would cover them and replace this process's exit
-  # status with its own.
-  if [ -t 1 ] && [ "$failed" -eq 0 ]; then
+  # status with its own. The same holds for a pane skipped because its config
+  # directory left the list: the line that starts it by hand is printed above,
+  # and the next save drops the pane from the snapshot.
+  if [ -t 1 ] && [ "$failed" -eq 0 ] && [ "$unlisted" -eq 0 ]; then
     echo "attaching to $(printable "$first_sess")"
     # exec skips the EXIT trap, so the lock is released here.
     cleanup_restore_lock
@@ -2267,6 +2554,10 @@ def tree(sessions, common):
                 # and skips one that resumes by name through the picker.
                 if p.get("status") == "busy":
                     tag += "  (busy)"
+                # Which account a pane comes back on, for a pane on a listed
+                # config directory.
+                if p.get("config_dir"):
+                    tag += f"  (config {tilde(str(p['config_dir']))})"
                 print(f"{pad}{'└─' if plast else '├─'} {sid:8}  "
                       f"{shown(p.get('name') or p.get('title') or '')}{tag}")
                 cwd = p.get("cwd", "")
@@ -2346,11 +2637,12 @@ PY
 #                               the user, or for the project in one of the
 #                               directories in $1, and no otherwise.
 #   unreadable <file>           a settings file that isn't valid JSON
-# $1 is the project directories, one per line, and the rest are the settings
-# files. Only the `hooks` key is searched for a hook, because the plugin's
-# `enabledPlugins` and `extraKnownMarketplaces` entries name this tool too.
+# $1 is Claude Code's install record, $2 the project directories, one per
+# line, and the rest are the settings files. Only the `hooks` key is searched
+# for a hook, because the plugin's `enabledPlugins` and
+# `extraKnownMarketplaces` entries name this tool too.
 claude_hook_sources() {
-  "$PY_BIN" - "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$HOME/.claude/plugins}/installed_plugins.json" "$@" <<'PY'
+  "$PY_BIN" - "$@" <<'PY'
 import json, os, sys
 
 def strings(v):
@@ -2408,8 +2700,39 @@ if found:
 PY
 }
 
+# True when the plugin's hook runs for a session. $1 is the plugin's install
+# record, or nothing when it isn't installed. An install for the user, or for
+# this project, which its entry names by its path ($2 is yes), is on unless a
+# settings file turns it off ($3 is false). Any other install counts only where
+# a settings file enables it ($3 is true).
+plugin_counts() {
+  [ -n "$1" ] && { [ "$3" = true ] || { [ "$2" = yes ] && [ "$3" != false ]; }; }
+}
+
+# The save triggers Claude Code has for the sessions of one config directory,
+# one word on each line: "hook", "plugin", and "unreadable" when the
+# directory's own settings file, the first one given, isn't valid JSON. The
+# arguments are claude_hook_sources's. A later settings file overrides an
+# earlier one, as in cmd_doctor.
+claude_save_triggers() {
+  local line hook=0 installed="" here=no enabled="" tab=$'\t'
+  while IFS= read -r line; do
+    case "$line" in
+      "hook$tab"*) hook=1 ;;
+      "enabled$tab"*"${tab}true") enabled=true ;;
+      "enabled$tab"*"${tab}false") enabled=false ;;
+      "installed$tab"*"${tab}yes") installed=1; here=yes ;;
+      "installed$tab"*) installed=1; here=no ;;
+      "unreadable$tab$3") echo unreadable ;;
+    esac
+  done < <(claude_hook_sources "$@")
+  [ "$hook" -eq 0 ] || echo hook
+  ! plugin_counts "$installed" "$here" "$enabled" || echo plugin
+}
+
 cmd_doctor() {
   local problems=0
+  load_config_dirs
   say_ok()   { printf '  ok    %s\n' "$*"; }
   say_warn() { printf '  WARN  %s\n' "$*"; problems=$((problems + 1)); }
   say_info() { printf '  --    %s\n' "$*"; }
@@ -2496,13 +2819,9 @@ cmd_doctor() {
       enabled) plugin_enabled="$b"; plugin_enabled_in="$a" ;;
       installed) plugin_installed="$a${b:+ $b}${c:+, $c scope}"; plugin_here="$d" ;;
     esac
-  done < <(claude_hook_sources "$projects" "${settings_files[@]}")
-  # An install for the user, or for this project, which its entry names by its
-  # path, is on unless a settings file turns it off. Any other install counts
-  # only where this project's settings enable it.
+  done < <(claude_hook_sources "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$HOME/.claude/plugins}/installed_plugins.json" "$projects" "${settings_files[@]}")
   local plugin_on=0
-  if [ -n "$plugin_installed" ] && { [ "$plugin_enabled" = true ] ||
-       { [ "$plugin_here" = yes ] && [ "$plugin_enabled" != false ]; }; }; then
+  if plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled"; then
     plugin_on=1
     say_ok "Claude Code plugin installed ($plugin_installed) — it saves when a session starts, and starts the timer"
   elif [ -n "$plugin_installed" ] && [ "$plugin_enabled" = false ]; then
@@ -2517,6 +2836,70 @@ cmd_doctor() {
   fi
   [ "$hook_found" -eq 1 ] || [ "$plugin_on" -eq 1 ] ||
     say_info "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
+
+  # The extra config directories. A session on one of them runs the save hook
+  # only when that directory has the hook or the plugin, because each directory
+  # has its own user settings file and its own install record. The timer
+  # records the pane within one interval either way.
+  local level note cfg_i cfg_j cfg_dir cfg_launch cfg_triggers cfg_sessions cfg_other
+  while IFS=$'\t' read -r level note; do
+    [ -n "$note" ] || continue
+    if [ "$level" = warn ]; then
+      say_warn "${CONFIG_DIRS_FILE/#$HOME/$tilde}: $note — the line is ignored"
+    else
+      say_info "${CONFIG_DIRS_FILE/#$HOME/$tilde}: $note — the line is ignored"
+    fi
+  done <<<"$CONFIG_DIRS_NOTES"
+  # restore types a plain `claude` into a pane saved on the default directory,
+  # so a CLAUDE_CONFIG_DIR that the pane's shell inherits moves that pane to
+  # another directory. A new pane gets its environment from the tmux server. A
+  # server that is not running yet is started by restore, from the shell that
+  # runs it, so only then does this shell's own variable count. A variable set
+  # in a shell's startup files isn't seen here.
+  local cfg_inherited=""
+  if [ "${#EXTRA_DIRS[@]}" -gt 0 ]; then
+    if tmux_cmd list-sessions >/dev/null 2>&1; then
+      cfg_inherited="$(tmux_cmd show-environment -g CLAUDE_CONFIG_DIR 2>/dev/null | sed -n 's/^CLAUDE_CONFIG_DIR=//p' || true)"
+    else
+      cfg_inherited="${CLAUDE_CONFIG_DIR:-}"
+    fi
+    if [ -n "$cfg_inherited" ] && [ "$(canonical_dir "$cfg_inherited")" != "$(canonical_dir "$HOME/.claude")" ]; then
+      say_warn "CLAUDE_CONFIG_DIR is set to $(printable "${cfg_inherited/#$HOME/$tilde}") where panes start — restore brings a pane saved on the default config directory back on that one"
+    fi
+  fi
+  for ((cfg_i = 0; cfg_i < ${#EXTRA_DIRS[@]}; cfg_i++)); do
+    cfg_dir="${EXTRA_DIRS[$cfg_i]}"
+    cfg_launch="${EXTRA_CMDS[$cfg_i]}"
+    [ -n "$cfg_launch" ] || cfg_launch="env CLAUDE_CONFIG_DIR=$(printf '%q' "$cfg_dir") claude"
+    if [ ! -d "$cfg_dir" ]; then
+      say_warn "config directory $(printable "${cfg_dir/#$HOME/$tilde}") is listed in ${CONFIG_DIRS_FILE/#$HOME/$tilde}, but it doesn't exist"
+      continue
+    fi
+    say_ok "config directory $(printable "${cfg_dir/#$HOME/$tilde}") is listed — its panes are saved, and restored with: $(printable "$cfg_launch")"
+    cfg_triggers=" $(claude_save_triggers "$cfg_dir/plugins/installed_plugins.json" "$projects" \
+      "$cfg_dir/settings.json" "${settings_files[@]:1}" | tr '\n' ' ')"
+    case "$cfg_triggers" in
+      *" unreadable "*)
+        say_warn "$(printable "${cfg_dir/#$HOME/$tilde}")/settings.json is not valid JSON — its hooks and plugin settings can't be checked, and Claude Code may not apply them" ;;
+      *" hook "* | *" plugin "*) ;;
+      *)
+        say_info "  no SessionStart hook or plugin found for it — a save of its panes then depends on the timer, or on you running \`save\` yourself" ;;
+    esac
+    # Two directories with one sessions folder hold the same registry entries.
+    # A process's environment says which one a pane runs under, where it can
+    # be read.
+    cfg_sessions="$(canonical_dir "$cfg_dir/sessions")"
+    for ((cfg_j = -1; cfg_j < cfg_i; cfg_j++)); do
+      cfg_other="$HOME/.claude"
+      [ "$cfg_j" -lt 0 ] || cfg_other="${EXTRA_DIRS[$cfg_j]}"
+      [ "$(canonical_dir "$cfg_other/sessions")" = "$cfg_sessions" ] || continue
+      if [ "$UNAME" = "Darwin" ]; then
+        say_warn "config directories $(printable "${cfg_other/#$HOME/$tilde}") and $(printable "${cfg_dir/#$HOME/$tilde}") share one sessions folder, so nothing says which one a pane runs under — save skips their panes"
+      else
+        say_info "  it shares one sessions folder with $(printable "${cfg_other/#$HOME/$tilde}") — a pane's environment says which of the two it runs under"
+      fi
+    done
+  done
 
   # Codex has a save trigger of its own, a SessionStart entry in its hooks.json.
   # That entry can run `save` directly or call a script that does, so the
@@ -2695,20 +3078,26 @@ cmd_doctor() {
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
     local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
-    local clpane clagent clpid cltool
-    for rf in "$REGISTRY_DIR"/*.json; do
-      [ -f "$rf" ] || continue
-      pid="$(basename "$rf" .json)"
-      case "$pid" in *[!0-9]*) continue ;; esac
-      info="$(registry_session_for_pid "$pid" 2>/dev/null)" || continue
-      sid="${info%%$'\x1f'*}"
-      [ -n "$sid" ] || continue
-      name="${info#*$'\x1f'}"; name="${name%%$'\x1f'*}"
-      if pid_in_tmux "$pid"; then
-        live_in_tmux="${live_in_tmux}${sid}	${name:-(unnamed)}"$'\n'
-      else
-        live_outside="${live_outside}${sid}	${name:-(unnamed)}"$'\n'
-      fi
+    local clpane clagent clpid cltool clrc rdir cdir
+    # The default registry, then the registry of each listed config directory.
+    # The guard on the array is for bash 3.2, as in cmd_list.
+    for cdir in "" ${EXTRA_DIRS[@]+"${EXTRA_DIRS[@]}"}; do
+      rdir="$REGISTRY_DIR"
+      [ -z "$cdir" ] || rdir="$cdir/sessions"
+      for rf in "$rdir"/*.json; do
+        [ -f "$rf" ] || continue
+        pid="$(basename "$rf" .json)"
+        case "$pid" in *[!0-9]*) continue ;; esac
+        info="$(in_claude_dir "$cdir" registry_session_for_pid "$pid" 2>/dev/null)" || continue
+        sid="${info%%$'\x1f'*}"
+        [ -n "$sid" ] || continue
+        name="${info#*$'\x1f'}"; name="${name%%$'\x1f'*}"
+        if pid_in_tmux "$pid"; then
+          live_in_tmux="${live_in_tmux}${sid}	${name:-(unnamed)}"$'\n'
+        else
+          live_outside="${live_outside}${sid}	${name:-(unnamed)}"$'\n'
+        fi
+      done
     done
 
     # Codex sessions, which have no registry to enumerate, so the panes of this
@@ -2729,8 +3118,11 @@ cmd_doctor() {
         # the loop over the registry never reaches it. Its background session's
         # entry is found there, but that process runs outside tmux.
         [ -n "$(attach_job_of_pid "$cxpid")" ] || continue
-        cxinfo="$(session_info_for_pid "$cxpid" 2>/dev/null || true)"
-        if [ -z "$cxinfo" ]; then
+        clrc=0
+        cxinfo="$(claude_session_for_pid "$cxpid" 2>/dev/null)" || clrc=$?
+        # A client on a config directory that save skips is skipped here too.
+        [ "$clrc" -ne 3 ] || continue
+        if [ -z "${cxinfo%%$'\x1f'*}" ]; then
           unidentified_attach=$((unidentified_attach + 1))
           continue
         fi
@@ -2754,14 +3146,26 @@ cmd_doctor() {
     # record. A pane that save skips because it runs under its own
     # CLAUDE_CONFIG_DIR is skipped here too, or doctor would report it missing
     # from every snapshot.
+    local unknown_config=0
     while IFS= read -r clpane; do
       [ -n "$clpane" ] || continue
       clagent="$(agent_pid_for_pane "$clpane" || true)"
       [ -n "$clagent" ] || continue
       IFS=$'\t' read -r clpid cltool <<<"$clagent"
       [ "$cltool" = "claude" ] || continue
-      ! pid_has_custom_claude_config "$clpid" || continue
-      info="$(session_info_for_pid "$clpid" 2>/dev/null || true)"
+      clrc=0
+      info="$(claude_session_for_pid "$clpid" 2>/dev/null)" || clrc=$?
+      [ "$clrc" -ne 3 ] || continue
+      # Status 5 is a pane whose config directory is unknown, which save
+      # records with no id. No snapshot is expected to hold its session, so it
+      # is counted by itself. A registry that Claude Code moved leaves every
+      # pane like this, and this count is then the only sign of it.
+      if [ "$clrc" -eq 5 ]; then
+        # A client attached to a background session that ended is counted
+        # above, with the attached panes that have no session id.
+        [ -n "$(attach_job_of_pid "$clpid")" ] || unknown_config=$((unknown_config + 1))
+        continue
+      fi
       [ -z "${info%%$'\x1f'*}" ] || continue
       sid="$(uuid_from_pid "$clpid")"
       [ -n "$sid" ] || continue
@@ -2771,10 +3175,12 @@ cmd_doctor() {
     # `|| py_rc=$?` matters: without it `set -e` ends the whole command at the
     # exit below, skipping the lock check and the summary in the one case doctor
     # exists to report.
-    local py_rc=0
+    local py_rc=0 listed=""
+    for ((cfg_i = 0; cfg_i < ${#EXTRA_DIRS[@]}; cfg_i++)); do listed+="${EXTRA_DIRS[$cfg_i]}"$'\n'; done
     TAP_LIVE_IN_TMUX="$live_in_tmux" TAP_LIVE_OUTSIDE="$live_outside" \
       TAP_UNIDENTIFIED_CODEX="$unidentified_codex" TAP_UNIDENTIFIED_ATTACH="$unidentified_attach" \
-      TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
+      TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_CONFIG_DIRS="$listed" \
+      TAP_UNKNOWN_CONFIG="$unknown_config" \
       "$PY_BIN" - "$SNAP_DIR" <<'PY' || py_rc=$?
 import glob, json, os, re, sys, time
 snap_dir = sys.argv[1]
@@ -2797,6 +3203,12 @@ primaries = [f for f in primaries if os.path.basename(f) == 'state.json']
 
 saved_ids, unreadable, win_count, sess_count = set(), [], 0, 0
 supported = int(os.environ['TAP_SNAPSHOT_VERSION'])
+# The config directories restore accepts: the default one and each listed one,
+# by the path as written and by its canonical path, as restore compares them.
+config_dirs = [os.path.join(os.path.expanduser('~'), '.claude')]
+config_dirs += [l for l in os.environ.get('TAP_CONFIG_DIRS', '').split('\n') if l]
+config_dirs = set(config_dirs) | {os.path.realpath(c) for c in config_dirs}
+unlisted = []
 formats, newer = [], []
 for f in primaries:
     try:
@@ -2815,6 +3227,13 @@ for f in primaries:
                 for p in win.get('panes', []):
                     if p.get('session_id'):
                         saved_ids.add(p['session_id'])
+                    cfg = p.get('config_dir')
+                    if cfg and (p.get('tool') or 'claude') == 'claude':
+                        cfg = str(cfg).rstrip('/')
+                        # Only an absolute path can name a listed directory, as in restore.
+                        if not cfg.startswith('/') or (
+                                cfg not in config_dirs and os.path.realpath(cfg) not in config_dirs):
+                            unlisted.append(cfg)
     except Exception as err:
         unreadable.append((f, err))
 
@@ -2855,11 +3274,12 @@ outside = {k: v for k, v in outside.items() if k not in live}
 missing = {k: v for k, v in live.items() if k not in saved_ids}
 unidentified = int(os.environ.get('TAP_UNIDENTIFIED_CODEX', '0'))
 unidentified_attach = int(os.environ.get('TAP_UNIDENTIFIED_ATTACH', '0'))
+unknown_config = int(os.environ.get('TAP_UNKNOWN_CONFIG', '0'))
 
 if outside:
     print(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
           f"those on purpose, so a snapshot is not expected to hold them")
-if not live and not unidentified and not unidentified_attach:
+if not live and not unidentified and not unidentified_attach and not unknown_config:
     print("  --    no live agent sessions in a tmux pane")
 elif live and not missing:
     print(f"  ok    all {len(live)} live session(s) appear in a snapshot")
@@ -2875,10 +3295,21 @@ if unidentified_attach:
     print(f"  WARN  {unidentified_attach} live Claude pane(s) attached to a background session have no session id, "
           f"so a restore would search for them by pane title")
     print("        the background session each one attached to is no longer running, and `save` warns about each pane")
+if unknown_config:
+    print(f"  WARN  {unknown_config} live Claude pane(s) are on a config directory that can't be told, "
+          f"so a save records them with no session id")
+    print("        no registry that save searches holds their entry: a claude that started a moment ago, "
+          "a pane on a config directory that isn't listed, or a registry that moved")
+
+if unlisted:
+    print(f"  WARN  {len(unlisted)} saved pane(s) are on a config directory that is no longer listed, so restore skips them:")
+    for cfg in sorted(set(unlisted)):
+        print(f"          {''.join(c if c.isprintable() else repr(c)[1:-1] for c in cfg)}")
 
 # An unreadable snapshot counts too. It is printed as a WARN above, and without
 # this the run could report "no problems found" directly below that line.
-sys.exit(3 if (missing or unreadable or newer or unidentified or unidentified_attach) else 0)
+sys.exit(3 if (missing or unreadable or newer or unidentified or unidentified_attach
+               or unknown_config or unlisted) else 0)
 PY
     case "$py_rc" in
       0) ;;

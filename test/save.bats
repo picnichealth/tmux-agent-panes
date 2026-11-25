@@ -224,9 +224,8 @@ PY
 
 @test "a pane whose claude runs with a private CLAUDE_CONFIG_DIR is not saved (Linux)" {
   [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
-  a="$(new_uuid)"; write_transcript "$a" "$HOME"
-  tx new-window -d -t work -n private "CLAUDE_CONFIG_DIR=$BATS_TEST_TMPDIR/private claude --resume $a"
-  wait_until 10 claude_running "$a"
+  a="$(new_uuid)"; CLAUDE_DIR="$BATS_TEST_TMPDIR/private" write_transcript "$a" "$HOME"
+  claude_window_on "$BATS_TEST_TMPDIR/private" private "$a"
 
   run tap save
   assert_contains "$output" "skip: the only claude pane(s) run against a private CLAUDE_CONFIG_DIR"
@@ -400,10 +399,9 @@ PY
 
 @test "a relative CLAUDE_CONFIG_DIR stays private, whatever directory save runs in (Linux)" {
   [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
-  a="$(new_uuid)"; write_transcript "$a" "$HOME"
-  mkdir -p "$HOME/project/.claude"
+  a="$(new_uuid)"; CLAUDE_DIR="$HOME/project/.claude" write_transcript "$a" "$HOME"
   tx new-window -d -t work -n relative -c "$HOME/project" "CLAUDE_CONFIG_DIR=.claude claude --resume $a"
-  wait_until 10 claude_running "$a"
+  CLAUDE_DIR="$HOME/project/.claude" wait_until 10 claude_running "$a"
 
   # The timer runs save from HOME, where .claude names the default directory.
   cd "$HOME"

@@ -13,16 +13,20 @@
 # Like the real CLI, it registers itself in ~/.claude/sessions/<pid>.json, and
 # then replaces itself with a process named `claude`, a copy of bash that runs
 # ~/.stub/sleep-for. `exec` keeps the pid and start time, so the registry entry
-# stays valid.
+# stays valid. With CLAUDE_CONFIG_DIR set, that directory takes the place of
+# ~/.claude for the registry and the transcripts, as it does for the real CLI.
 #
-# Every launch is logged to ~/stub-launches.log as "<cwd> :: <arguments>". A
-# session id listed in ~/stub-fail-ids makes the launch fail, the way a shell
-# config that intercepts `claude` can.
+# Every launch is logged to ~/stub-launches.log as "<cwd> :: <arguments>", and
+# to ~/stub-config-dirs.log as "<CLAUDE_CONFIG_DIR> :: <arguments>". A session
+# id listed in ~/stub-fail-ids makes the launch fail, the way a shell config
+# that intercepts `claude` can.
 set -u
 [ "${TAP_TEST:-}" = 1 ] || { echo "test stub claude: run only by the test suite" >&2; exit 64; }
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 printf '%s :: %s\n' "$PWD" "$*" >> "$HOME/stub-launches.log"
+printf '%s :: %s\n' "${CLAUDE_CONFIG_DIR:-}" "$*" >> "$HOME/stub-config-dirs.log"
+config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 
 # A real `claude attach` client has no registry entry, and the job is read
 # from its command line. This copy of bash named claude keeps the arguments in
@@ -38,13 +42,13 @@ if [ "$#" -eq 0 ]; then
 elif [ "$1" = "--resume" ] && [ "$#" -ge 2 ]; then
   if [[ "$2" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
     sid="$2"
-    if ! ls "$HOME"/.claude/projects/*/"$sid".jsonl >/dev/null 2>&1; then
+    if ! ls "$config"/projects/*/"$sid".jsonl >/dev/null 2>&1; then
       echo "No conversation found with session ID: $sid" >&2
       exit 1
     fi
   else
     name="$2"
-    sid="$(python3 - "$HOME/.claude/sessions" "$name" <<'PY'
+    sid="$(python3 - "$config/sessions" "$name" <<'PY'
 import glob, json, os, sys, uuid
 for f in glob.glob(os.path.join(sys.argv[1], "*.json")):
     try:
@@ -71,8 +75,8 @@ fi
 # The real CLI gives every session a display name, generated when none is set.
 [ -n "$name" ] || name="session-${sid%%-*}"
 
-mkdir -p "$HOME/.claude/sessions"
-python3 - "$HOME/.claude/sessions/$$.json" "$$" "$sid" "$name" "$PWD" "$("$here/procstart" $$)" \
+mkdir -p "$config/sessions"
+python3 - "$config/sessions/$$.json" "$$" "$sid" "$name" "$PWD" "$("$here/procstart" $$)" \
   "${STUB_STATUS:-idle}" <<'PY'
 import json, sys
 path, pid, sid, name, cwd, start, status = sys.argv[1:8]

@@ -85,6 +85,7 @@ isolate() {
   cp /bin/bash "$HOME/.stub/sleepers/bash/codex"
   cp /bin/bash "$HOME/.stub/sleepers/bash/claude"
   : > "$HOME/stub-launches.log"
+  : > "$HOME/stub-config-dirs.log"
 
   # Refuse to go on unless the isolation holds.
   if tmux list-sessions >/dev/null 2>&1; then
@@ -181,9 +182,14 @@ pane_runs() {
 # first entry is. With "prompted" it carries a user message, so the session
 # counts as active. A third argument adds a later entry in another directory,
 # for a session that moved after it launched.
+#
+# This helper and the three below it that read the registry work on the
+# default config directory. Set CLAUDE_DIR in front of a call to name another
+# one, as in `CLAUDE_DIR="$WORK" write_transcript "$a" "$HOME"`.
 write_transcript() {
   local sid="$1" cwd="$2" prompted="${3:-prompted}" moved_to="${4:-}"
-  python3 - "$HOME/.claude/projects/-fixture/$sid.jsonl" "$cwd" "$prompted" "$moved_to" <<'PY'
+  mkdir -p "${CLAUDE_DIR:-$HOME/.claude}/projects/-fixture"
+  python3 - "${CLAUDE_DIR:-$HOME/.claude}/projects/-fixture/$sid.jsonl" "$cwd" "$prompted" "$moved_to" <<'PY'
 import json, sys
 path, cwd, prompted, moved_to = sys.argv[1:5]
 with open(path, "w") as f:
@@ -199,7 +205,7 @@ PY
 # True once the stub for a session has registered and become `claude`.
 claude_running() {
   local sid="$1" f pid
-  for f in "$HOME"/.claude/sessions/*.json; do
+  for f in "${CLAUDE_DIR:-$HOME/.claude}"/sessions/*.json; do
     [ -f "$f" ] || continue
     grep -q "\"$sid\"" "$f" || continue
     pid="$(basename "$f" .json)"
@@ -214,6 +220,21 @@ claude_window() {
   local window="$1" sid="$2" cwd="${3:-$HOME}"
   tx new-window -d -t work -n "$window" -c "$cwd" "claude --resume $sid"
   wait_until 10 claude_running "$sid"
+}
+
+# Open a window running a resumed Claude session on config directory $1, and
+# wait until it is up.
+# Usage: claude_window_on <config directory> <window> <session id> [directory]
+claude_window_on() {
+  local config="$1" window="$2" sid="$3" cwd="${4:-$HOME}"
+  tx new-window -d -t work -n "$window" -c "$cwd" "CLAUDE_CONFIG_DIR=$(printf '%q' "$config") claude --resume $sid"
+  CLAUDE_DIR="$config" wait_until 10 claude_running "$sid"
+}
+
+# Write the list of extra config directories, one line for each argument.
+list_config_dirs() {
+  mkdir -p "$XDG_CONFIG_HOME/tmux-agent-panes"
+  printf '%s\n' "$@" > "$XDG_CONFIG_HOME/tmux-agent-panes/claude-config-dirs"
 }
 
 # Split a window with another resumed Claude session, and wait until it is up.
@@ -263,7 +284,8 @@ start_bg_session() {
   "$HOME/.stub/sleepers/$BG_COMM" "$HOME/.stub/sleep-for" 900 >/dev/null 2>&1 3>&- &
   BG_PID=$!
   wait_until 10 bg_session_ready
-  python3 - "$HOME/.claude/sessions/$BG_PID.json" "$BG_PID" "$1" "$2" \
+  mkdir -p "${CLAUDE_DIR:-$HOME/.claude}/sessions"
+  python3 - "${CLAUDE_DIR:-$HOME/.claude}/sessions/$BG_PID.json" "$BG_PID" "$1" "$2" \
     "$("$REPO/test/stubs/procstart" "$BG_PID")" <<'PY'
 import json, sys, time
 path, pid, sid, job, start = sys.argv[1:6]
@@ -279,7 +301,7 @@ attach_running() { pgrep -f "claude attach $1" >/dev/null 2>&1; }
 
 # The registry file of a running session.
 registry_file() {
-  grep -l "\"$1\"" "$HOME"/.claude/sessions/*.json | head -1
+  grep -l "\"$1\"" "${CLAUDE_DIR:-$HOME/.claude}"/sessions/*.json | head -1
 }
 
 # Change one field of a session's registry entry.
@@ -303,6 +325,15 @@ racy_mkdir() {
   printf '#!/bin/sh\n/bin/mkdir -p "$@" 2>/dev/null\nexit 0\n' > "$HOME/racy-mkdir/mkdir"
   chmod +x "$HOME/racy-mkdir/mkdir"
   echo "$HOME/racy-mkdir"
+}
+
+# Run restore with a terminal for its output, which is when it attaches.
+restore_on_a_terminal() {
+  if [ "$(uname -s)" = Darwin ]; then
+    "$TIMEOUT_BIN" 30 script -q /dev/null "$TOOL" restore
+  else
+    "$TIMEOUT_BIN" 30 script -qec "$TOOL restore" /dev/null
+  fi
 }
 
 # One line per saved pane: "<tool> <session id> <name> <cwd> <status>".
