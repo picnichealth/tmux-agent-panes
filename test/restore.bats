@@ -229,6 +229,7 @@ start_restore_holder() {
 
   run tap restore
   assert_contains "$output" "has no transcript for session $A — resuming by name instead"
+  assert_contains "$output" "(1 via the /resume picker)"
   assert_contains "$(launches)" "--resume $name"
 }
 
@@ -463,6 +464,7 @@ PY
 
   run tap restore --continue-busy
   [ "$status" -eq 0 ]
+  assert_contains "$output" "(1 prompted to continue)"
   busy="$(grep -- "--resume $A" "$HOME/stub-launches.log")"
   idle="$(grep -- "--resume $B" "$HOME/stub-launches.log")"
   assert_contains "$busy" "--resume $A The workspace restarted"

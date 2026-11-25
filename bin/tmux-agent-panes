@@ -119,6 +119,11 @@
 # flips every few minutes, so a save whose only change is a status rewrites the
 # snapshot without writing a generation — see snapshots_match_except_status.
 #
+# How a pane's session is identified, and how its launch line is built, is
+# behind one set of functions, which each agent kind supplies under its own
+# name. The section headed "agent kinds" lists them, and is where another
+# agent CLI is added.
+#
 # PORTABILITY (Linux + macOS)
 # ---------------------------
 # Two macOS differences are handled here:
@@ -511,7 +516,8 @@ cmdline_of() {
 # --- session resolution ---------------------------------------------------
 
 # Breadth-first search of a pane shell's descendants for the agent process,
-# printing "<pid><TAB>claude" or "<pid><TAB>codex".
+# printing "<pid><TAB><kind>", such as "<pid><TAB>claude". The process names
+# come from AGENT_KINDS.
 # (MCP subprocesses like docker/npm hang off claude, so we match comm exactly.)
 # Searching descendants — rather than trusting #{pane_current_command} — also
 # covers panes launched as `tmux new-session 'claude; exec bash -i'`, where
@@ -519,19 +525,21 @@ cmdline_of() {
 # is the same shape one level deeper: the pane shell runs the `node` launcher,
 # which runs the Rust binary whose comm is `codex`.
 #
-# The SHALLOWEST match wins, which is why both names are matched in one BFS
-# rather than in two passes. A claude pane's tree can contain a codex process —
+# The SHALLOWEST match wins, which is why every name is matched in one BFS
+# rather than in a pass for each. A claude pane's tree can contain a codex process —
 # a Claude skill that runs `codex exec` puts one there — and a pass that looked
 # for codex first would resume that pane as Codex.
 agent_pid_for_pane() {
-  local frontier="$1" next pid name
+  local frontier="$1" next pid name entry
   while [ -n "$frontier" ]; do
     next=""
     for pid in $frontier; do
       name="$(comm_of "$pid")"
-      if [ "$name" = "claude" ] || [ "$name" = "codex" ]; then
-        printf '%s\t%s\n' "$pid" "$name"; return 0
-      fi
+      for entry in $AGENT_KINDS; do
+        if [ "$name" = "${entry#*:}" ]; then
+          printf '%s\t%s\n' "$pid" "${entry%%:*}"; return 0
+        fi
+      done
       next="$next $(pgrep -P "$pid" 2>/dev/null || true)"
     done
     frontier="$next"
@@ -1155,6 +1163,255 @@ repo_root_for_dir() {
 
 GEN_GLOB='.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].json'
 
+# --- agent kinds ----------------------------------------------------------
+# How a pane's session is identified and how its launch line is built differs
+# between the agent CLIs, and that is here: a table of kinds, and a set of
+# functions that each kind supplies under its own name. save, restore and the
+# check for running sessions ask a pane's kind through those functions. bash
+# 3.2 has no associative arrays, so the table is a list and the functions are
+# found by name.
+#
+# Not everything about an agent is in the table. doctor has its own checks for
+# each CLI's hooks and registry, and a Claude pane's config directory is also
+# handled in restore_plan.
+#
+# AGENT_KINDS holds one "<kind>:<process name>" entry for each kind. The
+# process name is what marks a pane as that kind's: see agent_pid_for_pane.
+#
+# Each kind defines these functions:
+#
+#   agent_<kind>_session_for_pid <pid> <pane title> <pane directory>
+#       Which session the process holds. Prints
+#       "session id<US>name<US>directory<US>status<US>config directory", with
+#       an empty field for what the kind doesn't have. Returns 1, or prints an
+#       empty session id, when nothing identifies a session. Returns 3 for a
+#       pane that must never be snapshotted, and 4 for one whose session can't
+#       be placed. save skips both.
+#   agent_<kind>_live_sessions <pid> <pane title> <pane directory>
+#       The id of each session the process is running, one on each line.
+#       restore never resumes a session that is listed here.
+#   agent_<kind>_launch_cwd <session id> <config directory>
+#       Where the session was launched. The exit status follows
+#       launch_cwd_for_session: 1 for no transcript, 2 for a transcript with
+#       no directory, 3 for one that can't be read.
+#   agent_<kind>_has_activity <session id> <config directory>
+#       True when the session received a prompt. save skips a snapshot of
+#       nothing but fresh sessions.
+#   agent_<kind>_unresolved_note
+#       What save warns about a pane with no session id and no name.
+#   agent_<kind>_plan_launch <continue-busy> <shown name> <session id> <name>
+#                            <title> <status> <config directory's position>
+#       How restore brings the pane back. Sets LAUNCH to the line restore
+#       types: the one that resumes the session, or the one that starts a
+#       fresh agent when the session is gone. Sets LAUNCH_NOTE to "picker",
+#       "continued", "attached" or nothing, which restore counts in its
+#       summary. It runs in restore's own shell, because it claims the id.
+#       Every argument but the first comes from the snapshot, which anyone
+#       can edit. Put an id on LAUNCH only after usable_session_id, a name
+#       only through quote_resume_arg and never one that starts with a dash,
+#       and nothing else from the snapshot.
+#
+# To add a kind, add its entry and its functions, a stub and tests under
+# test/, and its internals to the list in README.md.
+AGENT_KINDS="claude:claude codex:codex"
+LAUNCH="" LAUNCH_NOTE=""
+
+# True when $1 is a kind in the table.
+is_agent_kind() {
+  local entry
+  for entry in $AGENT_KINDS; do
+    [ "${entry%%:*}" != "$1" ] || return 0
+  done
+  return 1
+}
+
+# Print session id $1 when it is a UUID. Otherwise warn that pane $2 gets $3
+# instead, and print nothing.
+#
+# The id is typed into a shell by send-keys, so it has to be a UUID and nothing
+# else — a corrupt or hand-edited snapshot would otherwise put arbitrary text
+# on a command line for the shell to interpret. Matched by bash, not grep,
+# because grep matches a line at a time, so a value with a UUID on one of its
+# lines would pass.
+usable_session_id() {
+  [ -n "$1" ] || return 0
+  if [[ "$1" =~ ^$UUID_RE$ ]]; then
+    printf '%s\n' "$1"
+  else
+    echo "  warn: pane '$2' has a session id that is not a UUID — $3" >&2
+  fi
+}
+
+# The Claude kind. The registry supplies the id, the name, the directory and
+# the status, and the config directory is the one whose registry holds the
+# entry. A pane with no registry entry is identified by the id in its command
+# line. Not when the pane's config directory is unknown, which is
+# claude_session_for_pid's status 5: that id would be resumed on the default
+# directory, which can be the wrong account.
+agent_claude_session_for_pid() {
+  local info rc=0 id us=$'\x1f'
+  info="$(claude_session_for_pid "$1")" || rc=$?
+  case "$rc" in
+    3) return 3 ;;
+    5) return 1 ;;
+  esac
+  if [ -z "${info%%"$us"*}" ]; then
+    id="$(uuid_from_pid "$1")"
+    if [ -n "$id" ]; then
+      [ -n "$info" ] || info="$us$us$us$us"
+      info="$id$info"
+      [ "$rc" -ne 1 ] || rc=0
+    fi
+  fi
+  [ -z "$info" ] || printf '%s\n' "$info"
+  return "$rc"
+}
+
+# The id in the command line counts here whatever save does with the pane: a
+# pane that save skips, or records with no id, still runs its session, and
+# restore must not resume it.
+agent_claude_live_sessions() {
+  local info id us=$'\x1f'
+  info="$(claude_session_for_pid "$1" || true)"
+  id="${info%%"$us"*}"
+  [ -n "$id" ] || id="$(uuid_from_pid "$1")"
+  [ -z "$id" ] || printf '%s\n' "$id"
+}
+
+agent_claude_launch_cwd() { in_claude_dir "$2" launch_cwd_for_session "$1"; }
+
+agent_claude_has_activity() { in_claude_dir "$2" session_has_activity "$1"; }
+
+agent_claude_unresolved_note() {
+  echo "has no recoverable session id or name — restore will use its pane title as a /resume filter (or open fresh)"
+}
+
+agent_claude_plan_launch() {
+  local continue_busy="$1" shown="$2" id="$3" sname="$4" title="$5" status="$6" cfg="$7"
+  local cdir="" prefix="claude" job="" filter
+  LAUNCH="" LAUNCH_NOTE=""
+  id="$(usable_session_id "$id" "$shown" "resuming by name instead")"
+  # A pane on a listed config directory. restore_plan gives the directory's
+  # position in the list, and the directory and its launch command are
+  # taken from the list here. So a snapshot, which anyone can edit, chooses
+  # among the directories the user listed and supplies no text of its own.
+  case "$cfg" in
+    '' | *[!0-9]* | ??????*) ;;
+    *)
+      if [ "$cfg" -lt "${#EXTRA_DIRS[@]}" ]; then
+        cdir="${EXTRA_DIRS[$cfg]}"
+        prefix="${EXTRA_CMDS[$cfg]}"
+        # `env` rather than an assignment in front of the command, because
+        # bash, zsh and fish all run it the same way.
+        [ -n "$prefix" ] || prefix="env CLAUDE_CONFIG_DIR=$(printf '%q' "$cdir") claude"
+      fi ;;
+  esac
+  [ -z "$id" ] || job="$(in_claude_dir "$cdir" live_bg_job_for_session "$id")"
+  # A well-formed id with no transcript resumes into an error, not a session.
+  if [ -n "$id" ] && [ -z "$job" ] && ! in_claude_dir "$cdir" session_has_transcript "$id"; then
+    echo "  warn: pane '$shown' has no transcript for session $id — resuming by name instead" >&2
+    id=""
+  fi
+  # Attaching twice is fine, because both panes are clients of the one
+  # background process. Resuming twice would start two processes.
+  if [ -n "$id" ] && [ -z "$job" ] && ! claim_resume_id "$id"; then
+    echo "  warn: pane '$shown' holds session $id, which another pane is resuming — resuming by name instead" >&2
+    id=""
+  fi
+  if [ -n "$job" ]; then
+    # Still running in the background, as a /fork does: attach to it
+    # rather than start a second process on the same transcript.
+    LAUNCH="$prefix attach $job"
+    LAUNCH_NOTE="attached"
+  elif [ -n "$id" ]; then
+    LAUNCH="$prefix --resume $(printf '%q' "$id")"
+    # Only an exact resume gets the prompt. A by-name resume opens the
+    # picker, and a prompt there would go to whichever session you pick.
+    if [ "$continue_busy" -eq 1 ] && [ "$status" = "busy" ]; then
+      LAUNCH="$LAUNCH $(printf '%q' "$CONTINUE_PROMPT")"
+      LAUNCH_NOTE="continued"
+    fi
+  else
+    # by-name resume opens the /resume picker pre-filtered to this name. A
+    # title made only of decorations leaves nothing to filter on, and
+    # `claude --resume ''` would open the picker unfiltered, so that pane
+    # starts a fresh claude.
+    filter="${sname:-}"
+    [ -n "$filter" ] || [ -z "$title" ] || filter="$(title_for_resume "$title")"
+    # claude reads a filter that starts with a dash as an option, and a
+    # pane's title is set by whatever runs in it, so such a filter could
+    # turn off permission checks. That pane starts a fresh claude instead.
+    case "$filter" in -*)
+      echo "  warn: pane '$shown' would be searched for by a name that starts with '-' — starting a fresh claude" >&2
+      filter="" ;;
+    esac
+    if [ -n "$filter" ]; then
+      LAUNCH="$prefix --resume $(quote_resume_arg "$filter")"
+      LAUNCH_NOTE="picker"
+    else
+      LAUNCH="$prefix"
+    fi
+  fi
+  return 0
+}
+
+# The Codex kind. Codex keeps no registry, so there is no name, current
+# directory or status to read: codex_session_for_pid supplies the id, and the
+# first line of the rollout the launch directory.
+agent_codex_session_for_pid() {
+  local info us=$'\x1f'
+  info="$(codex_session_for_pid "$1" "$2" "$3")" || return 1
+  printf '%s\n' "${info%%"$us"*}$us$us$us$us"
+}
+
+agent_codex_live_sessions() {
+  local info candidate us=$'\x1f'
+  info="$(codex_session_for_pid "$1" "$2" "$3" || true)"
+  if [ -n "$info" ]; then
+    printf '%s\n' "${info%%"$us"*}"
+    return 0
+  fi
+  # A process holding more than one session's rollout is saved with no id,
+  # but every one of those sessions is running, so none may be resumed.
+  while IFS= read -r candidate; do
+    # A second read can find one session left, printed with its rollout
+    # path after a unit separator, and that session is running too.
+    candidate="${candidate%%"$us"*}"
+    [ -z "$candidate" ] || printf '%s\n' "$candidate"
+  done < <(codex_session_from_open_files "$1" || true)
+}
+
+agent_codex_launch_cwd() { codex_launch_cwd_for_session "$1"; }
+
+agent_codex_has_activity() { codex_session_has_activity "$1"; }
+
+agent_codex_unresolved_note() {
+  echo "has no recoverable codex session id — restore will open a fresh codex"
+}
+
+agent_codex_plan_launch() {
+  local shown="$2" id="$3"
+  LAUNCH="" LAUNCH_NOTE=""
+  id="$(usable_session_id "$id" "$shown" "starting a fresh codex")"
+  # `codex resume <id>` against a rollout that is no longer on this machine
+  # dies at a shell prompt, and Codex has no name-based picker to fall back
+  # to, so an id we cannot use means a fresh codex instead.
+  if [ -n "$id" ] && ! codex_session_has_transcript "$id"; then
+    echo "  warn: pane '$shown' has no rollout for codex session $id — starting a fresh codex" >&2
+    id=""
+  fi
+  if [ -n "$id" ] && ! claim_resume_id "$id"; then
+    echo "  warn: pane '$shown' holds codex session $id, which another pane is resuming — starting a fresh codex" >&2
+    id=""
+  fi
+  if [ -n "$id" ]; then
+    LAUNCH="codex resume $(printf '%q' "$id")"
+  else
+    LAUNCH="codex"
+  fi
+  return 0
+}
+
 # --- snapshot locking -----------------------------------------------------
 # save decides whether to replace the primary by reading it, comparing, then
 # writing. Those are three steps, and the atomic rename on the primary only
@@ -1593,35 +1850,23 @@ cmd_save() {
     [ -n "$agent" ] || continue
     IFS=$'\t' read -r cpid tool <<<"$agent"
     uuid="" sname="" scwd="" sstatus="" cfg="" info="" info_rc=0
-    # CLAUDE_CONFIG_DIR is a Claude notion; a codex pane can never be isolated
-    # this way, so the question is not asked about one.
-    if [ "$tool" = "claude" ]; then
-      info="$(claude_session_for_pid "$cpid")" || info_rc=$?
-      if [ "$info_rc" -eq 3 ]; then
-        isolated=$((isolated + 1))
-        continue
-      fi
-      # Recording the pane under either directory would be a guess, and a
-      # wrong one brings the pane back on another account.
-      if [ "$info_rc" -eq 4 ]; then
-        ambiguous=$((ambiguous + 1))
-        echo "  warn: pane $pane_id ('$(printable "$pane_title")') runs a session whose registry entry more than one config directory holds, because they share one sessions folder — not saved" >&2
-        continue
-      fi
+    info="$("agent_${tool}_session_for_pid" "$cpid" "$pane_title" "$pane_path")" || info_rc=$?
+    # Only the Claude kind returns 3 and 4 today, for a pane on a config
+    # directory that is neither the default nor listed, and for one that two
+    # config directories hold.
+    if [ "$info_rc" -eq 3 ]; then
+      isolated=$((isolated + 1))
+      continue
+    fi
+    # Recording the pane under either directory would be a guess, and a
+    # wrong one brings the pane back on another account.
+    if [ "$info_rc" -eq 4 ]; then
+      ambiguous=$((ambiguous + 1))
+      echo "  warn: pane $pane_id ('$(printable "$pane_title")') runs a session whose registry entry more than one config directory holds, because they share one sessions folder — not saved" >&2
+      continue
     fi
     total=$((total + 1))
-    if [ "$tool" = "codex" ]; then
-      # Codex keeps no registry, so there is no name or current directory to
-      # read: codex_session_for_pid supplies the id, and the first line of the
-      # rollout the launch directory below.
-      info="$(codex_session_for_pid "$cpid" "$pane_title" "$pane_path" || true)"
-      [ -z "$info" ] || uuid="${info%%$'\x1f'*}"
-    else
-      [ -z "$info" ] || IFS=$'\x1f' read -r uuid sname scwd sstatus cfg <<<"$info"
-      # Not when the pane's config directory is unknown: see
-      # claude_session_for_pid, which returns 5 then.
-      [ -n "$uuid" ] || [ "$info_rc" -eq 5 ] || uuid="$(uuid_from_pid "$cpid")"
-    fi
+    [ -z "$info" ] || IFS=$'\x1f' read -r uuid sname scwd sstatus cfg <<<"$info"
     # Settle the fallbacks BEFORE the launch directory replaces them. The
     # warnings below have to name the directory actually recorded rather than
     # an empty string, and srepo needs a directory that still exists to ask git
@@ -1634,11 +1879,7 @@ cmd_save() {
     # See launch_cwd_for_session.
     lcwd="" lcwd_rc=0
     if [ -n "$uuid" ]; then
-      if [ "$tool" = "codex" ]; then
-        lcwd="$(codex_launch_cwd_for_session "$uuid")" || lcwd_rc=$?
-      else
-        lcwd="$(in_claude_dir "$cfg" launch_cwd_for_session "$uuid")" || lcwd_rc=$?
-      fi
+      lcwd="$("agent_${tool}_launch_cwd" "$uuid" "$cfg")" || lcwd_rc=$?
     fi
     if [ -n "$lcwd" ]; then
       scwd="$(sanitize_field "$lcwd")"
@@ -1668,11 +1909,7 @@ cmd_save() {
     fi
     if [ -z "$uuid" ] && [ -z "$sname" ]; then
       unresolved=$((unresolved + 1))
-      if [ "$tool" = "codex" ]; then
-        echo "  warn: pane $pane_id ('$(printable "$pane_title")') has no recoverable codex session id — restore will open a fresh codex" >&2
-      else
-        echo "  warn: pane $pane_id ('$(printable "$pane_title")') has no recoverable session id or name — restore will use its pane title as a /resume filter (or open fresh)" >&2
-      fi
+      echo "  warn: pane $pane_id ('$(printable "$pane_title")') $("agent_${tool}_unresolved_note")" >&2
     fi
     # A pane whose session id would not resolve is recorded, but it does not
     # count toward `substantive`, so on its own it cannot carry a save past the
@@ -1685,9 +1922,7 @@ cmd_save() {
     active=0
     if [ -z "$uuid" ]; then
       unidentified=$((unidentified + 1)); active=1
-    elif [ "$tool" = "codex" ]; then
-      if codex_session_has_activity "$uuid"; then substantive=$((substantive + 1)); active=1; fi
-    elif in_claude_dir "$cfg" session_has_activity "$uuid"; then
+    elif "agent_${tool}_has_activity" "$uuid" "$cfg"; then
       substantive=$((substantive + 1)); active=1
     fi
     # Every field goes through sanitize_field, which the row's format needs.
@@ -1907,9 +2142,8 @@ quote_resume_arg() {
 }
 
 # "sessionId<TAB>session:window" for every live agent pane on the tmux server,
-# resolved the same way `save` resolves a pane (walk the pane's process tree,
-# read the registry — or, for codex, codex_session_for_pid — and reject a
-# PID-reuse mismatch).
+# resolved the same way `save` resolves a pane: walk the pane's process tree,
+# then ask the pane's agent kind which sessions the process is running.
 #
 # restore subtracts these, so a session that is already up is never resumed a
 # second time: two `claude --resume <same id>` means two processes writing one
@@ -1919,7 +2153,7 @@ quote_resume_arg() {
 # Prints nothing when no tmux server is running, which is the normal case for a
 # recovery after a reboot: nothing is live, so nothing is skipped.
 live_agent_panes() {
-  local pane_pid win pane_title pane_path agent cpid tool info sid
+  local pane_pid win pane_title pane_path agent cpid tool sid
   # A session on a config directory that save skips is running all the same,
   # so its directory's registry is read too. See claude_session_for_pid.
   local READ_UNLISTED_CONFIG_DIRS=1
@@ -1931,34 +2165,9 @@ live_agent_panes() {
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
     [ -n "$agent" ] || continue
     IFS=$'\t' read -r cpid tool <<<"$agent"
-    if [ "$tool" = "codex" ]; then
-      info="$(codex_session_for_pid "$cpid" "$pane_title" "$pane_path" || true)"
-      # A process holding more than one session's rollout is saved with no id,
-      # but every one of those sessions is running, so none may be resumed.
-      if [ -z "$info" ]; then
-        local candidate
-        while IFS= read -r candidate; do
-          # A second read can find one session left, printed with its rollout
-          # path after a unit separator, and that session is running too.
-          candidate="${candidate%%$'\x1f'*}"
-          [ -z "$candidate" ] || printf '%s\t%s\n' "$candidate" "$win"
-        done < <(codex_session_from_open_files "$cpid" || true)
-        continue
-      fi
-    else
-      # Whatever config directory the session runs under, and also when two
-      # directories hold its entry: a session that is running is never resumed.
-      info="$(claude_session_for_pid "$cpid" || true)"
-    fi
-    sid="${info%%$'\x1f'*}"
-    # The same fallback save uses: a Claude pane with no registry entry is
-    # identified by the id in its command line. Without it here, restore would
-    # resume a session that save recorded and that is still running.
-    if [ -z "$sid" ] && [ "$tool" != "codex" ]; then
-      sid="$(uuid_from_pid "$cpid")"
-    fi
-    [ -n "$sid" ] || continue
-    printf '%s\t%s\n' "$sid" "$win"
+    while IFS= read -r sid; do
+      [ -z "$sid" ] || printf '%s\t%s\n' "$sid" "$win"
+    done < <("agent_${tool}_live_sessions" "$cpid" "$pane_title" "$pane_path" || true)
   done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{session_name}:#{window_index}	x#{pane_title}	#{pane_current_path}' 2>/dev/null || true)
   return 0
 }
@@ -1975,7 +2184,7 @@ live_agent_panes() {
 # its panes are still empty shells, and each agent starts at its final size.
 restore_one_window() {
   local continue_busy="$1" sess="$2" wname="$3" layout="$4" saved_panes="$5"; shift 5
-  local target id sname cwd repo title tool status cfg cdir prefix idfallback launch label shown job filter pid pickers=0 continued=0 attached=0
+  local target id sname cwd repo title tool status cfg label shown pid pickers=0 continued=0 attached=0
   local launches=() cwds=() titles=() tools=() panes=() unbuilt=()
 
   local row
@@ -1985,8 +2194,6 @@ restore_one_window() {
     [ -n "$tool" ] || tool="claude"
     label="${sname:-$title}"
     shown="$(printable "$label")"
-    idfallback="resuming by name instead"
-    [ "$tool" != "codex" ] || idfallback="starting a fresh codex"
     # A saved directory that no longer exists is usually a deleted worktree, so
     # try the checkout it belonged to before falling back to $HOME. Snapshots
     # written before the repo field existed simply have nothing here.
@@ -1998,98 +2205,20 @@ restore_one_window() {
         cwd="$HOME"
       fi
     fi
-    # The id is typed into a shell by send-keys below, so it has to be a UUID
-    # and nothing else — a corrupt or hand-edited snapshot would otherwise put
-    # arbitrary text on a command line for the shell to interpret. Matched by
-    # bash, not grep, because grep matches a line at a time, so a value with
-    # a UUID on one of its lines would pass.
-    if [ -n "$id" ] && ! [[ "$id" =~ ^$UUID_RE$ ]]; then
-      echo "  warn: pane '$shown' has a session id that is not a UUID — $idfallback" >&2
-      id=""
-    fi
-    if [ "$tool" = "codex" ]; then
-      # `codex resume <id>` against a rollout that is no longer on this machine
-      # dies at a shell prompt, and Codex has no name-based picker to fall back
-      # to, so an id we cannot use means a fresh codex instead.
-      if [ -n "$id" ] && ! codex_session_has_transcript "$id"; then
-        echo "  warn: pane '$shown' has no rollout for codex session $id — starting a fresh codex" >&2
-        id=""
-      fi
-      if [ -n "$id" ] && ! claim_resume_id "$id"; then
-        echo "  warn: pane '$shown' holds codex session $id, which another pane is resuming — starting a fresh codex" >&2
-        id=""
-      fi
-      if [ -n "$id" ]; then
-        launch="codex resume $(printf '%q' "$id")"
-      else
-        launch="codex"
-      fi
-    else
-      # A pane on a listed config directory. restore_plan gives the directory's
-      # position in the list, and the directory and its launch command are
-      # taken from the list here. So a snapshot, which anyone can edit, chooses
-      # among the directories the user listed and supplies no text of its own.
-      cdir="" prefix="claude"
-      case "$cfg" in
-        '' | *[!0-9]* | ??????*) ;;
-        *)
-          if [ "$cfg" -lt "${#EXTRA_DIRS[@]}" ]; then
-            cdir="${EXTRA_DIRS[$cfg]}"
-            prefix="${EXTRA_CMDS[$cfg]}"
-            # `env` rather than an assignment in front of the command, because
-            # bash, zsh and fish all run it the same way.
-            [ -n "$prefix" ] || prefix="env CLAUDE_CONFIG_DIR=$(printf '%q' "$cdir") claude"
-          fi ;;
-      esac
-      job=""
-      [ -z "$id" ] || job="$(in_claude_dir "$cdir" live_bg_job_for_session "$id")"
-      # A well-formed id with no transcript resumes into an error, not a session.
-      if [ -n "$id" ] && [ -z "$job" ] && ! in_claude_dir "$cdir" session_has_transcript "$id"; then
-        echo "  warn: pane '$shown' has no transcript for session $id — resuming by name instead" >&2
-        id=""
-      fi
-      # Attaching twice is fine, because both panes are clients of the one
-      # background process. Resuming twice would start two processes.
-      if [ -n "$id" ] && [ -z "$job" ] && ! claim_resume_id "$id"; then
-        echo "  warn: pane '$shown' holds session $id, which another pane is resuming — resuming by name instead" >&2
-        id=""
-      fi
-      if [ -n "$job" ]; then
-        # Still running in the background, as a /fork does: attach to it
-        # rather than start a second process on the same transcript.
-        launch="$prefix attach $job"
-        attached=$((attached + 1))
-      elif [ -n "$id" ]; then
-        launch="$prefix --resume $(printf '%q' "$id")"
-        # Only an exact resume gets the prompt. A by-name resume opens the
-        # picker, and a prompt there would go to whichever session you pick.
-        if [ "$continue_busy" -eq 1 ] && [ "$status" = "busy" ]; then
-          launch="$launch $(printf '%q' "$CONTINUE_PROMPT")"
-          continued=$((continued + 1))
-        fi
-      else
-        # by-name resume opens the /resume picker pre-filtered to this name. A
-        # title made only of decorations leaves nothing to filter on, and
-        # `claude --resume ''` would open the picker unfiltered, so that pane
-        # starts a fresh claude.
-        filter="${sname:-}"
-        [ -n "$filter" ] || [ -z "$title" ] || filter="$(title_for_resume "$title")"
-        # claude reads a filter that starts with a dash as an option, and a
-        # pane's title is set by whatever runs in it, so such a filter could
-        # turn off permission checks. That pane starts a fresh claude instead.
-        case "$filter" in -*)
-          echo "  warn: pane '$shown' would be searched for by a name that starts with '-' — starting a fresh claude" >&2
-          filter="" ;;
-        esac
-        if [ -n "$filter" ]; then
-          launch="$prefix --resume $(quote_resume_arg "$filter")"
-          pickers=$((pickers + 1))
-        else
-          launch="$prefix"
-        fi
-      fi
-    fi
-    launches+=("$launch"); cwds+=("$cwd"); titles+=("$label"); tools+=("$tool")
+    # The pane's kind decides its launch line. The tool is read from a
+    # snapshot, which anyone can edit, so it has to be a kind in the table
+    # before it becomes part of a function's name. restore_plan leaves out a
+    # pane whose tool is no kind, with a line that says so. The check is made
+    # again here, where the name is built, because a row is text from the
+    # snapshot too.
+    is_agent_kind "$tool" || continue
+    "agent_${tool}_plan_launch" "$continue_busy" "$shown" "$id" "$sname" "$title" "$status" "$cfg"
+    case "$LAUNCH_NOTE" in
+      picker) pickers=$((pickers + 1)) ;;
+      continued) continued=$((continued + 1)) ;;
+      attached) attached=$((attached + 1)) ;;
+    esac
+    launches+=("$LAUNCH"); cwds+=("$cwd"); titles+=("$label"); tools+=("$tool")
   done
   [ "${#launches[@]}" -gt 0 ] || return 1
 
@@ -2203,11 +2332,15 @@ restore_one_window() {
 # session is in the live_agent_panes output $2, and every session but the one
 # named $3 when $3 is set. $4 is the listed config directories, one on each
 # line. A pane saved on a config directory that is no longer listed is left out
-# too, and reported on stderr with the line that starts it by hand. A function
-# rather than inline in cmd_restore's $(...) for the bash 3.2 reason at
-# snapshot_repos.
+# too, and reported on stderr with the line that starts it by hand. So is a
+# pane whose tool is no kind in the table, which a newer copy of this tool
+# saved, or someone edited in. A function rather than inline in cmd_restore's
+# $(...) for the bash 3.2 reason at snapshot_repos.
 restore_plan() {
+  local entry kinds=""
+  for entry in $AGENT_KINDS; do kinds="$kinds ${entry%%:*}"; done
   TAP_LIVE_PANES="$2" TAP_ONLY_SESSION="$3" TAP_CONFIG_DIRS="$4" TAP_CONFIG_DIRS_FILE="$CONFIG_DIRS_FILE" \
+    TAP_AGENT_KINDS="$kinds" \
     "$PY_BIN" - "$1" <<'PY'
 import json, os, re, shlex, sys
 # Only the ids are used. live_agent_panes also reports the window each live
@@ -2223,6 +2356,7 @@ only = os.environ.get("TAP_ONLY_SESSION", "")
 d = json.load(open(sys.argv[1]))
 
 listed = [l for l in os.environ.get("TAP_CONFIG_DIRS", "").split("\n") if l]
+kinds = os.environ.get("TAP_AGENT_KINDS", "").split()
 default_dir = os.path.join(os.path.expanduser("~"), ".claude")
 
 
@@ -2261,13 +2395,15 @@ def by_hand(p):
     return f"cd {shlex.quote(cwd)} && {line}" if isinstance(cwd, str) and cwd else line
 
 
-# First line is two counts: the panes skipped as already-live, and the panes
-# skipped because their config directory is no longer listed. The rest are the
+# First line is three counts: the panes skipped as already-live, the panes
+# skipped because their config directory is no longer listed, and the panes
+# skipped because their tool is no kind this copy knows. The rest are the
 # windows to build. Emitting the counts on stdout rather than stderr keeps the
 # whole result in one command substitution.
 lines = []
 skipped = 0
 unlisted = 0
+unknown = 0
 for sess in d.get("sessions", []):
     if only and sess.get("name") != only:
         continue
@@ -2280,6 +2416,17 @@ for sess in d.get("sessions", []):
             # silently lose a pane.
             if sid and sid in live:
                 skipped += 1
+                continue
+            # Starting such a pane as another agent would open the wrong
+            # conversation, or none. A pane with no recorded tool is a Claude
+            # one, as the rows below say.
+            tool = p.get("tool") or "claude"
+            if tool not in kinds:
+                unknown += 1
+                label = p.get("name") or p.get("title") or ""
+                print(f"  skip: pane '{shown(str(label))}' was saved as a '{shown(str(tool))}' pane, "
+                      "an agent this copy of tmux-agent-panes doesn't know — update it to restore the pane",
+                      file=sys.stderr)
                 continue
             # A saved directory is used only while the list names it, so an
             # edited snapshot can't put a pane on a directory the user didn't
@@ -2308,7 +2455,7 @@ for sess in d.get("sessions", []):
         lines.append("\x1e".join([sess["name"], win.get("index", ""), win.get("name", ""),
                                   win.get("layout", ""), str(len(win.get("panes", []))), *rows]))
 
-print(skipped, unlisted)
+print(skipped, unlisted, unknown)
 for ln in lines:
     print(ln)
 
@@ -2363,16 +2510,19 @@ cmd_restore() {
   local live_map; live_map="$(live_agent_panes)"
   local plan
   plan="$(restore_plan "$file" "$live_map" "$only_session" "$listed")"
-  local skipped unlisted
-  read -r skipped unlisted <<<"${plan%%$'\n'*}" || true
+  local skipped unlisted unknown left_note=""
+  read -r skipped unlisted unknown <<<"${plan%%$'\n'*}" || true
   case "$skipped" in ''|*[!0-9]*) skipped=0 ;; esac
   case "$unlisted" in ''|*[!0-9]*) unlisted=0 ;; esac
+  case "$unknown" in ''|*[!0-9]*) unknown=0 ;; esac
+  [ "$unlisted" -eq 0 ] || left_note="$unlisted pane(s) skipped for a config directory that is no longer listed"
+  [ "$unknown" -eq 0 ] || left_note="${left_note:+$left_note, }$unknown pane(s) skipped for an agent this copy doesn't know"
   local plan_rows=""
   case "$plan" in *$'\n'*) plan_rows="${plan#*$'\n'}" ;; esac
 
   if [ -z "$plan_rows" ]; then
-    if [ "$skipped" -gt 0 ] && [ "$unlisted" -gt 0 ]; then
-      echo "already restored — $skipped session(s) in the snapshot are running, and $unlisted pane(s) were skipped for a config directory that is no longer listed"
+    if [ "$skipped" -gt 0 ] && [ -n "$left_note" ]; then
+      echo "already restored — $skipped session(s) in the snapshot are running ($left_note)"
       return 0
     fi
     if [ "$skipped" -gt 0 ]; then
@@ -2381,6 +2531,8 @@ cmd_restore() {
     fi
     [ "$unlisted" -eq 0 ] ||
       die "nothing to restore${only_session:+ for session '$only_session'}: $unlisted pane(s) are on a config directory that is no longer listed"
+    [ "$unknown" -eq 0 ] ||
+      die "nothing to restore${only_session:+ for session '$only_session'}: $unknown pane(s) were saved as an agent this copy doesn't know"
     die "nothing to restore${only_session:+ for session '$only_session'}"
   fi
 
@@ -2432,7 +2584,7 @@ cmd_restore() {
 
   local summary="restored $built window(s)"
   [ "$skipped" -eq 0 ] || summary="$summary ($skipped session(s) already running)"
-  [ "$unlisted" -eq 0 ] || summary="$summary ($unlisted pane(s) skipped for a config directory that is no longer listed)"
+  [ -z "$left_note" ] || summary="$summary ($left_note)"
   [ "$failed" -eq 0 ] || summary="$summary, $failed failed"
 
   if [ -n "${TMUX:-}" ]; then
@@ -2449,9 +2601,10 @@ cmd_restore() {
   # An incomplete restore doesn't attach: the panes it couldn't build or start
   # are printed above, and tmux would cover them and replace this process's exit
   # status with its own. The same holds for a pane skipped because its config
-  # directory left the list: the line that starts it by hand is printed above,
-  # and the next save drops the pane from the snapshot.
-  if [ -t 1 ] && [ "$failed" -eq 0 ] && [ "$unlisted" -eq 0 ]; then
+  # directory left the list, or because this copy doesn't know its agent: the
+  # line about it is printed above, and the next save drops the pane from the
+  # snapshot.
+  if [ -t 1 ] && [ "$failed" -eq 0 ] && [ -z "$left_note" ]; then
     echo "attaching to $(printable "$first_sess")"
     # exec skips the EXIT trap, so the lock is released here.
     cleanup_restore_lock
