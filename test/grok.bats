@@ -1,0 +1,359 @@
+#!/usr/bin/env bats
+# Grok panes: found by the entry the process has in Grok's registry of running
+# sessions, and resumed by session id.
+
+load helpers
+
+setup() { isolate; start_server; }
+teardown() { cleanup; }
+
+launches() { cat "$HOME/stub-launches.log"; }
+registry() { echo "${GROK_HOME:-$HOME/.grok}/active_sessions.json"; }
+
+# A prompted Claude session in a window of its own, so a save has one pane
+# that is worth a snapshot.
+prompted_claude_pane() {
+  C="$(new_uuid)"; write_transcript "$C" "$HOME"
+  claude_window claude "$C"
+}
+
+# A process named grok that keeps its arguments in its command line and has no
+# registry entry, as a restored grok looks before it registers.
+argv_grok_window() {
+  local window="$1"; shift
+  mkdir -p "$HOME/.stub/sleepers/argv"
+  [ -x "$HOME/.stub/sleepers/argv/grok" ] || cp /bin/bash "$HOME/.stub/sleepers/argv/grok"
+  tx new-window -d -t work -n "$window" -c "$HOME" \
+    "$HOME/.stub/sleepers/argv/grok -c 'while :; do sleep 60; done' grok $*"
+  wait_until 10 pane_runs "work:$window" grok
+}
+
+# The tool's own list of the sessions that are running in panes.
+live_sessions() {
+  bash -c 'source "$1"; live_agent_panes' _ "$TOOL"
+}
+
+# A prompted Grok session in a window of its own, saved.
+save_grok_pane() {
+  A="$(new_uuid)"
+  write_grok_session "$A" "$HOME"
+  grok_window grok "$A"
+  run tap save
+}
+
+@test "a Grok pane is saved with its session id and its launch directory" {
+  a="$(new_uuid)"
+  mkdir -p "$HOME/launch"
+  # The session started in another directory than the pane is in now.
+  write_grok_session "$a" "$HOME/launch"
+  grok_window grok "$a"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "saved 1 pane(s)"
+  assert_contains "$(snapshot_panes)" "grok $a None $HOME/launch None"
+  # A copy of the tool that reads only format 1 or 2 can start this pane as Claude.
+  [ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$(snapshot)")" = 3 ]
+}
+
+@test "restore resumes a Grok session by its id" {
+  save_grok_pane
+  [ "$status" -eq 0 ]
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" "$HOME :: grok --resume $A"
+  assert_contains "$output" "work:1: 1 pane(s)"
+}
+
+@test "a Grok session that is running is never resumed twice" {
+  save_grok_pane
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "already restored — all 1 session(s) in the snapshot are running"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
+@test "a Grok session whose files are gone starts a fresh grok" {
+  save_grok_pane
+  tx kill-server
+  rm -r "$HOME/.grok/sessions"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  assert_contains "$output" "has no session files for grok session $A — starting a fresh grok"
+  grep -qx "$HOME :: grok " "$HOME/stub-launches.log"
+  refute_contains "$(launches)" "--resume"
+}
+
+@test "a Grok session that received no prompt is not worth a snapshot of its own" {
+  tx new-window -d -t work -n fresh -c "$HOME" "grok"
+  wait_until 10 pane_runs work:fresh grok
+
+  run tap save
+  assert_contains "$output" "skip: all 1 agent pane(s) are fresh, empty sessions"
+  [ ! -e "$(snapshot)" ]
+}
+
+@test "a prompt is found by the answer in the chat history when the summary has no turn count" {
+  a="$(new_uuid)"
+  write_grok_session "$a" "$HOME"
+  python3 - "$HOME/.grok/sessions" "$a" <<'PY'
+import glob, json, os, sys
+path = glob.glob(os.path.join(sys.argv[1], "*", sys.argv[2], "summary.json"))[0]
+d = json.load(open(path)); del d["next_trace_turn"]; json.dump(d, open(path, "w"))
+PY
+  grok_window grok "$a"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "saved 1 pane(s)"
+}
+
+@test "a registry entry left by an earlier process with the same pid is not used (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the start time is read from /proc, which macOS doesn't have"
+  a="$(new_uuid)"
+  write_grok_session "$a" "$HOME"
+  grok_window grok "$a"
+  python3 - "$(registry)" <<'PY'
+import json, sys
+entries = json.load(open(sys.argv[1]))
+for e in entries:
+    e["pid_start"] = int(e["pid_start"]) + 1
+json.dump(entries, open(sys.argv[1], "w"))
+PY
+
+  run tap save
+  assert_contains "$output" "has no recoverable grok session id — restore will open a fresh grok"
+  refute_contains "$(snapshot_panes 2>/dev/null)" "$a"
+}
+
+@test "after /new, the session opened last is the pane's, and both count as running" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_grok_session "$a" "$HOME"; write_grok_session "$b" "$HOME"
+  grok_window grok "$a"
+  # /new starts another session in the same process, and its entry joins the first.
+  python3 - "$(registry)" "$b" <<'PY'
+import json, sys
+entries = json.load(open(sys.argv[1]))
+later = dict(entries[0], session_id=sys.argv[2], opened_at="9999-01-01T00:00:00+00:00")
+json.dump(entries + [later], open(sys.argv[1], "w"))
+PY
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "grok $b"
+  refute_contains "$(snapshot_panes)" "$a"
+
+  run live_sessions
+  assert_contains "$output" "$a"
+  assert_contains "$output" "$b"
+}
+
+@test "two entries of one process that can't be put in order: no id is saved, and both count as running" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_grok_session "$a" "$HOME"; write_grok_session "$b" "$HOME"
+  prompted_claude_pane
+  grok_window grok "$a"
+  python3 - "$(registry)" "$b" <<'PY'
+import json, sys
+entries = json.load(open(sys.argv[1]))
+del entries[0]["opened_at"]
+json.dump(entries + [dict(entries[0], session_id=sys.argv[2])], open(sys.argv[1], "w"))
+PY
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "has no recoverable grok session id — restore will open a fresh grok"
+  assert_contains "$(snapshot_panes)" "grok None"
+  refute_contains "$(snapshot_panes)" "$a"
+  refute_contains "$(snapshot_panes)" "$b"
+
+  run live_sessions
+  assert_contains "$output" "$a"
+  assert_contains "$output" "$b"
+}
+
+@test "a Grok pane with no registry entry yet is saved with no id, and still counts as running" {
+  a="$(new_uuid)"
+  write_grok_session "$a" "$HOME"
+  prompted_claude_pane
+  argv_grok_window early --resume "$a"
+
+  # The id in a command line goes stale after /new, so save doesn't record it.
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "grok None"
+  refute_contains "$(snapshot_panes)" "$a"
+
+  run live_sessions
+  assert_contains "$output" "$a"
+}
+
+@test "a registry that can't be read gives no id, even beside an id in the command line" {
+  a="$(new_uuid)"
+  write_grok_session "$a" "$HOME"
+  prompted_claude_pane
+  argv_grok_window early --resume "$a"
+  mkdir -p "$HOME/.grok"
+  echo "not json" > "$(registry)"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "grok None"
+  refute_contains "$(snapshot_panes)" "$a"
+}
+
+@test "on macOS an entry opened before the process started is left out" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  mkdir -p "$HOME/.grok"
+  # A process that started at noon. An earlier process with the same pid left
+  # the first entry an hour before, and this one opened the second a minute after.
+  printf '[{"session_id":"%s","pid":4242,"cwd":"/old","opened_at":"2026-01-31T11:00:00.5Z"},{"session_id":"%s","pid":4242,"cwd":"/new","opened_at":"2026-01-31T12:01:00.123456789Z"}]\n' \
+    "$a" "$b" > "$(registry)"
+
+  run env TZ=UTC bash -c '
+    source "$1"
+    UNAME=Darwin
+    proc_start_of() { echo "Sat Jan 31 12:00:00 2026"; }
+    grok_sessions_for_pid 4242' _ "$TOOL"
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "$b"
+  refute_contains "$output" "$a"
+}
+
+@test "on macOS an entry with no usable opened_at gives no id, and still counts as running" {
+  a="$(new_uuid)"
+  mkdir -p "$HOME/.grok"
+  printf '[{"session_id":"%s","pid":4242,"cwd":"/somewhere"}]\n' "$a" > "$(registry)"
+
+  run env TZ=UTC bash -c '
+    source "$1"
+    UNAME=Darwin
+    proc_start_of() { echo "Sat Jan 31 12:00:00 2026"; }
+    agent_grok_session_for_pid 4242 || echo "no id for save"
+    agent_grok_live_sessions 4242' _ "$TOOL"
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "no id for save"
+  assert_contains "$output" "$a"
+}
+
+@test "two panes saved with one Grok session resume it once" {
+  save_grok_pane
+  tx kill-server
+  python3 - "$(snapshot)" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+panes = d["sessions"][0]["windows"][0]["panes"]
+panes.append(dict(panes[0]))
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  assert_contains "$output" "holds grok session $A, which another pane is resuming — starting a fresh grok"
+  [ "$(grep -c -- "--resume $A" "$HOME/stub-launches.log")" -eq 1 ]
+}
+
+@test "a GROK_HOME in the tool's own environment is carried into the launch line" {
+  export GROK_HOME="$HOME/grok-elsewhere"
+  a="$(new_uuid)"
+  write_grok_session "$a" "$HOME"
+  tx new-window -d -t work -n grok -c "$HOME" "GROK_HOME=$GROK_HOME grok --resume $a"
+  wait_until 10 grok_running "$a"
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "grok $a"
+  tx kill-server
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  typed() { tx capture-pane -p -J -t work:1 | grep -q "env GROK_HOME=$GROK_HOME grok --resume $a"; }
+  wait_until 10 typed
+}
+
+@test "a session id that is not a UUID is never typed, and the pane starts a fresh grok" {
+  save_grok_pane
+  tx kill-server
+  python3 - "$(snapshot)" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["sessions"][0]["windows"][0]["panes"][0]["session_id"] = "x; touch $HOME/typed"
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  assert_contains "$output" "has a session id that is not a UUID — starting a fresh grok"
+  grep -qx "$HOME :: grok " "$HOME/stub-launches.log"
+  [ ! -e "$HOME/typed" ]
+}
+
+@test "a Claude pane and a Grok pane in one window each come back as themselves" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"
+  write_grok_session "$b" "$HOME"
+  claude_window pair "$a"
+  tx split-window -d -t work:pair -c "$HOME" "grok --resume $b"
+  wait_until 10 grok_running "$b"
+  tap save >/dev/null
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "work:1: 2 pane(s)"
+  assert_contains "$(launches)" ":: --resume $a"
+  assert_contains "$(launches)" ":: grok --resume $b"
+}
+
+@test "list marks a Grok pane" {
+  save_grok_pane
+  run tap list
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "[grok]"
+}
+
+@test "doctor counts a live Grok session, and says when Grok has no save trigger" {
+  save_grok_pane
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+  assert_contains "$output" "WARN  Grok SessionStart save trigger not installed (~/.grok/hooks)"
+}
+
+@test "doctor warns about a live Grok pane that has no session id" {
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
+  argv_grok_window waiting
+
+  run tap doctor
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "WARN  1 live grok pane(s) have no session id, so a restore would open a fresh one there"
+}
+
+@test "doctor finds a Grok save trigger in Grok's hooks directory" {
+  mkdir -p "$HOME/.grok/hooks" "$(SNAPSHOT_DIR)"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.grok/hooks/tmux-agent-panes.json"
+
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger installed in ~/.grok/hooks/tmux-agent-panes.json"
+}
+
+@test "doctor says that Grok runs the save hook in Claude Code's settings" {
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.claude/settings.json"
+
+  run tap doctor
+  assert_contains "$output" "Grok has no save trigger of its own (~/.grok/hooks) — it runs the save hook in Claude Code's settings"
+  refute_contains "$output" "Grok SessionStart save trigger not installed"
+}
+
+@test "doctor says nothing about Grok on a machine without it" {
+  mkdir -p "$(SNAPSHOT_DIR)"
+  run tap doctor
+  refute_contains "$output" "Grok"
+}

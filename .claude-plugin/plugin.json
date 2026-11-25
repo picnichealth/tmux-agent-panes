@@ -1,7 +1,7 @@
 {
   "name": "tmux-agent-panes",
   "version": "0.2.1",
-  "description": "Snapshot every Claude Code and Codex pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.",
+  "description": "Snapshot every Claude Code, Codex and Grok pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.",
   "author": {
     "name": "PicnicAI",
     "url": "https://picnic.ai"
