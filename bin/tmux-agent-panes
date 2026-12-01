@@ -24,6 +24,7 @@
 #   warning codes: not_on_path path_identical_copy plugin_disabled
 #     plugin_other_project no_save_hook timer_not_running opted_out
 #     no_snapshot_dir snapshot_missing legacy_snapshots sessions_outside_tmux
+#     lock_scan_failed
 #
 # ONE snapshot describes the whole state: every tmux session that holds agent
 # panes, its windows, and the panes in them. save replaces it, restore puts it
@@ -3368,7 +3369,8 @@ print(json.dumps({
     # unknown, which is not the same as absent.
     "snapshot": snap.get("snapshot"),
     "live_sessions": snap.get("live_sessions") if server_running else None,
-    "locks": {"leftover": opt_int("TAP_DOCTOR_LOCKS") or 0},
+    # Null when doctor couldn't list the lock directories.
+    "locks": {"leftover": opt_int("TAP_DOCTOR_LOCKS")},
 }))
 PY
 }
@@ -3403,6 +3405,13 @@ cmd_doctor() {
     problems=$((problems + 1))
     if [ "$as_json" -eq 1 ]; then doctor_note problem "$code" "$*"
     else printf '  WARN  %s\n' "$*"; fi
+  }
+  # say_warn_uncounted <code> <message>: printed as a WARN line, but recorded as
+  # a warning, not a problem, so it leaves the exit status alone.
+  say_warn_uncounted() {
+    local code="$1"; shift
+    if [ "$as_json" -eq 1 ]; then doctor_note warning "$code" "$*"
+    else found_last=0; printf '  WARN  %s\n' "$*"; fi
   }
   # say_info <code> <message>
   say_info() {
@@ -4166,24 +4175,32 @@ PY
     # There are none to find before the snapshot directory exists.
     if [ "$snap_dir_exists" -eq 1 ]; then
       # A find that fails, as it does when the directory vanishes or turns
-      # unreadable while doctor runs, counts what it listed. Under set -e and
-      # pipefail it would otherwise end doctor before the report, or the JSON.
-      locks="$({ find "$SNAP_DIR" -maxdepth 1 -name '*.lock' ! -name '*.restore.lock' -type d 2>/dev/null || true; } | wc -l)"
-      if [ "$locks" -eq 0 ]; then
-        say_ok "no leftover lock directories"
+      # unreadable while doctor runs, leaves the count unknown, not zero. It
+      # runs as an `if` condition, because under set -e and pipefail a failed
+      # scan would otherwise end doctor before the report, or the JSON.
+      local lock_list=""
+      if ! lock_list="$(find "$SNAP_DIR" -maxdepth 1 -name '*.lock' ! -name '*.restore.lock' -type d 2>/dev/null)"; then
+        locks=""
+        say_warn_uncounted lock_scan_failed "couldn't list the lock directories in $(printable "$SNAP_DIR") — whether a save left one behind is unknown"
       else
-        say_warn leftover_locks "$locks leftover lock dir(s) — a save died holding one; the next save reclaims after ${LOCK_STALE_SECONDS}s"
-        # A loop rather than `find -printf`, which BSD find lacks, and with no
-        # pipe into `head`: under pipefail either one ends doctor here.
-        local lk lk_age shown=0
-        for lk in "$SNAP_DIR"/*.lock; do
-          [ -d "$lk" ] || continue
-          case "$lk" in *.restore.lock) continue ;; esac
-          [ "$shown" -lt 3 ] || break
-          lk_age="$(age_seconds "$lk")"
-          say_more "${lk##*/} (age ${lk_age:-?}s)"
-          shown=$((shown + 1))
-        done
+        # grep -c prints 0 and exits 1 when nothing matches.
+        locks="$(printf '%s' "$lock_list" | grep -c . || true)"
+        if [ "$locks" -eq 0 ]; then
+          say_ok "no leftover lock directories"
+        else
+          say_warn leftover_locks "$locks leftover lock dir(s) — a save died holding one; the next save reclaims after ${LOCK_STALE_SECONDS}s"
+          # A loop rather than `find -printf`, which BSD find lacks, and with no
+          # pipe into `head`: under pipefail either one ends doctor here.
+          local lk lk_age shown=0
+          for lk in "$SNAP_DIR"/*.lock; do
+            [ -d "$lk" ] || continue
+            case "$lk" in *.restore.lock) continue ;; esac
+            [ "$shown" -lt 3 ] || break
+            lk_age="$(age_seconds "$lk")"
+            say_more "${lk##*/} (age ${lk_age:-?}s)"
+            shown=$((shown + 1))
+          done
+        fi
       fi
     fi
   fi

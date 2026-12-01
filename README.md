@@ -260,7 +260,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 
 - **`schema`** is 1. It changes only when a field is renamed or removed, or changes meaning, so a reader can check it without parsing versions. **`version`** is the tool's version.
 - **`ok`** is true when `problems` is empty.
-- **`problems`** and **`warnings`** are lists of `{"code", "message"}`. A problem is what plain `doctor` prints as `WARN`, and makes the exit status non-zero. The one exception is `snapshot_missing`: plain `doctor` prints it as `WARN`, but it has never counted toward the exit status, so `--json` reports it as a warning. A warning is a state worth knowing about that isn't a problem. Codes are stable, so a monitor can match on them. Messages are for people, and can change.
+- **`problems`** and **`warnings`** are lists of `{"code", "message"}`. A problem is what plain `doctor` prints as `WARN`, and makes the exit status non-zero. The exceptions are `snapshot_missing` and `lock_scan_failed`: plain `doctor` prints them as `WARN`, but they don't count toward the exit status, so `--json` reports them as warnings. A warning is a state worth knowing about that isn't a problem. Codes are stable, so a monitor can match on them. Messages are for people, and can change.
 - **`opted_out`** is true when `~/.claude/no-tmux-agent-panes` exists.
 - **`tmux.server_running`** is whether doctor reaches a tmux server: the one `TMUX_AGENT_PANES_SOCKET` names, else the one `TMUX` names, else the default one.
 - **`timer`:**
@@ -270,7 +270,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 - **`hooks.claude`** lists Claude Code's save triggers: `"plugin"`, `"settings"` for a hook in a settings file, or both, which saves twice. **`hooks.codex`** is whether Codex's save hook is installed.
 - **`snapshot`** is null when the snapshot check itself failed. Otherwise `exists` is whether `state.json` exists. `format` is its format version, and `age_seconds` is the time since it was saved. Both are null when it doesn't exist, and `format` is null when it can't be read. `generations`, `sessions`, `windows` and `panes` are counts.
 - **`live_sessions`** is null when no tmux server is running, or when the snapshot check failed. `total` is the agent sessions identified in tmux panes, and `missing_from_snapshot` is how many of them no snapshot holds, or null before the snapshot directory exists.
-- **`locks.leftover`** is the number of lock directories that a save left behind.
+- **`locks.leftover`** is the number of lock directories that a save left behind, or null when doctor couldn't list them.
 
 Without `python3`, the tool exits with an error before `doctor` runs, so `--json` prints nothing, and `python3_missing` never appears in its output.
 
@@ -315,6 +315,7 @@ The warning codes:
 | `snapshot_missing` | the snapshot directory has no snapshot |
 | `legacy_snapshots` | per-window snapshots from an old version are left over |
 | `sessions_outside_tmux` | live Claude sessions run outside tmux, where nothing saves them |
+| `lock_scan_failed` | doctor couldn't list the snapshot directory's lock directories, so whether a save left one behind is unknown |
 
 ## Testing
 

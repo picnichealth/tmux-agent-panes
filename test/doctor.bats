@@ -947,16 +947,22 @@ ROWS
   assert_contains "$(jmessage problems leftover_locks)" $'\nstate.lock (age '
 }
 
-@test "doctor --json still prints its JSON when the lock scan fails" {
+@test "doctor reports a failed lock scan as unknown, and --json still prints its JSON" {
   # find fails when the snapshot directory vanishes or turns unreadable while
   # doctor runs, and under set -e and pipefail a failed scan would end doctor
   # before it printed anything. A stand-in find that fails stands in for that.
+  # The count is then unknown, not zero, and that is a warning, not a problem.
   mkdir -p "$(SNAPSHOT_DIR)" "$HOME/findbin"
   printf '#!/bin/sh\nexit 1\n' > "$HOME/findbin/find"
   chmod +x "$HOME/findbin/find"
   PATH="$HOME/findbin:$PATH" doctor_json
   [ "$JSON_STATUS" -eq 0 ]
-  [ "$(jget locks.leftover)" = 0 ]
+  [ "$(jget locks.leftover)" = null ]
+  assert_warning lock_scan_failed
+  PATH="$HOME/findbin:$PATH" run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "WARN  couldn't list the lock directories"
+  refute_contains "$output" "no leftover lock directories"
 }
 
 @test "doctor rejects an option it doesn't know" {
@@ -966,14 +972,15 @@ ROWS
 }
 
 @test "every code doctor can report is listed in --help and the README" {
-  codes="$(sed -n -E -e 's/.*say_(warn|info) ([a-z0-9_]+) ".*/\2/p' \
+  codes="$(sed -n -E -e 's/.*say_(warn|info|warn_uncounted) ([a-z0-9_]+) ".*/\2/p' \
       -e "s/.*'(problem|warning)', '([a-z0-9_]+)'.*/\2/p" "$TOOL" | sort -u)"
   [ "$(printf '%s\n' "$codes" | wc -l)" -ge 30 ]
   # Every call names its code first, so none is missing from the list above.
   python3 - "$TOOL" <<'PY'
 import re, sys
-calls = [l for l in open(sys.argv[1]) if re.search(r"\bsay_(warn|info) ", l) and not l.lstrip().startswith("#")]
-bad = [l for l in calls if not re.search(r'\bsay_(warn|info) [a-z0-9_]+ "', l)]
+calls = [l for l in open(sys.argv[1]) if re.search(r"\bsay_(warn|info|warn_uncounted) ", l) and not l.lstrip().startswith("#")]
+# An info line that only gives a count passes an empty code, and has no code to list.
+bad = [l for l in calls if not re.search(r'\bsay_(warn|info|warn_uncounted) [a-z0-9_]+ "|\bsay_info "" "', l)]
 assert len(calls) >= 25 and not bad, bad
 PY
   help="$(tap --help)"
