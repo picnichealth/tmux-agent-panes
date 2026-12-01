@@ -890,6 +890,8 @@ ROWS
   doctor_json
   [ "$JSON_STATUS" -ne 0 ]
   assert_problem snapshot_check_failed
+  # Unknown, not absent: the file is there.
+  [ "$(jget snapshot)" = null ]
 }
 
 # The timer prunes generations while doctor runs, so one can vanish between
@@ -955,6 +957,20 @@ PY
     assert_contains "$help" "$code"
     grep -q "\`$code\`" "$REPO/README.md" || { echo "README doesn't list $code"; return 1; }
   done
+}
+
+@test "doctor still applies a local settings file that links to the user settings" {
+  # The user settings enable the plugin, the project's disable it, and its
+  # local settings, a link to the user settings, enable it again.
+  install_plugin_records
+  project="$BATS_TEST_TMPDIR/project"
+  mkdir -p "$project/.claude"
+  plugin_settings false > "$project/.claude/settings.json"
+  ln -s "$HOME/.claude/settings.json" "$project/.claude/settings.local.json"
+  cd "$project"
+  run tap doctor
+  assert_contains "$output" "Claude Code plugin installed (tmux-agent-panes@picnicai 0.1.0, user scope) — it saves"
+  refute_contains "$output" "but disabled"
 }
 
 # Run from $HOME, the user settings are also the project settings of the
