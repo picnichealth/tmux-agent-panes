@@ -114,6 +114,40 @@ PY
   assert_contains "$output" "saved 1 pane(s)"
 }
 
+@test "a session whose summary has no launch directory is saved where it runs now" {
+  a="$(new_uuid)"
+  mkdir -p "$HOME/now"
+  write_grok_session "$a" "$HOME"
+  grok_window grok "$a" "$HOME/now"
+  python3 - "$(compgen -G "$HOME/.grok/sessions/*/$a")/summary.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+del d["info"]["cwd"]
+json.dump(d, open(sys.argv[1], "w"))
+PY
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "no cwd"
+  assert_contains "$output" "recording $HOME/now, which is where the session is now rather than where it was launched"
+  assert_contains "$(snapshot_panes)" "grok $a"
+  assert_contains "$(snapshot_panes)" "$HOME/now"
+}
+
+@test "a session whose summary can't be read is saved where it runs now" {
+  a="$(new_uuid)"
+  mkdir -p "$HOME/now"
+  write_grok_session "$a" "$HOME"
+  grok_window grok "$a" "$HOME/now"
+  echo "not json" > "$(compgen -G "$HOME/.grok/sessions/*/$a")/summary.json"
+
+  # The answer in the chat history still shows a prompt.
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "could not be read — recording $HOME/now"
+  assert_contains "$(snapshot_panes)" "grok $a"
+}
+
 @test "a registry entry left by an earlier process with the same pid is not used (Linux)" {
   [ "$(uname)" = Linux ] || skip "the start time is read from /proc, which macOS doesn't have"
   a="$(new_uuid)"
@@ -340,6 +374,16 @@ PY
 
   run tap doctor
   assert_contains "$output" "ok    Grok save trigger installed in ~/.grok/hooks/tmux-agent-panes.json"
+}
+
+@test "doctor finds a Grok save trigger in Grok's config file" {
+  # doctor matches the tool's name in the file, so the shape of this hook is
+  # only an example.
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
+  printf '[[hooks.SessionStart]]\ncommand = "%s save"\n' "$TOOL" > "$HOME/.grok/config.toml"
+
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger installed in ~/.grok/config.toml"
 }
 
 @test "doctor says that Grok runs the save hook in Claude Code's settings" {
