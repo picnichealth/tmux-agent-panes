@@ -13,6 +13,13 @@
 # replaces itself with a process named `agy`, a copy of bash that runs
 # ~/.stub/sleep-for.
 #
+# Some of this is a guess, because no run of the real CLI showed it:
+# - How the real CLI fails on `--conversation` with an id whose file is gone.
+#   The stub exits 1. restore checks for the file first.
+# - How the real CLI opens and locks its lock file, and what it writes there.
+#   The stub holds an empty file on a plain descriptor. tmux-agent-panes reads
+#   only the paths a process holds open.
+#
 # Every launch is logged to ~/stub-launches.log as "<cwd> :: agy <arguments>".
 set -u
 [ "${TAP_TEST:-}" = 1 ] || { echo "test stub agy: run only by the test suite" >&2; exit 64; }
