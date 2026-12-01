@@ -247,7 +247,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 
 ```json
 {"schema": 1, "version": "0.2.1", "ok": false,
- "problems": [{"code": "leftover_locks", "message": "1 leftover lock dir(s) — a save died holding one; the next save reclaims after 60s\nstate.lock (age 0s)"}],
+ "problems": [{"code": "leftover_locks", "message": "1 leftover lock dir(s), older than 60s — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
  "warnings": [{"code": "no_save_hook", "message": "no SessionStart hook found — a save then depends on the timer, or on you running `save` yourself"}],
  "opted_out": false,
  "tmux": {"server_running": true},
@@ -270,7 +270,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 - **`hooks.claude`** lists Claude Code's save triggers: `"plugin"`, `"settings"` for a hook in a settings file, or both, which saves twice. **`hooks.codex`** is whether Codex's save hook is installed.
 - **`snapshot`** is null when the snapshot check itself failed. Otherwise `exists` is whether `state.json` exists. `format` is its format version, and `age_seconds` is the time since it was saved. Both are null when it doesn't exist, and `format` is null when it can't be read. `generations`, `sessions`, `windows` and `panes` are counts.
 - **`live_sessions`** is null when no tmux server is running, or when the snapshot check failed. `total` is the agent sessions identified in tmux panes, and `missing_from_snapshot` is how many of them no snapshot holds, or null before the snapshot directory exists.
-- **`locks.leftover`** is the number of lock directories that a save left behind, or null when doctor couldn't list them.
+- **`locks.leftover`** is the number of lock directories that a save left behind, or null when doctor couldn't list them. A lock counts only once it is older than 60 seconds, the age at which the next save reclaims it, because a younger one belongs to a save in progress.
 
 Without `python3`, the tool exits with an error before `doctor` runs, so `--json` prints nothing, and `python3_missing` never appears in its output.
 
@@ -298,7 +298,7 @@ The problem codes:
 | `codex_pane_unidentified` | a live Codex pane has no session id |
 | `attach_pane_unidentified` | a live pane attached to a background session has no session id |
 | `snapshot_check_failed` | the snapshot check itself failed |
-| `leftover_locks` | a save died holding its lock |
+| `leftover_locks` | a lock directory is older than 60 seconds, so a save died holding it |
 
 The warning codes:
 

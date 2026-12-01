@@ -4168,9 +4168,11 @@ PY
         say_warn snapshot_check_failed "the snapshot check itself failed (python exited $py_rc)" ;;
     esac
 
-    # 5. Leftover locks. One that outlives its save means a save died holding it;
-    # the next save reclaims it after LOCK_STALE_SECONDS, so this is only a
-    # problem if it persists. A restore's lock is left out: it is held for the
+    # 5. Leftover locks. A save holds its lock while it writes, and the next
+    # save reclaims one only once it is older than LOCK_STALE_SECONDS, so only
+    # an older lock is one a save died holding. A younger one belongs to a save
+    # in progress, and counting it would fail a scheduled doctor that happened
+    # to run during a save. A restore's lock is left out: it is held for the
     # whole of a running restore, and no save reclaims it.
     # There are none to find before the snapshot directory exists.
     if [ "$snap_dir_exists" -eq 1 ]; then
@@ -4183,24 +4185,32 @@ PY
         locks=""
         say_warn_uncounted lock_scan_failed "couldn't list the lock directories in $(printable "$SNAP_DIR") — whether a save left one behind is unknown"
       else
-        # grep -c prints 0 and exits 1 when nothing matches.
-        locks="$(printf '%s' "$lock_list" | grep -c . || true)"
+        # The same test a save makes before it reclaims a lock. A lock gone
+        # since find listed it was released, and isn't counted either way.
+        local lk lk_age stale="" fresh=0 shown=0
+        locks=0
+        while IFS= read -r lk; do
+          [ -n "$lk" ] || continue
+          lk_age="$(age_seconds "$lk")"
+          [ -n "$lk_age" ] || continue
+          if [ "$lk_age" -gt "$LOCK_STALE_SECONDS" ]; then
+            locks=$((locks + 1))
+            [ "$shown" -ge 3 ] || stale="${stale}${lk##*/} (age ${lk_age}s)"$'\n'
+            shown=$((shown + 1))
+          else
+            fresh=$((fresh + 1))
+          fi
+        done <<<"$lock_list"
         if [ "$locks" -eq 0 ]; then
           say_ok "no leftover lock directories"
         else
-          say_warn leftover_locks "$locks leftover lock dir(s) — a save died holding one; the next save reclaims after ${LOCK_STALE_SECONDS}s"
-          # A loop rather than `find -printf`, which BSD find lacks, and with no
-          # pipe into `head`: under pipefail either one ends doctor here.
-          local lk lk_age shown=0
-          for lk in "$SNAP_DIR"/*.lock; do
-            [ -d "$lk" ] || continue
-            case "$lk" in *.restore.lock) continue ;; esac
-            [ "$shown" -lt 3 ] || break
-            lk_age="$(age_seconds "$lk")"
-            say_more "${lk##*/} (age ${lk_age:-?}s)"
-            shown=$((shown + 1))
-          done
+          say_warn leftover_locks "$locks leftover lock dir(s), older than ${LOCK_STALE_SECONDS}s — a save died holding one, and the next save reclaims it"
+          while IFS= read -r lk; do
+            [ -z "$lk" ] || say_more "$lk"
+          done <<<"$stale"
         fi
+        [ "$fresh" -eq 0 ] ||
+          say_info "" "$fresh lock dir(s) younger than ${LOCK_STALE_SECONDS}s, held by a save in progress"
       fi
     fi
   fi

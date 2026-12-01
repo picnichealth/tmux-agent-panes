@@ -939,8 +939,44 @@ ROWS
   assert_problem attach_pane_unidentified
 }
 
+# Set the modification time of $1 to $2 seconds ago, which is how doctor and
+# a save measure a lock's age.
+age_by() {
+  python3 -c 'import os, sys, time; t = time.time() - int(sys.argv[2]); os.utime(sys.argv[1], (t, t))' "$1" "$2"
+}
+
+@test "doctor doesn't count a lock that a running save holds" {
+  # A save holds state.lock while it writes, and the next save reclaims a lock
+  # only once it is older than LOCK_STALE_SECONDS (60s), so a younger one
+  # belongs to a save that is still working.
+  mkdir -p "$(SNAPSHOT_DIR)/state.lock"
+  doctor_json
+  [ "$JSON_STATUS" -eq 0 ]
+  refute_contains " $(jcodes problems) " " leftover_locks "
+  [ "$(jget locks.leftover)" = 0 ]
+  run tap doctor
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "leftover lock dir(s)"
+  assert_contains "$output" "held by a save in progress"
+}
+
+@test "doctor counts a lock older than the age a save reclaims at, in both modes" {
+  mkdir -p "$(SNAPSHOT_DIR)/state.lock" "$(SNAPSHOT_DIR)/other.lock"
+  age_by "$(SNAPSHOT_DIR)/state.lock" 90
+  doctor_json
+  [ "$JSON_STATUS" -ne 0 ]
+  assert_problem leftover_locks
+  [ "$(jget locks.leftover)" = 1 ]
+  run tap doctor
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "1 leftover lock dir(s)"
+  assert_contains "$output" "state.lock (age 9"
+  refute_contains "$output" "other.lock (age"
+}
+
 @test "doctor --json counts leftover locks, as a problem" {
   mkdir -p "$(SNAPSHOT_DIR)/state.lock"
+  age_by "$(SNAPSHOT_DIR)/state.lock" 120
   doctor_json
   assert_problem leftover_locks
   [ "$(jget locks.leftover)" = 1 ]
