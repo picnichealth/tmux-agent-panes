@@ -233,7 +233,8 @@ PY
   run tap save
   [ "$status" -eq 0 ]
   assert_contains "$output" "no cwd"
-  assert_contains "$output" "recording $HOME/now, which is where the session is now rather than where it was launched"
+  # macOS gives the directory through /private, so only its end is matched.
+  assert_contains "$output" "$HOME/now, which is where the session is now rather than where it was launched"
   assert_contains "$(snapshot_panes)" "antigravity $a"
   assert_contains "$(snapshot_panes)" "$HOME/now"
 }
@@ -247,7 +248,8 @@ PY
 
   run tap save
   [ "$status" -eq 0 ]
-  assert_contains "$output" "could not be read — recording $HOME/now"
+  assert_contains "$output" "could not be read — recording"
+  assert_contains "$output" "$HOME/now, which is where the session is now"
   assert_contains "$(snapshot_panes)" "antigravity $a"
 }
 
