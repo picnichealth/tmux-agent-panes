@@ -13,13 +13,16 @@ readme_hook() {
   python3 - "$REPO/README.md" "$1" "$REPO" <<'PY'
 import json, re, sys
 readme, n, repo = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+# Only the blocks that hold SessionStart hooks, in either shape: the README
+# shows other JSON too, such as doctor --json's output, which has a `hooks` key.
 blocks = re.findall(r"```json\n(.*?)```", open(readme).read(), re.S)
 cmds = []
 for b in blocks:
     d = json.loads(b)
-    if "hooks" in d:
-        cmds += [h["command"] for e in d["hooks"]["SessionStart"] for h in e["hooks"]]
-    else:
+    hooks = d.get("hooks")
+    if isinstance(hooks, dict) and "SessionStart" in hooks:
+        cmds += [h["command"] for e in hooks["SessionStart"] for h in e["hooks"]]
+    elif "hooks" not in d and d and all(isinstance(v, dict) and "SessionStart" in v for v in d.values()):
         cmds += [h["command"] for named in d.values() for h in named["SessionStart"]]
 print(cmds[n].replace("$HOME/src/tmux-agent-panes", repo))
 PY

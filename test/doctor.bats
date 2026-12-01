@@ -507,6 +507,421 @@ handoff_on_path() {
   assert_contains "$output" "timer not running — the plugin starts it"
 }
 
+# --- doctor --json ---------------------------------------------------------
+
+# Run doctor --json into JSON and JSON_STATUS, after checking three things:
+# the output is one JSON object and nothing else, stderr included, because
+# `run` merges it in; `ok` agrees with the exit status; and plain doctor
+# agrees on whether there is a problem.
+doctor_json() {
+  local plain_status
+  run tap doctor
+  plain_status="$status"
+  run tap doctor --json
+  JSON="$output"
+  JSON_STATUS="$status"
+  python3 - "$JSON" "$JSON_STATUS" "$plain_status" <<'PY'
+import json, sys
+out, status, plain = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+d = json.loads(out)
+assert isinstance(d, dict), "not an object"
+assert d["ok"] == (status == 0), f"ok is {d['ok']} with exit status {status}"
+assert (status == 0) == (plain == 0), f"--json exited {status}, plain doctor {plain}"
+assert d["ok"] == (not d["problems"]), "ok disagrees with problems"
+PY
+}
+
+# Print one value of the JSON as JSON, for example `jget timer.running`.
+jget() {
+  python3 - "$JSON" "$1" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+for key in sys.argv[2].split("."):
+    d = d[key]
+print(json.dumps(d))
+PY
+}
+
+# The codes in the JSON's `problems` or `warnings`, space-separated.
+jcodes() {
+  python3 - "$JSON" "$1" <<'PY'
+import json, sys
+print(" ".join(f["code"] for f in json.loads(sys.argv[1])[sys.argv[2]]))
+PY
+}
+
+# The message of the first finding with code $2 in list $1.
+jmessage() {
+  python3 - "$JSON" "$1" "$2" <<'PY'
+import json, sys
+print(next(f["message"] for f in json.loads(sys.argv[1])[sys.argv[2]] if f["code"] == sys.argv[3]), end="")
+PY
+}
+
+assert_problem() { assert_contains " $(jcodes problems) " " $1 "; }
+assert_warning() { assert_contains " $(jcodes warnings) " " $1 "; }
+
+@test "doctor --json prints every field on a machine with nothing set up" {
+  doctor_json
+  [ "$JSON_STATUS" -eq 0 ]
+  [ "$(jget schema)" = 1 ]
+  [ "$(jget version)" = "\"$(tap --version | sed 's/^tmux-agent-panes //')\"" ]
+  [ "$(jget ok)" = true ]
+  [ "$(jget problems)" = "[]" ]
+  [ "$(jget opted_out)" = false ]
+  [ "$(jget tmux)" = '{"server_running": true}' ]
+  [ "$(jget timer.running)" = false ]
+  [ "$(jget timer.reachable)" = null ]
+  [ "$(jget timer.pid)" = null ]
+  [ "$(jget timer.script)" = null ]
+  [ "$(jget timer.socket)" = null ]
+  [[ "$(jget timer.count)" =~ ^[0-9]+$ ]]
+  [ "$(jget hooks)" = '{"claude": [], "codex": false}' ]
+  [ "$(jget snapshot)" = '{"exists": false, "format": null, "age_seconds": null, "generations": 0, "sessions": 0, "windows": 0, "panes": 0}' ]
+  [ "$(jget live_sessions)" = '{"total": 0, "missing_from_snapshot": null}' ]
+  [ "$(jget locks)" = '{"leftover": 0}' ]
+  assert_warning no_snapshot_dir
+  assert_warning no_save_hook
+  assert_warning timer_not_running
+  assert_warning not_on_path
+}
+
+@test "doctor --json reports a snapshot and the live sessions" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  claude_split one "$b"
+  tap save >/dev/null
+  doctor_json
+  [ "$JSON_STATUS" -eq 0 ]
+  [ "$(jget snapshot.exists)" = true ]
+  [ "$(jget snapshot.format)" = 1 ]
+  [[ "$(jget snapshot.age_seconds)" =~ ^[0-9]+$ ]]
+  [ "$(jget snapshot.age_seconds)" -lt 600 ]
+  [ "$(jget snapshot.generations)" -ge 1 ]
+  [ "$(jget snapshot.sessions)" = 1 ]
+  [ "$(jget snapshot.windows)" = 1 ]
+  [ "$(jget snapshot.panes)" = 2 ]
+  [ "$(jget live_sessions)" = '{"total": 2, "missing_from_snapshot": 0}' ]
+}
+
+@test "doctor --json reports live sessions missing from the snapshot as a problem" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  claude_window two "$b"
+  doctor_json
+  [ "$JSON_STATUS" -ne 0 ]
+  assert_problem sessions_not_in_snapshot
+  assert_contains "$(jmessage problems sessions_not_in_snapshot)" "${b:0:8}"
+  [ "$(jget live_sessions)" = '{"total": 2, "missing_from_snapshot": 1}' ]
+}
+
+@test "doctor --json reports no live sessions when no tmux server runs" {
+  tx kill-server
+  doctor_json
+  [ "$(jget tmux.server_running)" = false ]
+  [ "$(jget live_sessions)" = null ]
+}
+
+@test "doctor --json reports a missing tmux as a problem" {
+  PATH="$(path_without tmux)" doctor_json
+  [ "$JSON_STATUS" -ne 0 ]
+  assert_problem tmux_missing
+  [ "$(jget tmux.server_running)" = false ]
+  [ "$(jget live_sessions)" = null ]
+}
+
+@test "doctor --json reports a missing pgrep as a problem" {
+  PATH="$(path_without pgrep)" doctor_json
+  assert_problem pgrep_missing
+}
+
+@test "doctor --json reports a copy on PATH with other content as a problem, with its detail lines" {
+  mkdir -p "$HOME/pathbin"
+  printf '#!/usr/bin/env bash\necho "tmux-agent-panes 0.0.0"\n' > "$HOME/pathbin/tmux-agent-panes"
+  chmod +x "$HOME/pathbin/tmux-agent-panes"
+  PATH="$HOME/pathbin:$PATH" doctor_json
+  assert_problem path_shadowed
+  assert_contains "$(jmessage problems path_shadowed)" $'\nthat one, not this, is what your shell runs\n'
+}
+
+@test "doctor --json reports a hand-off that runs another version as a problem" {
+  handoff_on_path 'echo "tmux-agent-panes 9.9.9"'
+  PATH="$HOME/pathbin:$PATH" doctor_json
+  assert_problem path_handoff_version
+}
+
+@test "doctor --json reports a settings file that isn't valid JSON as a problem" {
+  printf '{"hooks": \n' > "$HOME/.claude/settings.json"
+  doctor_json
+  assert_problem settings_unreadable
+}
+
+@test "doctor --json keeps quotes, backslashes and control characters in a path intact" {
+  # A directory whose name would break JSON built by pasting strings together.
+  # Not a tab or a newline, which the settings check reads as separators.
+  dir="$BATS_TEST_TMPDIR/"$'q"uo\'te\\back\x1besc\x01ctl end é'
+  mkdir -p "$dir/.claude"
+  printf '{"hooks": \n' > "$dir/.claude/settings.json"
+  cd "$dir"
+  doctor_json
+  [ "$(jmessage problems settings_unreadable)" = "$dir/.claude/settings.json is not valid JSON — its hooks and plugin settings can't be checked, and Claude Code may not apply them" ]
+}
+
+@test "doctor --json keeps a snapshot directory with a newline in its name intact" {
+  dir="$BATS_TEST_TMPDIR/"$'new\nline "and" quotes'
+  TMUX_AGENT_PANES_DIR="$dir" doctor_json
+  [ "$(jmessage warnings no_snapshot_dir)" = "no snapshot directory yet ($dir) — nothing has been saved" ]
+}
+
+@test "doctor --json reports a session name with quotes and control characters" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  b="$(new_uuid)"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  claude_window two "$b"
+  set_registry_field "$b" name $'a "quoted"\x1b]0;name\x07\\'
+  doctor_json
+  assert_problem sessions_not_in_snapshot
+}
+
+@test "doctor --json reports a plugin enabled but not installed as a problem" {
+  plugin_settings true > "$HOME/.claude/settings.json"
+  doctor_json
+  assert_problem plugin_not_installed
+}
+
+@test "doctor --json lists the Claude Code save hooks, and both at once as a problem" {
+  install_plugin_records
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+d = json.load(open(path))
+d["hooks"] = {"SessionStart": [{"hooks": [{"type": "command", "command": tool + " save"}]}]}
+json.dump(d, open(path, "w"))
+PY
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin", "settings"]' ]
+  assert_problem duplicate_save_hooks
+}
+
+@test "doctor --json lists a settings hook alone, and the Codex hook" {
+  mkdir -p "$HOME/.codex"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" | tee "$HOME/.claude/settings.json" > "$HOME/.codex/hooks.json"
+  doctor_json
+  [ "$(jget hooks)" = '{"claude": ["settings"], "codex": true}' ]
+  assert_warning timer_not_running
+}
+
+@test "doctor --json reports a missing Codex hook as a problem" {
+  mkdir -p "$HOME/.codex"
+  doctor_json
+  assert_problem codex_hook_missing
+  [ "$(jget hooks.codex)" = false ]
+}
+
+@test "doctor --json reports the plugin disabled, or installed for another project" {
+  install_plugin_records
+  mkdir -p "$BATS_TEST_TMPDIR/project/.claude"
+  plugin_settings false > "$BATS_TEST_TMPDIR/project/.claude/settings.json"
+  ( cd "$BATS_TEST_TMPDIR/project" && doctor_json && assert_warning plugin_disabled )
+  sed -i.bak 's/"scope": "user"/"scope": "project"/' "$HOME/.claude/plugins/installed_plugins.json"
+  rm "$HOME/.claude/settings.json"
+  doctor_json
+  assert_warning plugin_other_project
+  [ "$(jget hooks.claude)" = '[]' ]
+}
+
+@test "doctor --json reports a running timer that reaches this pane's server" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  TMUX="$(test_pane_tmux)" doctor_json
+  [ "$JSON_STATUS" -eq 0 ]
+  [ "$(jget timer.running)" = true ]
+  [ "$(jget timer.reachable)" = true ]
+  [ "$(jget timer.pid)" = "$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")" ]
+  [ "$(jget timer.script)" = "\"$DAEMON\"" ]
+  [ "$(jget timer.socket)" = "\"$(sed -n 3p "$HOME/.local/state/tmux-agent-panes/daemon.server")\"" ]
+  [ "$(jget timer.count)" -ge 1 ]
+}
+
+@test "doctor --json leaves reachable null when it can't compare the timer's server" {
+  # Outside a pane, doctor doesn't compare servers, so it can't say.
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  doctor_json
+  [ "$(jget timer.running)" = true ]
+  [ "$(jget timer.reachable)" = null ]
+}
+
+@test "doctor --json reports a timer that watches another server as unreachable" {
+  env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  TMUX="$(test_pane_tmux)" doctor_json
+  assert_problem timer_other_server
+  assert_contains "$(jmessage problems timer_other_server)" $'\na running timer keeps the environment it started with'
+  [ "$(jget timer.reachable)" = false ]
+  [ "$(jget timer.socket)" = "\"$(sed -n 3p "$HOME/.local/state/tmux-agent-panes/daemon.server")\"" ]
+}
+
+@test "doctor --json reports a timer in another container as unreachable" {
+  start_standin_timer
+  doctor_json
+  assert_problem timer_other_container
+  assert_contains "$(jmessage problems timer_other_container)" $'\nreplace it: '
+  [ "$(jget timer.running)" = true ]
+  [ "$(jget timer.reachable)" = false ]
+  [ "$(jget timer.pid)" = "$STANDIN" ]
+  [ "$(jget timer.script)" = "\"$HOME/elsewhere/tmux-agent-panes-daemon\"" ]
+}
+
+@test "doctor --json reports a timer whose script was deleted as a problem" {
+  old="$BATS_TEST_TMPDIR/old copy"
+  mkdir -p "$old"
+  cp -R "$REPO/bin" "$old/"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
+  rm -rf "$old"
+  doctor_json
+  assert_problem timer_script_deleted
+  [ "$(jget timer.script)" = "\"$old/bin/tmux-agent-panes-daemon\"" ]
+}
+
+@test "doctor --json says why the plugin's timer can't start" {
+  install_plugin_records
+  PATH="$(path_without timeout gtimeout)" doctor_json
+  assert_problem timer_no_timeout_command
+  TMUX_AGENT_PANES_SYNC_INTERVAL=0 doctor_json
+  assert_problem timer_bad_interval
+}
+
+@test "doctor --json counts the timers it can see, once each" {
+  # A stand-in ps lists two timers, a forked subshell of one of them, an
+  # editor open on the timer's script, and a `status` call.
+  real_ps="$(command -v ps)"
+  mkdir -p "$HOME/psbin"
+  cat > "$HOME/ps-fixture" <<'ROWS'
+  101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run
+  102   101 bash /opt/a/bin/tmux-agent-panes-daemon _run
+  201     1 bash tmux-agent-panes-daemon _run
+  301     1 vim /opt/a/bin/tmux-agent-panes-daemon _run
+  401     1 bash /opt/a/bin/tmux-agent-panes-daemon status
+ROWS
+  printf '#!/bin/sh\nif [ "$*" = "-A -ww -o pid= -o ppid= -o args=" ]; then cat "%s"; exit 0; fi\nexec "%s" "$@"\n' \
+    "$HOME/ps-fixture" "$real_ps" > "$HOME/psbin/ps"
+  chmod +x "$HOME/psbin/ps"
+  PATH="$HOME/psbin:$PATH" doctor_json
+  [ "$(jget timer.count)" = 2 ]
+}
+
+@test "doctor --json reports an opt-out" {
+  touch "$HOME/.claude/no-tmux-agent-panes"
+  doctor_json
+  [ "$(jget opted_out)" = true ]
+  assert_warning opted_out
+}
+
+@test "doctor --json reports an empty snapshot directory as a warning, as plain doctor does" {
+  mkdir -p "$(SNAPSHOT_DIR)"
+  doctor_json
+  [ "$JSON_STATUS" -eq 0 ]
+  assert_warning snapshot_missing
+  [ "$(jget snapshot.exists)" = false ]
+  [ "$(jget live_sessions.missing_from_snapshot)" = 0 ]
+}
+
+@test "doctor --json reports leftover per-window snapshots as a warning" {
+  mkdir -p "$(SNAPSHOT_DIR)"
+  echo '{}' > "$(SNAPSHOT_DIR)/work_1.json"
+  doctor_json
+  assert_warning legacy_snapshots
+}
+
+@test "doctor --json reports an unreadable snapshot as a problem" {
+  mkdir -p "$(SNAPSHOT_DIR)"
+  echo 'not json' > "$(snapshot)"
+  doctor_json
+  [ "$JSON_STATUS" -ne 0 ]
+  assert_problem snapshot_unreadable
+  [ "$(jget snapshot.exists)" = true ]
+  [ "$(jget snapshot.format)" = null ]
+}
+
+@test "doctor --json reports a snapshot in a newer format as a problem" {
+  mkdir -p "$(SNAPSHOT_DIR)"
+  echo '{"version": 99, "sessions": []}' > "$(snapshot)"
+  doctor_json
+  assert_problem snapshot_newer_format
+  [ "$(jget snapshot.format)" = 99 ]
+}
+
+@test "doctor --json reports a snapshot check that fails as a problem, and stays JSON" {
+  # A generation that is a broken link stops the check where it adds up sizes.
+  mkdir -p "$(SNAPSHOT_DIR)"
+  ln -s "$BATS_TEST_TMPDIR/nothing-here" "$(SNAPSHOT_DIR)/state.20260101-000000.json"
+  doctor_json
+  [ "$JSON_STATUS" -ne 0 ]
+  assert_problem snapshot_check_failed
+}
+
+@test "doctor --json reports an unidentified Codex pane as a problem" {
+  id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
+  write_thread "$id" "Fix the tests" "$HOME"
+  start_codex_server "$rollout"
+  codex_client_pane cx "Fix the tests | project"
+  tap save >/dev/null
+  tx select-pane -t work:cx -T "no such name | project"
+  doctor_json
+  assert_problem codex_pane_unidentified
+}
+
+@test "doctor --json reports an unidentified attached pane as a problem" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  forked_pane
+  kill "$BG_PID"
+  wait_until 10 bg_gone
+  doctor_json
+  assert_problem attach_pane_unidentified
+}
+
+@test "doctor --json counts leftover locks, as a problem" {
+  mkdir -p "$(SNAPSHOT_DIR)/state.lock"
+  doctor_json
+  assert_problem leftover_locks
+  [ "$(jget locks.leftover)" = 1 ]
+  assert_contains "$(jmessage problems leftover_locks)" $'\nstate.lock (age '
+}
+
+@test "doctor rejects an option it doesn't know" {
+  run tap doctor --jsno
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "unknown option '--jsno'"
+}
+
+@test "every code doctor can report is listed in --help and the README" {
+  codes="$(sed -n -E -e 's/.*say_(warn|info) ([a-z0-9_]+) ".*/\2/p' \
+      -e "s/.*'(problem|warning)', '([a-z0-9_]+)'.*/\2/p" "$TOOL" | sort -u)"
+  [ "$(printf '%s\n' "$codes" | wc -l)" -ge 30 ]
+  # Every call names its code first, so none is missing from the list above.
+  python3 - "$TOOL" <<'PY'
+import re, sys
+calls = [l for l in open(sys.argv[1]) if re.search(r"\bsay_(warn|info) ", l) and not l.lstrip().startswith("#")]
+bad = [l for l in calls if not re.search(r'\bsay_(warn|info) [a-z0-9_]+ "', l)]
+assert len(calls) >= 25 and not bad, bad
+PY
+  help="$(tap --help)"
+  for code in $codes; do
+    assert_contains "$help" "$code"
+    grep -q "\`$code\`" "$REPO/README.md" || { echo "README doesn't list $code"; return 1; }
+  done
+}
+
 # Run from $HOME, the user settings are also the project settings of the
 # directory doctor runs in, and were listed twice.
 @test "doctor lists a save hook in the user settings once, run from HOME" {
