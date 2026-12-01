@@ -3174,6 +3174,9 @@ PY
 # line, and the rest are the settings files. Only the `hooks` key is searched
 # for a hook, because the plugin's `enabledPlugins` and
 # `extraKnownMarketplaces` entries name this tool too.
+# A file is read once, at its first position, however many of the names
+# reach it: run from $HOME, or from a checkout whose root is $HOME, the
+# project's .claude/settings.json is the user's.
 claude_hook_sources() {
   "$PY_BIN" - "$@" <<'PY'
 import json, os, sys
@@ -3193,7 +3196,11 @@ def ours(key):
 
 installed, projects, files = sys.argv[1], sys.argv[2], sys.argv[3:]
 here = {os.path.realpath(p) for p in projects.splitlines() if p}
+seen = set()
 for f in files:
+    if os.path.realpath(f) in seen:
+        continue
+    seen.add(os.path.realpath(f))
     if not os.path.isfile(f):
         continue
     try:

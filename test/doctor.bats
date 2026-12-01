@@ -506,3 +506,26 @@ handoff_on_path() {
   run tap doctor
   assert_contains "$output" "timer not running — the plugin starts it"
 }
+
+# Run from $HOME, the user settings are also the project settings of the
+# directory doctor runs in, and were listed twice.
+@test "doctor lists a save hook in the user settings once, run from HOME" {
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.claude/settings.json"
+  cd "$HOME"
+  run tap doctor
+  [ "$(printf '%s\n' "$output" | grep -c 'save hook installed')" -eq 1 ]
+}
+
+@test "doctor lists a save hook in the user settings once, run from a checkout rooted at HOME" {
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.claude/settings.json"
+  git -C "$HOME" init -q
+  mkdir -p "$HOME/sub"
+  cd "$HOME/sub"
+  run tap doctor
+  [ "$(printf '%s\n' "$output" | grep -c 'save hook installed')" -eq 1 ]
+  printf '{"hooks": \n' > "$HOME/.claude/settings.json"
+  run tap doctor
+  [ "$(printf '%s\n' "$output" | grep -c 'is not valid JSON')" -eq 1 ]
+}
