@@ -71,5 +71,25 @@ teardown() { cleanup; }
 
   isolate
 
-  [ "$(command -v bash)" = "$BATS_TEST_TMPDIR/chosen-bash/bash" ]
+  [ "$(readlink "$(command -v bash)")" = "$BATS_TEST_TMPDIR/chosen-bash/bash" ]
+}
+
+@test "isolate hides another copy of the tool installed beside tmux" {
+  # Homebrew's bin, or ~/.local/bin, can hold tmux and another copy of the
+  # tool side by side. This directory stands in for one.
+  beside="$BATS_TEST_TMPDIR/beside-tmux"
+  mkdir -p "$beside"
+  ln -s "$(type -P tmux)" "$beside/tmux"
+  printf '#!/bin/sh\necho another copy\n' > "$beside/tmux-agent-panes"
+  chmod +x "$beside/tmux-agent-panes"
+  PATH="$beside:$PATH"
+
+  isolate
+
+  [ -z "$(type -P tmux-agent-panes)" ]
+  run tap doctor
+  assert_contains "$output" "tmux-agent-panes is not on PATH"
+  # The tests still run the tmux that was found there.
+  [ "$(readlink "$(type -P tmux)")" = "$beside/tmux" ]
+  tmux -V
 }

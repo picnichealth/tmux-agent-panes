@@ -48,21 +48,22 @@ isolate() {
   export TMUX_AGENT_PANES_SOCKET="$SOCK"
   export SHELL=/bin/bash
   export TAP_TEST=1
-  # PATH is cut down to the stubs, the directories of the commands the suite
-  # runs, and the system directories. A developer's PATH can hold another copy
-  # of tmux-agent-panes, which doctor would report on. The directory of the
-  # first bash on PATH comes first, because CI picks the bash a run uses by
-  # putting it first, and the scripts find it through `#!/usr/bin/env bash`.
-  local cmd dir path="$REPO/test/stubs"
+  # PATH is cut down to the stubs, a directory of links to the commands the
+  # suite runs that can live outside the system directories, and the system
+  # directories. A developer's PATH can hold another copy of tmux-agent-panes,
+  # which doctor would report on. Each command is linked, rather than its
+  # directory added, because that copy can sit beside one of them, as in
+  # Homebrew's bin or ~/.local/bin. A link points at the first match on PATH,
+  # and the links come before the system directories, because CI picks the
+  # bash a run uses by putting it first, and the scripts find it through
+  # `#!/usr/bin/env bash`.
+  local cmd found tools="$BATS_TEST_TMPDIR/path-tools"
+  mkdir -p "$tools"
   for cmd in bash tmux python3 git timeout gtimeout script; do
-    dir="$(command -v "$cmd" 2>/dev/null)" || continue
-    case "$dir" in /*/*) dir="${dir%/*}" ;; *) continue ;; esac
-    case ":$path:" in *":$dir:"*) ;; *) path="$path:$dir" ;; esac
+    found="$(type -P "$cmd" 2>/dev/null)" || continue
+    case "$found" in /*) ln -s "$found" "$tools/$cmd" ;; esac
   done
-  for dir in /usr/bin /bin /usr/sbin /sbin; do
-    case ":$path:" in *":$dir:"*) ;; *) path="$path:$dir" ;; esac
-  done
-  export PATH="$path"
+  export PATH="$REPO/test/stubs:$tools:/usr/bin:/bin:/usr/sbin:/sbin"
   # doctor reads the settings of the directory it runs in and of its git
   # checkout, so a test doesn't run in the checkout bats was started from.
   mkdir -p "$BATS_TEST_TMPDIR/cwd"
