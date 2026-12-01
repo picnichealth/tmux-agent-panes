@@ -140,7 +140,7 @@ PY
   python3 - "$(registry)" "$b" <<'PY'
 import json, sys
 entries = json.load(open(sys.argv[1]))
-later = dict(entries[0], session_id=sys.argv[2], opened_at="9999-01-01T00:00:00+00:00")
+later = dict(entries[0], session_id=sys.argv[2], opened_at="9999-01-01T00:00:00.000000000Z")
 json.dump(entries + [later], open(sys.argv[1], "w"))
 PY
 

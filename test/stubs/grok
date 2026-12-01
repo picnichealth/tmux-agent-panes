@@ -13,6 +13,15 @@
 # and start time, so the entry stays valid. The real CLI removes its entry when
 # it exits. The stub leaves it, as a killed process does.
 #
+# Some of this is a guess, because no run of the real CLI showed it:
+# - The real CLI adds its entry once the folder is trusted. The stub adds it at
+#   once.
+# - What the real CLI writes in `pid_start` on macOS is not known. The stub
+#   writes what Claude Code's registry holds there, from test/stubs/procstart.
+#   tmux-agent-panes doesn't read `pid_start` on macOS.
+# - How the real CLI fails on `--resume` with an id whose files are gone. The
+#   stub exits 1. restore checks for the files first.
+#
 # Every launch is logged to ~/stub-launches.log as "<cwd> :: grok <arguments>".
 set -u
 [ "${TAP_TEST:-}" = 1 ] || { echo "test stub grok: run only by the test suite" >&2; exit 64; }
@@ -56,7 +65,8 @@ with open(os.path.join(os.path.dirname(path), "active_sessions.lock"), "w") as l
         entries = []
     entries.append({"session_id": sid, "pid": int(pid),
                     "pid_start": int(start) if start.isdigit() else start, "cwd": cwd,
-                    "opened_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+                    # Grok's form: UTC, to the nanosecond, with a Z.
+                    "opened_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"})
     with open(path + ".tmp", "w") as f:
         json.dump(entries, f)
     os.replace(path + ".tmp", path)
