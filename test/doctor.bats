@@ -944,3 +944,56 @@ PY
   run tap doctor
   [ "$(printf '%s\n' "$output" | grep -c 'is not valid JSON')" -eq 1 ]
 }
+
+# --- the commands doctor tells you to run -----------------------------------
+
+# A copy of the scripts in a directory whose name a shell would split, with
+# a space and a quote in it, as SPACED.
+spaced_copy() {
+  SPACED="$BATS_TEST_TMPDIR/a dir with spaces/it's here"
+  mkdir -p "$SPACED"
+  cp -R "$REPO/bin" "$SPACED/"
+}
+spaced_doctor() { "$TIMEOUT_BIN" 60 "$SPACED/bin/tmux-agent-panes" doctor; }
+
+# The command after $1 on its line of $output, read back as a shell reads it,
+# must be the copy's daemon with the argument $2.
+assert_hint_runs_daemon() {
+  local line words
+  line="$(printf '%s\n' "$output" | grep -m 1 -F -- "$1")"
+  words="$(bash -c 'eval "set -- $1"; printf "%s\n" "$@"' _ "${line#*"$1"}")"
+  [ "$words" = "$SPACED/bin/tmux-agent-panes-daemon"$'\n'"$2" ]
+}
+
+@test "doctor's hint for a timer in another container quotes the daemon's path" {
+  spaced_copy
+  start_standin_timer
+  run spaced_doctor
+  assert_contains "$output" "in ANOTHER container"
+  assert_hint_runs_daemon "replace it: " start
+}
+
+@test "doctor's hint for a timer whose script was deleted quotes the daemon's path" {
+  spaced_copy
+  old="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$old"
+  cp -R "$REPO/bin" "$old/"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
+  rm -rf "$old"
+  run spaced_doctor
+  assert_contains "$output" "which no longer exists"
+  assert_hint_runs_daemon "replace it: " restart
+}
+
+@test "doctor's hints for a timer that watches another server quote the daemon's path" {
+  spaced_copy
+  env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  # With TMUX_AGENT_PANES_SOCKET unset, and then set.
+  TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= run spaced_doctor
+  assert_contains "$output" "which has no panes"
+  assert_hint_runs_daemon "then run: " restart
+  TMUX="$(test_pane_tmux)" run spaced_doctor
+  assert_contains "$output" "not the one TMUX_AGENT_PANES_SOCKET names here"
+  assert_hint_runs_daemon "with the variable set, run: " restart
+}

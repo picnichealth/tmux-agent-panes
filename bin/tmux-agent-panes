@@ -3750,19 +3750,21 @@ cmd_doctor() {
   # Whether the timer can reach the tmux server it should: yes, no, or empty
   # when that wasn't checked, which --json reports as null.
   local timer_reachable=""
+  # The command the hints below tell you to run. An absolute path rather than
+  # a bare name: doctor runs from wherever you are standing, and the daemon
+  # need not be on PATH. It sits beside this script. Quoted as the shell reads
+  # it back, so a path with a space or a quote still pastes as one word.
+  local daemon_cmd
+  daemon_cmd="$(printf '%q' "$(dirname "$self")/tmux-agent-panes-daemon")"
   if [ -n "$daemon_pid" ] && [ -n "$ns_self" ] && [ -n "$ns_daemon" ] && [ "$ns_self" != "$ns_daemon" ]; then
     timer_reachable=no
     say_warn timer_other_container "timer running (pid $daemon_pid) in ANOTHER container — it cannot reach this container's tmux server, so nothing is being snapshotted on a timer"
-    # An absolute path rather than a bare name: doctor runs from wherever you
-    # are standing, and the daemon need not be on PATH. It sits beside this script.
-    local daemon_cmd; daemon_cmd="$(dirname "$self")/tmux-agent-panes-daemon"
     say_more "replace it: $daemon_cmd start"
   elif [ -n "$daemon_pid" ] && [ "${daemon_script#/}" != "$daemon_script" ] && [ ! -e "$daemon_script" ]; then
     say_warn timer_script_deleted "timer running (pid $daemon_pid) from ${daemon_script/#$HOME/$tilde}, which no longer exists — every save it starts fails"
-    say_more "replace it: $(dirname "$self")/tmux-agent-panes-daemon restart"
+    say_more "replace it: $daemon_cmd restart"
   elif timer_watches_another_server; then
     timer_reachable=no
-    local daemon_cmd; daemon_cmd="$(dirname "$self")/tmux-agent-panes-daemon"
     if [ -n "$TMUX_SOCKET" ] && [ "$timer_same_name" -eq 1 ]; then
       say_warn timer_other_server "timer running (pid $daemon_pid), but it watches $timer_label, not the one TMUX_AGENT_PANES_SOCKET names here ('$(printable "$TMUX_SOCKET")', at $(printable "$doctor_path")) — the two have the same name in different socket directories, set by TMUX_TMPDIR, and the timer doesn't snapshot this one"
       say_more "a running timer keeps the environment it started with; from a shell with the variable and TMUX_TMPDIR set as here, run: $daemon_cmd restart"
