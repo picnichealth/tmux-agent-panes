@@ -86,9 +86,11 @@ teardown() { cleanup; }
 
   isolate
 
-  [ -z "$(type -P tmux-agent-panes)" ]
+  # A copy in a system directory stays visible, so this checks only that the
+  # one beside tmux is hidden.
+  [ "$(type -P tmux-agent-panes)" != "$beside/tmux-agent-panes" ]
   run tap doctor
-  assert_contains "$output" "tmux-agent-panes is not on PATH"
+  refute_contains "$output" "$beside"
   # The tests still run the tmux that was found there.
   [ "$(readlink "$(type -P tmux)")" = "$beside/tmux" ]
   tmux -V
