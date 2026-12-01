@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tmux-agent-panes — snapshot & restore every Claude Code and Codex pane in tmux.
+# tmux-agent-panes — snapshot & restore every Claude Code, Codex and Grok pane in tmux.
 #
 #   tmux-agent-panes save                  snapshot the whole tmux state
 #   tmux-agent-panes restore [opts]        put it back — all of it, unless narrowed
@@ -151,7 +151,7 @@ VERSION="0.2.1"
 # The newest snapshot format this copy reads. save writes format 1 unless the
 # snapshot holds something a copy that reads only format 1 would bring back
 # wrong. cmd_save, where a snapshot is written, has the rules.
-SNAPSHOT_VERSION=2
+SNAPSHOT_VERSION=3
 
 SNAP_DIR="${TMUX_AGENT_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
 # Overridable so the resolution logic can be exercised against a fixture
@@ -1213,7 +1213,7 @@ GEN_GLOB='.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-
 #
 # To add a kind, add its entry and its functions, a stub and tests under
 # test/, and its internals to the list in README.md.
-AGENT_KINDS="claude:claude codex:codex"
+AGENT_KINDS="claude:claude codex:codex grok:grok"
 LAUNCH="" LAUNCH_NOTE=""
 
 # True when $1 is a kind in the table.
@@ -1240,6 +1240,33 @@ usable_session_id() {
   else
     echo "  warn: pane '$2' has a session id that is not a UUID — $3" >&2
   fi
+}
+
+# plan_launch for a kind that resumes a session by its id and has no other way
+# back to it: the resume line when the session's files are still there, and a
+# fresh agent otherwise. $1 is the pane's name as restore prints it and $2 the
+# saved id. $3 is the agent's name in the messages, $4 the command that starts
+# it, $5 the words between the command and the id, $6 what the agent calls a
+# session, $7 what it keeps one in, and $8 a function that is true when the
+# files of session $2 exist.
+plan_launch_by_id() {
+  local shown="$1" id="$2" name="$3" command="$4" resume="$5" session="$6" files="$7" exists="$8"
+  LAUNCH="" LAUNCH_NOTE=""
+  id="$(usable_session_id "$id" "$shown" "starting a fresh $name")"
+  if [ -n "$id" ] && ! "$exists" "$id"; then
+    echo "  warn: pane '$shown' has no $files for $session $id — starting a fresh $name" >&2
+    id=""
+  fi
+  if [ -n "$id" ] && ! claim_resume_id "$id"; then
+    echo "  warn: pane '$shown' holds $session $id, which another pane is resuming — starting a fresh $name" >&2
+    id=""
+  fi
+  if [ -n "$id" ]; then
+    LAUNCH="$command $resume $(printf '%q' "$id")"
+  else
+    LAUNCH="$command"
+  fi
+  return 0
 }
 
 # The Claude kind. The registry supplies the id, the name, the directory and
@@ -1389,27 +1416,191 @@ agent_codex_unresolved_note() {
   echo "has no recoverable codex session id — restore will open a fresh codex"
 }
 
+# `codex resume <id>` against a rollout that is no longer on this machine dies
+# at a shell prompt, and Codex has no name-based picker to fall back to, so an
+# id we cannot use means a fresh codex instead.
 agent_codex_plan_launch() {
-  local shown="$2" id="$3"
-  LAUNCH="" LAUNCH_NOTE=""
-  id="$(usable_session_id "$id" "$shown" "starting a fresh codex")"
-  # `codex resume <id>` against a rollout that is no longer on this machine
-  # dies at a shell prompt, and Codex has no name-based picker to fall back
-  # to, so an id we cannot use means a fresh codex instead.
-  if [ -n "$id" ] && ! codex_session_has_transcript "$id"; then
-    echo "  warn: pane '$shown' has no rollout for codex session $id — starting a fresh codex" >&2
-    id=""
-  fi
-  if [ -n "$id" ] && ! claim_resume_id "$id"; then
-    echo "  warn: pane '$shown' holds codex session $id, which another pane is resuming — starting a fresh codex" >&2
-    id=""
-  fi
-  if [ -n "$id" ]; then
-    LAUNCH="codex resume $(printf '%q' "$id")"
+  plan_launch_by_id "$2" "$3" codex codex resume "codex session" rollout codex_session_has_transcript
+}
+
+# The Grok kind, for the Grok Build CLI. Grok keeps a registry of its running
+# sessions in one file, <Grok home>/active_sessions.json: a list of entries
+# with `session_id`, `pid`, `pid_start`, `cwd` and `opened_at`. It writes the entry once the
+# folder is trusted and removes it when the process exits. A session's files
+# are in <Grok home>/sessions/<URL-encoded launch directory>/<session id>/.
+#
+# The Grok home is ~/.grok, or GROK_HOME when this tool's own environment has
+# it. A pane whose grok runs with another GROK_HOME is not found there.
+grok_home() { printf '%s\n' "${GROK_HOME:-$HOME/.grok}"; }
+
+# Print "<session id><US><directory>" for each registry entry of grok PID $1,
+# the one opened last first.
+#
+# One process can have more than one entry: `/new` starts another session in
+# the same process and leaves the earlier entry in place. The pane shows the
+# session opened last, by `opened_at`, so that one is the pane's session.
+# restore counts every one of them as running.
+#
+# An entry can outlive a process that was killed, and the pid can then go to
+# another process, so an entry counts only when it belongs to this process. On
+# Linux `pid_start` is field 22 of /proc/<pid>/stat, which proc_start_of reads,
+# and the two have to match. What Grok writes there on macOS is not known. On
+# macOS an entry is left out when its `opened_at` is earlier than the start of
+# the process, which `ps` reports: an earlier process left it. An entry with no
+# usable `opened_at` can't be checked that way, and counts as uncertain.
+#
+# The exit status says why nothing, or nothing certain, was printed: 1 when the
+# registry holds no entry of this process, 3 when the registry can't be used,
+# and 4 when the entries are uncertain: on macOS one of them has no usable
+# `opened_at`, or the process has more than one and their `opened_at` values
+# don't put them in order. With 4 it prints each entry's session id alone, so
+# restore can count them all as running while save records no id.
+grok_sessions_for_pid() {
+  local file start
+  file="$(grok_home)/active_sessions.json"
+  [ -f "$file" ] || return 1
+  start="$(proc_start_of "$1")"
+  [ -n "$start" ] || return 1
+  "$PY_BIN" - "$file" "$1" "$start" "$UNAME" "$UUID_RE" <<'PY'
+import datetime, json, re, sys
+path, pid, start, uname, uuid_re = sys.argv[1:6]
+try:
+    entries = json.load(open(path))
+except Exception:
+    sys.exit(3)
+if not isinstance(entries, list):
+    sys.exit(3)
+
+
+def opened(entry):
+    """An entry's opened_at in seconds since 1970, or None when it has no
+    timestamp of the form 2026-01-31T12:00:00.123456789Z."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)",
+                     entry.get("opened_at") if isinstance(entry.get("opened_at"), str) else "")
+    if not m:
+        return None
+    try:
+        whole = datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+    zone = m.group(3)
+    offset = 0 if zone == "Z" else (1 if zone[0] == "+" else -1) * (int(zone[1:3]) * 3600 + int(zone[4:6]) * 60)
+    return whole.replace(tzinfo=datetime.timezone.utc).timestamp() - offset + float(m.group(2) or 0)
+
+
+mine = [e for e in entries if isinstance(e, dict) and str(e.get("pid")) == pid
+        and re.fullmatch(uuid_re, str(e.get("session_id") or ""))]
+if uname == "Darwin":
+    # `ps -o lstart=` gives the start in local time, to the second.
+    try:
+        began = datetime.datetime.strptime(" ".join(start.split()), "%a %b %d %H:%M:%S %Y").astimezone().timestamp()
+    except ValueError:
+        sys.exit(3)
+    mine = [e for e in mine if opened(e) is None or opened(e) >= began - 2]
+    unchecked = any(opened(e) is None for e in mine)
+else:
+    mine = [e for e in mine if str(e.get("pid_start")) == " ".join(start.split())]
+    unchecked = False
+if not mine:
+    sys.exit(1)
+times = [opened(e) for e in mine]
+if unchecked or (len(mine) > 1 and (None in times or len(set(times)) < len(times))):
+    for e in mine:
+        print(e["session_id"])
+    sys.exit(4)
+for _, e in sorted(zip(times, mine), key=lambda pair: pair[0] or 0, reverse=True):
+    cwd = e.get("cwd") if isinstance(e.get("cwd"), str) else ""
+    print(e["session_id"] + "\x1f" + " ".join(cwd.split("\t")).replace("\x1f", " ").replace("\n", " "))
+PY
+}
+
+# The command that starts Grok. A GROK_HOME in this tool's own environment
+# decided which registry and session files were read, so the launch carries it:
+# a pane that restore builds starts in the tmux server's environment, which
+# need not have the variable.
+grok_command() {
+  if [ -n "${GROK_HOME:-}" ] && [ "${GROK_HOME%/}" != "${HOME%/}/.grok" ]; then
+    printf 'env GROK_HOME=%q grok' "$GROK_HOME"
   else
-    LAUNCH="codex"
+    printf 'grok'
   fi
-  return 0
+}
+
+# The directory that holds Grok session $1's files, or nothing.
+grok_session_dir() {
+  compgen -G "$(grok_home)/sessions/*/$1" 2>/dev/null | head -1 || true
+}
+
+# The id comes from the registry and from nowhere else. The id in a restored
+# pane's command line, `grok --resume <id>`, goes stale once the pane runs
+# `/new`, and a registry that can't be read is no reason to trust it. So a
+# pane with no usable entry is recorded with no id until its entry appears.
+# The name and the status stay empty, because the registry has neither.
+agent_grok_session_for_pid() {
+  local out us=$'\x1f' nl=$'\n'
+  out="$(grok_sessions_for_pid "$1")" || return 1
+  out="${out%%"$nl"*}"
+  [ -n "${out%%"$us"*}" ] || return 1
+  printf '%s\n' "${out%%"$us"*}$us$us${out#*"$us"}$us$us"
+}
+
+# Every session the registry lists for the process is running. With no entry,
+# the id in the command line counts: a stale one can only stop a resume, which
+# is the safe direction.
+agent_grok_live_sessions() {
+  local line found=0 us=$'\x1f'
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    printf '%s\n' "${line%%"$us"*}"
+    found=1
+  done < <(grok_sessions_for_pid "$1" || true)
+  [ "$found" -eq 1 ] || uuid_from_pid "$1"
+}
+
+# summary.json records the directory the session started in, under `info`.
+agent_grok_launch_cwd() {
+  local dir cwd
+  dir="$(grok_session_dir "$1")"
+  { [ -n "$dir" ] && [ -f "$dir/summary.json" ]; } || return 1
+  cwd="$("$PY_BIN" -c '
+import json, sys
+info = json.load(open(sys.argv[1])).get("info")
+cwd = info.get("cwd") if isinstance(info, dict) else None
+print(cwd if isinstance(cwd, str) else "")
+' "$dir/summary.json" 2>/dev/null)" || return 3
+  [ -n "$cwd" ] || return 2
+  printf '%s\n' "$cwd"
+}
+
+# Grok writes a session's files before the first prompt, so the files alone
+# don't show a prompt. summary.json counts the turns in `next_trace_turn`, and
+# the first answer adds an assistant line to chat_history.jsonl. Either one
+# shows that the session received a prompt.
+agent_grok_has_activity() {
+  local dir
+  dir="$(grok_session_dir "$1")"
+  [ -n "$dir" ] || return 1
+  "$PY_BIN" -c '
+import json, sys
+try:
+    turn = json.load(open(sys.argv[1])).get("next_trace_turn")
+except Exception:
+    turn = None
+sys.exit(0 if isinstance(turn, int) and not isinstance(turn, bool) and turn > 0 else 1)
+' "$dir/summary.json" 2>/dev/null && return 0
+  [ -f "$dir/chat_history.jsonl" ] && grep -m1 -q '"role": *"assistant"' "$dir/chat_history.jsonl"
+}
+
+agent_grok_unresolved_note() {
+  echo "has no recoverable grok session id — restore will open a fresh grok"
+}
+
+# True when the files of Grok session $1 exist. `grok --resume <id>` finds a
+# session by its files.
+grok_session_exists() { [ -n "$(grok_session_dir "$1")" ]; }
+
+agent_grok_plan_launch() {
+  plan_launch_by_id "$2" "$3" grok "$(grok_command)" --resume "grok session" "session files" grok_session_exists
 }
 
 # --- snapshot locking -----------------------------------------------------
@@ -1799,8 +1990,8 @@ cmd_save() {
   tmux_cmd list-panes -a >/dev/null 2>&1 ||
     die "no tmux server is running — nothing to snapshot"
 
-  # Every agent pane on the server, in one walk. Panes that run neither Claude
-  # nor Codex are skipped, and a window left with none is not recorded — the tool
+  # Every agent pane on the server, in one walk. Panes that run no agent in
+  # the table of kinds are skipped, and a window left with none is not recorded — the tool
   # maps agent sessions to panes, and a plain shell has nothing to resume.
   #
   # Captured before the loop rather than piped into it, so a walk that fails is
@@ -2011,6 +2202,10 @@ cmd_save() {
   #   the field and bring the pane back on the default config directory, which
   #   can be another account, so it has to refuse the snapshot. A snapshot with
   #   no such pane is still written as format 1, and every copy reads it.
+  # - The same goes for a pane of a kind that formats 1 and 2 don't have. A
+  #   copy that reads only those knows Claude and Codex, and can start any
+  #   other pane as Claude. So a snapshot with a pane of a later kind is
+  #   format 3.
   # - A snapshot with no "version" is version 1. Every snapshot written before
   #   the field existed has that format.
   # - restore and list refuse a snapshot newer than this copy reads, and say to
@@ -2063,9 +2258,14 @@ for line in open(rowsfile).read().split("\n"):
     win["panes"].append(pane)
 
 newest = int(os.environ["TAP_SNAPSHOT_VERSION"])
-needs_format_2 = any("config_dir" in p for ws in sessions.values()
-                     for w in ws.values() for p in w["panes"])
-state = {"version": min(newest, 2) if needs_format_2 else 1, "sessions": [
+saved_panes = [p for ws in sessions.values() for w in ws.values() for p in w["panes"]]
+if any(p["tool"] not in ("claude", "codex") for p in saved_panes):
+    version = 3
+elif any("config_dir" in p for p in saved_panes):
+    version = 2
+else:
+    version = 1
+state = {"version": min(newest, version), "sessions": [
     {"name": s, "windows": [w for _, w in sorted(ws.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)]}
     for s, ws in sorted(sessions.items())
 ]}
@@ -3092,6 +3292,24 @@ cmd_doctor() {
     fi
   fi
 
+  # Grok runs a SessionStart hook from a file in its hooks directory or from
+  # its config file. It also runs the hooks in Claude Code's settings files,
+  # unless that compatibility is turned off in its config, so a save hook
+  # found above can serve Grok too. Only asked about on a machine that has
+  # Grok at all.
+  local grok_dir grok_hook=""
+  grok_dir="$(grok_home)"
+  if [ -d "$grok_dir" ]; then
+    grok_hook="$(grep -l 'tmux-agent-panes' "$grok_dir"/hooks/*.json "$grok_dir/config.toml" 2>/dev/null | head -1 || true)"
+    if [ -n "$grok_hook" ]; then
+      say_ok "Grok save trigger installed in ${grok_hook/#$HOME/$tilde}"
+    elif [ "$hook_found" -eq 1 ]; then
+      say_info "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings unless its Claude compatibility is off"
+    else
+      say_warn "Grok SessionStart save trigger not installed (${grok_dir/#$HOME/$tilde}/hooks) — a grok pane is then snapshotted only by the timer"
+    fi
+  fi
+
   # The timer is what records a pane you CLOSE, so a stopped daemon is the first
   # thing to suspect when snapshots stop keeping up. Reported here because doctor
   # is what an engineer runs at that moment.
@@ -3250,7 +3468,7 @@ cmd_doctor() {
     # for every Claude that was running.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
-    local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
+    local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 unidentified_other="" rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
     local clpane clagent clpid cltool clrc rdir cdir
     # The default registry, then the registry of each listed config directory.
     # The guard on the array is for bash 3.2, as in cmd_list.
@@ -3303,7 +3521,21 @@ cmd_doctor() {
         live_in_tmux="${live_in_tmux}${cxinfo%%$'\x1f'*}	${name:-(unnamed)}"$'\n'
         continue
       fi
-      [ "$cxtool" = "codex" ] || continue
+      if [ "$cxtool" != "codex" ]; then
+        # A pane of any other kind counts once its session is known. A kind
+        # that can't say which session a pane holds returns a failure, and the
+        # pane is reported. A kind that knows the pane has no session yet
+        # prints an empty id and succeeds, and that is no fault.
+        clrc=0
+        cxinfo="$("agent_${cxtool}_session_for_pid" "$cxpid" "$cxtitle" "$cxpath" 2>/dev/null)" || clrc=$?
+        sid="${cxinfo%%$'\x1f'*}"
+        if [ -n "$sid" ]; then
+          live_in_tmux="${live_in_tmux}${sid}	${cxtool}"$'\n'
+        elif [ "$clrc" -ne 0 ]; then
+          unidentified_other="${unidentified_other}${cxtool}"$'\n'
+        fi
+        continue
+      fi
       cxinfo="$(codex_session_for_pid "$cxpid" "$cxtitle" "$cxpath" 2>/dev/null || true)"
       if [ -z "$cxinfo" ]; then
         unidentified_codex=$((unidentified_codex + 1))
@@ -3352,6 +3584,7 @@ cmd_doctor() {
     for ((cfg_i = 0; cfg_i < ${#EXTRA_DIRS[@]}; cfg_i++)); do listed+="${EXTRA_DIRS[$cfg_i]}"$'\n'; done
     TAP_LIVE_IN_TMUX="$live_in_tmux" TAP_LIVE_OUTSIDE="$live_outside" \
       TAP_UNIDENTIFIED_CODEX="$unidentified_codex" TAP_UNIDENTIFIED_ATTACH="$unidentified_attach" \
+      TAP_UNIDENTIFIED_OTHER="$unidentified_other" \
       TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_CONFIG_DIRS="$listed" \
       TAP_UNKNOWN_CONFIG="$unknown_config" \
       "$PY_BIN" - "$SNAP_DIR" <<'PY' || py_rc=$?
@@ -3448,11 +3681,13 @@ missing = {k: v for k, v in live.items() if k not in saved_ids}
 unidentified = int(os.environ.get('TAP_UNIDENTIFIED_CODEX', '0'))
 unidentified_attach = int(os.environ.get('TAP_UNIDENTIFIED_ATTACH', '0'))
 unknown_config = int(os.environ.get('TAP_UNKNOWN_CONFIG', '0'))
+# One line for each pane of another kind that has no session id: the kind.
+unidentified_other = [k for k in os.environ.get('TAP_UNIDENTIFIED_OTHER', '').split('\n') if k]
 
 if outside:
     print(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
           f"those on purpose, so a snapshot is not expected to hold them")
-if not live and not unidentified and not unidentified_attach and not unknown_config:
+if not live and not unidentified and not unidentified_attach and not unknown_config and not unidentified_other:
     print("  --    no live agent sessions in a tmux pane")
 elif live and not missing:
     print(f"  ok    all {len(live)} live session(s) appear in a snapshot")
@@ -3474,6 +3709,9 @@ if unknown_config:
     print("        no registry that save searches holds their entry: a claude that started a moment ago, "
           "a pane on a config directory that isn't listed, or a registry that moved")
 
+for kind in sorted(set(unidentified_other)):
+    print(f"  WARN  {unidentified_other.count(kind)} live {kind} pane(s) have no session id, "
+          f"so a restore would open a fresh one there")
 if unlisted:
     print(f"  WARN  {len(unlisted)} saved pane(s) are on a config directory that is no longer listed, so restore skips them:")
     for cfg in sorted(set(unlisted)):
@@ -3482,7 +3720,7 @@ if unlisted:
 # An unreadable snapshot counts too. It is printed as a WARN above, and without
 # this the run could report "no problems found" directly below that line.
 sys.exit(3 if (missing or unreadable or newer or unidentified or unidentified_attach
-               or unknown_config or unlisted) else 0)
+               or unknown_config or unidentified_other or unlisted) else 0)
 PY
     case "$py_rc" in
       0) ;;

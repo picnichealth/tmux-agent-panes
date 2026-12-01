@@ -1,6 +1,6 @@
 # tmux-agent-panes
 
-Snapshot every [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) and [Codex CLI](https://github.com/openai/codex) pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.
+Snapshot every [Claude Code](https://docs.claude.com/en/docs/claude-code/overview), [Codex CLI](https://github.com/openai/codex) and Grok Build pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.
 
 Rebuilding a window of agent panes by hand means splitting each pane, remembering which session belonged where, and finding that session in the `/resume` picker. `tmux-agent-panes` does that for you.
 
@@ -105,6 +105,12 @@ Codex reads hooks from `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), in t
 
 Codex runs hooks in its shared background server, not in your pane, so a hook sees the environment of the client that started that server. If that client was outside tmux, `$TMUX` is empty and the hook does nothing, and the timer records the session instead.
 
+### Save when a Grok session starts
+
+Grok Build reads hooks from each `.json` file in `~/.grok/hooks/` (or `$GROK_HOME/hooks/`), in the same shape, and runs them once you trust the folder. It also runs the hooks in Claude Code's `~/.claude/settings.json`, unless you turned that compatibility off in Grok's config. So with the hook from [the section above](#save-when-a-claude-code-session-starts-without-the-plugin) in place, Grok needs nothing more. With the plugin only, or with that compatibility off, put the same hook in `~/.grok/hooks/tmux-agent-panes.json`.
+
+Grok starts a new session inside the same process on `/new`, and runs the hook again then.
+
 ### Start the timer
 
 A session-start hook can't see a pane go away, so on its own it would leave a closed pane in the snapshot until another session started. `bin/tmux-agent-panes-daemon` re-saves the whole tmux state every 5 minutes. The Claude Code plugin starts it. Without the plugin, start it yourself:
@@ -172,7 +178,7 @@ Narrow a restore with `--session <name>` for one session, or `--at <timestamp>` 
 
 **A partly-live window gets its missing panes in a new window, not beside the survivors.** This rough edge is deliberate. Two situations look the same: a pane whose agent failed to launch, which you'd want back beside the others, and a pane you closed in the last few minutes before the snapshot caught up, which you don't want back at all. Nothing tells them apart, so a new window is the option that stays visible and is easy to undo either way.
 
-**How a pane is matched to a session.** `save` walks each pane's process tree, breadth first, to the shallowest process named exactly `claude` or `codex`, so a Claude pane that runs `codex exec` underneath still counts as Claude.
+**How a pane is matched to a session.** `save` walks each pane's process tree, breadth first, to the shallowest process with an agent's name, such as `claude`, `codex` or `grok`, so a Claude pane that runs `codex exec` underneath still counts as Claude.
 
 - For Claude, `save` reads that process's entry in `~/.claude/sessions/<pid>.json`, which holds the session id it is using now. That's why `/clear` doesn't confuse it.
 - A `/fork` runs as a background session under the Claude daemon, and its pane runs only `claude attach <job>`, a client with no registry entry of its own. `save` follows the job id to the background session's entry. `restore` attaches to a background session that is still running with `claude attach <job>`, and resumes one that is gone, as after a reboot, with `claude --resume <id>`. Two panes attached to the same background session are saved as that one session. Once it is gone, only the first pane resumes it, and the second opens the `/resume` picker, filtered to the session's name.
@@ -184,6 +190,7 @@ Narrow a restore with `--session <name>` for one session, or `--at <timestamp>` 
   - A `tui.terminal_title` setting that leaves the session's name out of the title stops the match.
   - With `codex --no-daemon`, the pane's own process runs the session and holds the rollout open, so `save` reads the id from there, and none of these limits apply.
 - The session id comes from the rollout's `session_meta` line, so a Codex session with sub-agents comes back as the parent session. `restore` runs `codex resume <uuid>`, or a bare `codex` when the rollout no longer exists.
+- Grok keeps a registry of its running sessions in `~/.grok/active_sessions.json`, with each session's process and start time. `save` reads the entry of the pane's `grok` process, and records no id for a pane with no entry yet. After `/new`, one process has an entry for each of its sessions: the one opened last is the pane's, and `restore` counts every one as running. When the entries can't be put in order, `save` records no id. `restore` runs `grok --resume <uuid>`, or a bare `grok` when the session's files no longer exist.
 
 **Which directory a pane comes back in.** The registry says where a session is now, and a session can move, for example into a git worktree with `EnterWorktree`. So `save` records where the session was launched, from the first entry of its transcript. Launch from a main checkout and enter a worktree per session, and the pane comes back in the checkout. Launch inside a worktree, and it comes back there. `save` also records the checkout each directory belongs to, so a pane whose directory has since been deleted opens in that checkout and says so.
 
@@ -191,7 +198,7 @@ One case the rule doesn't reach: a session cleared after it moved starts a fresh
 
 **Generations.** Every content change except a pane's status also writes a timestamped copy beside the snapshot. They are the undo for a `save` you didn't want: `list --all` prints each one, and `restore --at <timestamp>` rebuilds from one. The newest 30 are kept. The cap is a count rather than an age on purpose, because an age cutoff deletes old generations exactly when you have few, after time away from the machine.
 
-**Each snapshot records its format version.** A copy of `tmux-agent-panes` that finds a snapshot in a newer format than it reads won't `restore` or `list` it, and says to update. Its `save` still writes, and the generations keep what the newer copy saved. A snapshot that holds a pane on a listed config directory is written in format 2, because a copy that reads only format 1 would bring that pane back on the default config directory. A snapshot with no such pane is still written in format 1. From this version on, `restore` skips a pane saved as an agent it doesn't know, with a line that says so. Earlier copies start such a pane as Claude.
+**Each snapshot records its format version.** A copy of `tmux-agent-panes` that finds a snapshot in a newer format than it reads won't `restore` or `list` it, and says to update. Its `save` still writes, and the generations keep what the newer copy saved. A snapshot that holds a pane on a listed config directory is written in format 2, because a copy that reads only format 1 would bring that pane back on the default config directory. A snapshot that holds a pane of a later agent, such as Grok, is written in format 3, because a copy that reads only format 1 or 2 can start that pane as Claude. A snapshot with neither is still written in format 1. From this version on, `restore` skips a pane saved as an agent it doesn't know, with a line that says so. Earlier copies start such a pane as Claude.
 
 **A save just after a restart leaves the snapshot alone.** A save is skipped when every agent pane holds a fresh, empty session, or a session it can't identify yet, and a save that finds no agent panes at all is ignored. Those are what a reboot looks like before you have restored: a shell plugin or terminal profile starts tmux, and maybe an empty `claude`, and recording that would replace the snapshot you were about to restore from. The trade-off is that the snapshot never shrinks to empty. To clear it on purpose, delete `~/.claude/tmux-snapshots/state.json`. The generations beside it stay.
 
@@ -213,7 +220,7 @@ Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has n
 
 Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they record session ids, directories and conversation titles. They are machine-local on purpose: a session id only resolves against that machine's transcripts.
 
-The tool depends on Claude Code and Codex internals that are not a public contract: the `~/.claude/sessions/<pid>.json` registry, the `~/.claude/projects/*/<uuid>.jsonl` transcript layout, and the Codex rollout files, server and state database. A release of either can change them. `doctor` reporting that no live session appears in the snapshot, that a live Codex pane or a pane attached to a background session has no session id, or that a Claude pane's config directory can't be told, is what that breakage looks like from outside.
+The tool depends on Claude Code, Codex and Grok internals that are not a public contract: the `~/.claude/sessions/<pid>.json` registry, the `~/.claude/projects/*/<uuid>.jsonl` transcript layout, the Codex rollout files, server and state database, and Grok's `active_sessions.json` registry and session files. A release of any of them can change them. `doctor` reporting that no live session appears in the snapshot, that a live Codex or Grok pane or a pane attached to a background session has no session id, or that a Claude pane's config directory can't be told, is what that breakage looks like from outside.
 
 ## Testing
 
@@ -230,15 +237,17 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS twice: under H
 
 **Each test isolates itself, so the suite is safe to run on your own machine.** Before anything runs, a test unsets `TMUX`, points `HOME` and `TMUX_TMPDIR` at fresh directories, gives the tool its own tmux socket name, and unsets `BASH_ENV`, which could otherwise load a `claude` shell function into a pane. It also moves to a fresh directory, because `doctor` reads the Claude Code settings of the directory it runs in, and cuts `PATH` down to the stand-ins, the directories of the commands the suite runs, and the system directories, so another copy of the tool on your `PATH` isn't seen. It then refuses to continue unless a bare `tmux` command reaches no server, and unless `claude` and `codex` resolve to the test stand-ins. Every file the tool keeps is under `HOME`, so the snapshots, registry, transcripts, rollouts and timer a test uses are its own. The suite also records the sessions on the tmux server that a bare `tmux` command reaches from where you start it, which is the one `TMUX` names inside tmux and the default server outside it, and fails if they differ at the end. It doesn't check servers on other sockets.
 
-**No test runs the real Claude Code or Codex CLI.** `test/stubs/claude` and `test/stubs/codex` stand in for them. The `claude` stub registers itself in `~/.claude/sessions/<pid>.json`, or under `CLAUDE_CONFIG_DIR` when that is set, and then becomes a process named `claude`, as a resumed session does. The `codex` stub holds its session's rollout file open, or, as a client, nothing, with a test helper standing in for the server. Both log what they were asked to run, which is how the tests see what `restore` typed.
+**No test runs the real Claude Code, Codex or Grok CLI.** `test/stubs/claude`, `test/stubs/codex` and `test/stubs/grok` stand in for them. The `claude` stub registers itself in `~/.claude/sessions/<pid>.json`, or under `CLAUDE_CONFIG_DIR` when that is set, and then becomes a process named `claude`, as a resumed session does. The `codex` stub holds its session's rollout file open, or, as a client, nothing, with a test helper standing in for the server. The `grok` stub adds itself to `~/.grok/active_sessions.json` and keeps its session's files under `~/.grok/sessions/`. Each stub logs what it was asked to run, which is how the tests see what `restore` typed.
 
-**What the suite doesn't cover** is the real CLIs' behavior. The stubs encode what Claude Code and Codex do today, so a release that changes any of the following can break the tool while every test still passes:
+**What the suite doesn't cover** is the real CLIs' behavior. The stubs encode what each CLI does today, so a release that changes any of the following can break the tool while every test still passes:
 
 - the fields in Claude Code's session registry, and when it writes them
 - where transcripts and rollouts are written, and what their first lines contain
 - that Codex's server holds its open sessions' rollouts, records its process in `~/.codex/app-server-daemon/daemon.pid`, keeps the name shown in the pane title in the `threads` table, and records sub-agents in the `thread_spawn_edges` table
 - what Codex puts in a pane's title: `<name> | <project>`, with a spinner or `Action Required` in front of it, and a name over 48 characters cut short
-- that `claude --resume <id>`, `claude --resume <name>` and `codex resume <id>` bring back the conversation
+- that `claude --resume <id>`, `claude --resume <name>`, `codex resume <id>` and `grok --resume <id>` bring back the conversation
+- that Grok lists each running session in `~/.grok/active_sessions.json` with its `session_id`, `pid`, `pid_start` and `opened_at`, where `pid_start` on Linux is the start time in `/proc/<pid>/stat` and `opened_at` is a UTC timestamp, that `/new` adds an entry and keeps the earlier one, and that Grok removes an entry when its process exits
+- that Grok keeps a session's files in `~/.grok/sessions/<URL-encoded directory>/<id>/`, with the launch directory under `info` in `summary.json`, and that `next_trace_turn` there is above 0, or `chat_history.jsonl` beside it has a line with the `assistant` role, once the session received a prompt
 - that a `/fork` pane runs `claude attach <job>`, with the job on its command line, and that `claude attach <job>` reattaches to a background session that is still running
 - what Claude Code puts in front of a pane title: ✳, or a braille spinner frame while it works
 - what a fresh, never-prompted session leaves on disk
@@ -246,11 +255,11 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS twice: under H
 - that a config directory keeps its user settings in `<directory>/settings.json` and its plugin install record in `<directory>/plugins/installed_plugins.json`, which is where `doctor` looks for a listed directory's hook and plugin
 - for the plugin, Claude Code's install record in `~/.claude/plugins/installed_plugins.json`, how `enabledPlugins` in user, project and local settings combine, that an update moves the plugin to a new directory and deletes the old one later, that a marketplace's `url` source with a `ref` installs the plugin from that tag, that Claude Code runs the plugin's hook with `CLAUDE_PLUGIN_ROOT` and the pane's `TMUX` set, and that the processes the hook leaves in the background keep running after it exits
 
-`doctor` reporting that a live session appears in no snapshot, that a live Codex pane or a pane attached to a background session has no session id, or that a Claude pane's config directory can't be told, is the usual sign that one of these changed.
+`doctor` reporting that a live session appears in no snapshot, that a live Codex or Grok pane or a pane attached to a background session has no session id, or that a Claude pane's config directory can't be told, is the usual sign that one of these changed.
 
-**After you upgrade either CLI, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check. The check sets `TMUX_AGENT_PANES_NO_TIMER` in its server, so the Claude Code plugin's hook, if you installed it, saves to the check's snapshots and leaves your timer alone.
+**After you upgrade Claude Code or Codex, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check. The check sets `TMUX_AGENT_PANES_NO_TIMER` in its server, so the Claude Code plugin's hook, if you installed it, saves to the check's snapshots and leaves your timer alone. The check starts no other agent.
 
-Ten tests are Linux-only: nine because what they check reads `/proc`, and one because macOS's `ps` joins a command line's arguments with spaces.
+Eleven tests are Linux-only: ten because what they check reads `/proc`, and one because macOS's `ps` joins a command line's arguments with spaces.
 
 ## Maintenance
 

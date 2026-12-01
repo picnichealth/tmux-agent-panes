@@ -24,13 +24,13 @@ isolate() {
   # An exported prompt can set the pane title from every pane's shell, which
   # some tests read.
   unset PS1 PROMPT_COMMAND
-  unset -f claude codex 2>/dev/null || true
+  unset -f claude codex grok 2>/dev/null || true
   # Every one of the tool's own settings, matched by prefix, so neither a
   # developer's settings nor one added to the tool later changes what a test sees.
   local var
   for var in $(compgen -v | grep -E '^TMUX_AGENT_PANES_'); do unset "$var"; done
   # The plugin hook's root, and where doctor finds Claude Code's plugin record.
-  unset CODEX_HOME CLAUDE_CONFIG_DIR CLAUDE_PLUGIN_ROOT CLAUDE_CODE_PLUGIN_CACHE_DIR
+  unset CODEX_HOME GROK_HOME CLAUDE_CONFIG_DIR CLAUDE_PLUGIN_ROOT CLAUDE_CODE_PLUGIN_CACHE_DIR
   # The config directory the fixture helpers below write to, which a test sets
   # in front of a single call.
   unset CLAUDE_DIR
@@ -82,6 +82,7 @@ isolate() {
   # name it runs under to decide what to be, so a copy named claude exits.
   cp /bin/bash "$HOME/.stub/sleepers/claude"
   cp /bin/bash "$HOME/.stub/sleepers/codex"
+  cp /bin/bash "$HOME/.stub/sleepers/grok"
   printf '%s\n' 'i=0' 'while [ "$i" -lt "$1" ]; do sleep 1; i=$((i + 1)); done' \
     > "$HOME/.stub/sleep-for"
   mkdir -p "$HOME/.stub/sleepers/bash"
@@ -100,6 +101,9 @@ isolate() {
   fi
   if [ "$(type -t codex)" != file ] || [ "$(command -v codex)" != "$REPO/test/stubs/codex" ]; then
     echo "isolation failed: codex resolves to $(command -v codex)" >&2; return 1
+  fi
+  if [ "$(type -t grok)" != file ] || [ "$(command -v grok)" != "$REPO/test/stubs/grok" ]; then
+    echo "isolation failed: grok resolves to $(command -v grok)" >&2; return 1
   fi
 }
 
@@ -454,6 +458,54 @@ PY
 codex_client_pane() {
   tx new-window -d -t work -n "$1" -c "$HOME" "TAP_CODEX_CLIENT=1 codex ${3:-}"
   tx select-pane -t "work:$1" -T "$2"
+}
+
+# The files of a Grok session that started in directory $2. With "prompted" it
+# received a prompt, so the session counts as active.
+write_grok_session() {
+  python3 - "${GROK_HOME:-$HOME/.grok}" "$1" "$2" "${3:-prompted}" <<'PY'
+import json, os, sys, urllib.parse
+home, sid, cwd, prompted = sys.argv[1:5]
+d = os.path.join(home, "sessions", urllib.parse.quote(cwd, safe=""), sid)
+os.makedirs(d, exist_ok=True)
+turns = 1 if prompted == "prompted" else 0
+json.dump({"info": {"id": sid, "cwd": cwd}, "next_trace_turn": turns}, open(os.path.join(d, "summary.json"), "w"))
+with open(os.path.join(d, "chat_history.jsonl"), "w") as f:
+    f.write(json.dumps({"role": "system", "content": "stub"}) + "\n")
+    if turns:
+        f.write(json.dumps({"role": "assistant", "content": "ok"}) + "\n")
+PY
+}
+
+# The pid in the Grok registry entry of session $1, or nothing.
+grok_pid() {
+  python3 - "${GROK_HOME:-$HOME/.grok}/active_sessions.json" "$1" <<'PY'
+import json, sys
+try:
+    entries = json.load(open(sys.argv[1]))
+except Exception:
+    entries = []
+for e in entries:
+    if e.get("session_id") == sys.argv[2]:
+        print(e["pid"])
+PY
+}
+
+# True once the stub for a Grok session has registered and become `grok`.
+grok_running() {
+  local pid
+  for pid in $(grok_pid "$1"); do
+    [ "$(ps -p "$pid" -o comm= 2>/dev/null | sed 's|.*/||')" = grok ] && return 0
+  done
+  return 1
+}
+
+# Open a window running a resumed Grok session, and wait until it is up.
+# Usage: grok_window <window> <session id> [directory]
+grok_window() {
+  local window="$1" sid="$2" cwd="${3:-$HOME}"
+  tx new-window -d -t work -n "$window" -c "$cwd" "grok --resume $sid"
+  wait_until 10 grok_running "$sid"
 }
 
 daemon_log() { cat "$HOME/.local/state/tmux-agent-panes/daemon.log" 2>/dev/null; }
