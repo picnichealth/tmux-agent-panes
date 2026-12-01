@@ -249,15 +249,6 @@ json.dump({"sessions": [{"name": "big", "windows": [{"index": "0", "name": "big"
 PY2
 }
 
-# Run restore with a terminal for its output, which is when it attaches.
-restore_on_a_terminal() {
-  if [ "$(uname -s)" = Darwin ]; then
-    "$TIMEOUT_BIN" 30 script -q /dev/null "$TOOL" restore
-  else
-    "$TIMEOUT_BIN" 30 script -qec "$TOOL restore" /dev/null
-  fi
-}
-
 @test "a window is built at its saved size, even in a tiny detached session" {
   # At 5x3 without the saved size, only four of these eight panes fit.
   write_window_snapshot 8 "0000,178x47,0,0,1"
