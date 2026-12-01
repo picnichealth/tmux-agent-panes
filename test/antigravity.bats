@@ -218,6 +218,39 @@ prompted_claude_pane() {
   refute_contains "$(snapshot_panes)" "$a"
 }
 
+@test "a conversation with no workspace on record is saved in its pane's directory" {
+  a="$(new_uuid)"
+  mkdir -p "$HOME/now"
+  write_agy_conversation "$a" "$HOME" prompted "No workspace"
+  python3 - "$(agy_dir)/conversation_summaries.db" "$a" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("update conversation_summaries set workspace_uris = '[]' where conversation_id = ?", (sys.argv[2],))
+db.commit()
+PY
+  agy_window agy "$a" "$HOME/now"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "no cwd"
+  assert_contains "$output" "recording $HOME/now, which is where the session is now rather than where it was launched"
+  assert_contains "$(snapshot_panes)" "antigravity $a"
+  assert_contains "$(snapshot_panes)" "$HOME/now"
+}
+
+@test "a conversation whose summaries database can't be read is saved in its pane's directory" {
+  a="$(new_uuid)"
+  mkdir -p "$HOME/now"
+  write_agy_conversation "$a" "$HOME" prompted "Unreadable summaries"
+  echo "not a database" > "$(agy_dir)/conversation_summaries.db"
+  agy_window agy "$a" "$HOME/now"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "could not be read — recording $HOME/now"
+  assert_contains "$(snapshot_panes)" "antigravity $a"
+}
+
 @test "a conversation id that is not a UUID is never typed, and the pane starts a fresh agy" {
   save_agy_pane
   tx kill-server
