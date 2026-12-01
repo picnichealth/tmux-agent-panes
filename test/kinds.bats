@@ -102,6 +102,20 @@ PY
   refute_contains "$output" "attaching to"
 }
 
+@test "restore says when the rest of the snapshot is running and a pane's kind is unknown" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window known "$b"
+  write_snapshot_with_tool "unknown" "$a"
+  add_claude_pane "$b"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "already restored — 1 session(s) in the snapshot are running (1 pane(s) skipped for an agent this copy doesn't know)"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
 @test "a row whose tool is no kind never names a function, whatever the plan let through" {
   # restore_one_window builds the function's name, so it checks the tool
   # itself. A window with no pane left to start fails before any tmux call.
