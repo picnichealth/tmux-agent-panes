@@ -333,6 +333,10 @@ pid_in_tmux() {
 # a directory the tool already reads is not.
 EXTRA_DIRS=() EXTRA_CMDS=() EXTRA_CANON=()
 CONFIG_DIRS_NOTES=""
+# Set by live_agent_panes, the check for running sessions, so that
+# claude_session_for_pid also reads the registry of a directory that is
+# neither the default nor listed. save and doctor leave it empty.
+READ_UNLISTED_CONFIG_DIRS=""
 
 # $1 without the whitespace at either end.
 trim() {
@@ -432,7 +436,8 @@ in_claude_dir() {
 
 # The config directory a Claude process runs against, read from its
 # environment. Prints an empty line for the default directory, or a listed
-# directory as the list spells it. Returns 2 for any other directory, and 1
+# directory as the list spells it. Returns 2 for any other directory, and
+# prints it when it is an absolute path, without trailing slashes. Returns 1
 # when the environment can't be read.
 #
 # A directory that is neither the default nor listed is one way to keep a
@@ -472,6 +477,7 @@ claude_env_config_dir() {
             printf '%s\n' "${EXTRA_DIRS[$i]}"; return 0
           fi
         done
+        printf '%s\n' "$val"
         return 2
         ;;
     esac
@@ -619,6 +625,11 @@ session_info_for_pid() {
 #
 # Returns 1 when nothing describes the process, and 3 when it runs against a
 # config directory that is neither the default nor listed, which save skips.
+# With READ_UNLISTED_CONFIG_DIRS set, which only the check for running
+# sessions does, status 3 also prints the line from that directory's
+# registry, with an empty last field, when the environment names the
+# directory by an absolute path. A session there is running too, and restore
+# must not resume it a second time.
 # Returns 4, with the line still printed, when more than one directory holds
 # the entry. That happens when two of them share one sessions folder through a
 # symlink, and then nothing here says which one the pane runs under.
@@ -636,7 +647,13 @@ claude_session_for_pid() {
     printf '%s\n' "$info$us$dir"
     return 0
   fi
-  [ "$rc" -ne 2 ] || return 3
+  if [ "$rc" -eq 2 ]; then
+    if [ -n "$READ_UNLISTED_CONFIG_DIRS" ] && [ -n "$dir" ]; then
+      info="$(in_claude_dir "$dir" session_info_for_pid "$pid" || true)"
+      [ -z "$info" ] || printf '%s\n' "$info$us"
+    fi
+    return 3
+  fi
   info="$(session_info_for_pid "$pid" || true)"
   if [ -n "$info" ]; then hits=1; first="$info"; fi
   for ((i = 0; i < ${#EXTRA_DIRS[@]}; i++)); do
@@ -1903,6 +1920,9 @@ quote_resume_arg() {
 # recovery after a reboot: nothing is live, so nothing is skipped.
 live_agent_panes() {
   local pane_pid win pane_title pane_path agent cpid tool info sid
+  # A session on a config directory that save skips is running all the same,
+  # so its directory's registry is read too. See claude_session_for_pid.
+  local READ_UNLISTED_CONFIG_DIRS=1
   # The directory comes last, and the title carries an `x` in front, for the
   # reasons cmd_save's pane walk gives.
   while IFS=$'\t' read -r pane_pid win pane_title pane_path; do

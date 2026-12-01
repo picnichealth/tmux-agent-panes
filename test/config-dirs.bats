@@ -134,6 +134,34 @@ save_two_accounts() {
   [ ! -e "$(snapshot)" ]
 }
 
+@test "a session running on a config directory the list doesn't name is never resumed (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  list_config_dirs "$WORK"
+  write_transcript "$a" "$HOME"
+  mkdir -p "$(SNAPSHOT_DIR)"
+  python3 - "$(snapshot)" "$a" "$HOME" <<'PY'
+import json, sys
+path, a, home = sys.argv[1:4]
+json.dump({"version": 1, "sessions": [{"name": "work", "windows": [{
+    "index": "1", "name": "main", "layout": "",
+    "panes": [{"session_id": a, "name": "saved", "cwd": home, "title": "saved", "active": True}],
+}]}]}, open(path, "w"))
+PY
+  # A claude on a directory that isn't listed, which now runs session a, as it
+  # does after the /resume picker opened it: its registry entry names a, and
+  # its command line names another session.
+  CLAUDE_DIR="$SECOND" write_transcript "$b" "$HOME"
+  claude_window_on "$SECOND" other "$b"
+  CLAUDE_DIR="$SECOND" set_registry_field "$b" sessionId "$a"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "already restored — all 1 session(s) in the snapshot are running"
+  refute_contains "$(launches)" "$a"
+}
+
 @test "with no list, a snapshot holds no config directory" {
   b="$(new_uuid)"; write_transcript "$b" "$HOME"
   claude_window main "$b"
