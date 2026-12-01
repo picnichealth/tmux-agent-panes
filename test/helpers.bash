@@ -31,6 +31,9 @@ isolate() {
   for var in $(compgen -v | grep -E '^TMUX_AGENT_PANES_'); do unset "$var"; done
   # The plugin hook's root, and where doctor finds Claude Code's plugin record.
   unset CODEX_HOME CLAUDE_CONFIG_DIR CLAUDE_PLUGIN_ROOT CLAUDE_CODE_PLUGIN_CACHE_DIR
+  # The config directory the fixture helpers below write to, which a test sets
+  # in front of a single call.
+  unset CLAUDE_DIR
   export HOME="$BATS_TEST_TMPDIR/home"
   export XDG_CONFIG_HOME="$HOME/.config"
   # The timer's pidfile and log live under XDG_STATE_HOME, so it is set inside

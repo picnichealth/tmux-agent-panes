@@ -51,6 +51,17 @@ teardown() { cleanup; }
   [ -z "${STANDIN:-}" ]
 }
 
+@test "isolate clears a CLAUDE_DIR exported in the developer's shell" {
+  # The fixture helpers write transcripts and registry entries under
+  # CLAUDE_DIR when it is set, so one the developer exported would name a
+  # config directory of theirs.
+  export CLAUDE_DIR="$BATS_TEST_TMPDIR/developer-claude"
+
+  isolate
+
+  [ -z "${CLAUDE_DIR:-}" ]
+}
+
 @test "isolate keeps the bash that was first on PATH first" {
   # CI picks the bash a run uses by putting it first on PATH, so the scripts'
   # `#!/usr/bin/env bash` has to keep finding it.
