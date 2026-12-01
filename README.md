@@ -252,7 +252,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
  "opted_out": false,
  "tmux": {"server_running": true},
  "timer": {"running": true, "count": 1, "reachable": true, "pid": 4242, "script": "/home/me/src/tmux-agent-panes/bin/tmux-agent-panes-daemon", "socket": "/tmp/tmux-1000/default"},
- "hooks": {"claude": ["plugin"], "codex": false},
+ "hooks": {"claude": [], "codex": false},
  "snapshot": {"exists": true, "format": 1, "age_seconds": 95, "generations": 12, "sessions": 2, "windows": 5, "panes": 9},
  "live_sessions": {"total": 9, "missing_from_snapshot": 0},
  "locks": {"leftover": 1}}
@@ -260,7 +260,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 
 - **`schema`** is 1. It changes only when a field is renamed or removed, or changes meaning, so a reader can check it without parsing versions. **`version`** is the tool's version.
 - **`ok`** is true when `problems` is empty.
-- **`problems`** and **`warnings`** are lists of `{"code", "message"}`. A problem is what plain `doctor` prints as `WARN`, and makes the exit status non-zero. A warning is a state worth knowing about that isn't a problem. Codes are stable, so a monitor can match on them. Messages are for people, and can change.
+- **`problems`** and **`warnings`** are lists of `{"code", "message"}`. A problem is what plain `doctor` prints as `WARN`, and makes the exit status non-zero. The one exception is `snapshot_missing`: plain `doctor` prints it as `WARN`, but it has never counted toward the exit status, so `--json` reports it as a warning. A warning is a state worth knowing about that isn't a problem. Codes are stable, so a monitor can match on them. Messages are for people, and can change.
 - **`opted_out`** is true when `~/.claude/no-tmux-agent-panes` exists.
 - **`tmux.server_running`** is whether doctor reaches a tmux server: the one `TMUX_AGENT_PANES_SOCKET` names, else the one `TMUX` names, else the default one.
 - **`timer`:**

@@ -865,6 +865,18 @@ ROWS
   assert_warning legacy_snapshots
 }
 
+@test "doctor's hint for leftover per-window snapshots quotes their paths" {
+  # One leftover file, in a directory whose name has a space. Brace expansion
+  # leaves a single name in braces as it is, and the space would split the path.
+  dir="$BATS_TEST_TMPDIR/snap shots"
+  mkdir -p "$dir"
+  echo '{}' > "$dir/work_1.json"
+  TMUX_AGENT_PANES_DIR="$dir" run tap doctor
+  line="$(printf '%s\n' "$output" | grep -m 1 -F -- 'remove them with: ')"
+  words="$(bash -c 'eval "set -- $1"; printf "%s\n" "$@"' _ "${line#*remove them with: }")"
+  [ "$words" = "rm"$'\n'"$dir/work_1.json" ]
+}
+
 @test "doctor --json reports an unreadable snapshot as a problem" {
   mkdir -p "$(SNAPSHOT_DIR)"
   echo 'not json' > "$(snapshot)"
@@ -933,6 +945,18 @@ ROWS
   assert_problem leftover_locks
   [ "$(jget locks.leftover)" = 1 ]
   assert_contains "$(jmessage problems leftover_locks)" $'\nstate.lock (age '
+}
+
+@test "doctor --json still prints its JSON when the lock scan fails" {
+  # find fails when the snapshot directory vanishes or turns unreadable while
+  # doctor runs, and under set -e and pipefail a failed scan would end doctor
+  # before it printed anything. A stand-in find that fails stands in for that.
+  mkdir -p "$(SNAPSHOT_DIR)" "$HOME/findbin"
+  printf '#!/bin/sh\nexit 1\n' > "$HOME/findbin/find"
+  chmod +x "$HOME/findbin/find"
+  PATH="$HOME/findbin:$PATH" doctor_json
+  [ "$JSON_STATUS" -eq 0 ]
+  [ "$(jget locks.leftover)" = 0 ]
 }
 
 @test "doctor rejects an option it doesn't know" {

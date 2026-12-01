@@ -3948,7 +3948,7 @@ cmd_doctor() {
         TAP_UNKNOWN_CONFIG="$unknown_config" TAP_DOCTOR_JSON="$as_json" \
         TAP_SNAP_DIR_EXISTS="$snap_dir_exists" \
         "$PY_BIN" - "$SNAP_DIR" <<'PY'
-import glob, json, os, re, sys, time
+import glob, json, os, re, shlex, sys, time
 snap_dir = sys.argv[1]
 as_json = os.environ.get('TAP_DOCTOR_JSON') == '1'
 have_dir = os.environ.get('TAP_SNAP_DIR_EXISTS') == '1'
@@ -4036,7 +4036,9 @@ if legacy:
     names = ", ".join(os.path.basename(f)[:-5] for f in sorted(legacy))
     say(f"  --    {len(legacy)} leftover per-window snapshot(s) from the old format: {names}",
         'warning', 'legacy_snapshots',
-        [f"          restore ignores these; remove them with: rm {snap_dir}/{{{names.replace(', ', ',')}}}.json"])
+        # Each path quoted as a shell reads it back, so the command still
+        # pastes as one word per file when the directory has a space in it.
+        [f"          restore ignores these; remove them with: rm {' '.join(shlex.quote(f) for f in sorted(legacy))}"])
 # Printed as a WARN, but not a problem: plain doctor has never counted it
 # toward its exit status, and --json keeps that status.
 if have_dir and not primaries:
@@ -4163,7 +4165,10 @@ PY
     # whole of a running restore, and no save reclaims it.
     # There are none to find before the snapshot directory exists.
     if [ "$snap_dir_exists" -eq 1 ]; then
-      locks="$(find "$SNAP_DIR" -maxdepth 1 -name '*.lock' ! -name '*.restore.lock' -type d 2>/dev/null | wc -l)"
+      # A find that fails, as it does when the directory vanishes or turns
+      # unreadable while doctor runs, counts what it listed. Under set -e and
+      # pipefail it would otherwise end doctor before the report, or the JSON.
+      locks="$({ find "$SNAP_DIR" -maxdepth 1 -name '*.lock' ! -name '*.restore.lock' -type d 2>/dev/null || true; } | wc -l)"
       if [ "$locks" -eq 0 ]; then
         say_ok "no leftover lock directories"
       else
