@@ -202,6 +202,20 @@ PY
   refute_contains "$output" "attaching to"
 }
 
+@test "restore says when the rest of the snapshot is running and a pane's directory left the list" {
+  save_two_accounts
+  tx kill-window -t work:extra
+  rm "$(list_file)"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "skip: pane 'session-${A%%-*}' was saved on config directory $WORK"
+  assert_contains "$output" "already restored — 1 session(s) in the snapshot are running"
+  assert_contains "$output" "skipped for a config directory that is no longer listed"
+  [ ! -s "$HOME/stub-launches.log" ]
+}
+
 @test "restore fails when every pane it could start is on a directory that left the list" {
   a="$(new_uuid)"
   list_config_dirs "$WORK"
@@ -598,6 +612,16 @@ EOF
   run tap doctor
   assert_contains "$output" "WARN  ~/.config/tmux-agent-panes/claude-config-dirs: line 1 holds a control character — the line is ignored"
   refute_contains "$output" "is listed —"
+}
+
+@test "doctor notes a list line that names the default directory or repeats another" {
+  mkdir -p "$(SNAPSHOT_DIR)" "$WORK"
+  list_config_dirs "$WORK" "~/.claude" "$WORK/"
+
+  run tap doctor
+  assert_contains "$output" "--    ~/.config/tmux-agent-panes/claude-config-dirs: line 2 names the default config directory, which needs no line — the line is ignored"
+  assert_contains "$output" "--    ~/.config/tmux-agent-panes/claude-config-dirs: line 3 names a directory that an earlier line names — the line is ignored"
+  refute_contains "$output" "WARN  ~/.config/tmux-agent-panes/claude-config-dirs"
 }
 
 @test "doctor finds the plugin in a listed config directory's own install record" {
