@@ -24,7 +24,7 @@ isolate() {
   # An exported prompt can set the pane title from every pane's shell, which
   # some tests read.
   unset PS1 PROMPT_COMMAND
-  unset -f claude codex grok 2>/dev/null || true
+  unset -f claude codex grok agy 2>/dev/null || true
   # Every one of the tool's own settings, matched by prefix, so neither a
   # developer's settings nor one added to the tool later changes what a test sees.
   local var
@@ -83,6 +83,7 @@ isolate() {
   cp /bin/bash "$HOME/.stub/sleepers/claude"
   cp /bin/bash "$HOME/.stub/sleepers/codex"
   cp /bin/bash "$HOME/.stub/sleepers/grok"
+  cp /bin/bash "$HOME/.stub/sleepers/agy"
   printf '%s\n' 'i=0' 'while [ "$i" -lt "$1" ]; do sleep 1; i=$((i + 1)); done' \
     > "$HOME/.stub/sleep-for"
   mkdir -p "$HOME/.stub/sleepers/bash"
@@ -104,6 +105,9 @@ isolate() {
   fi
   if [ "$(type -t grok)" != file ] || [ "$(command -v grok)" != "$REPO/test/stubs/grok" ]; then
     echo "isolation failed: grok resolves to $(command -v grok)" >&2; return 1
+  fi
+  if [ "$(type -t agy)" != file ] || [ "$(command -v agy)" != "$REPO/test/stubs/agy" ]; then
+    echo "isolation failed: agy resolves to $(command -v agy)" >&2; return 1
   fi
 }
 
@@ -506,6 +510,36 @@ grok_window() {
   local window="$1" sid="$2" cwd="${3:-$HOME}"
   tx new-window -d -t work -n "$window" -c "$cwd" "grok --resume $sid"
   wait_until 10 grok_running "$sid"
+}
+
+# An Antigravity conversation that started in directory $2: its file, and its
+# row in the summaries database. With "prompted" it holds a message, so it
+# counts as active. $4 is its title, and $5 its parent's id, for a sub-agent's.
+write_agy_conversation() {
+  python3 - "$HOME/.gemini/antigravity-cli" "$1" "$2" "${3:-prompted}" "${4:-}" "${5:-}" <<'PY'
+import json, os, pathlib, sqlite3, sys
+home, cid, cwd, prompted, title, parent = sys.argv[1:7]
+os.makedirs(os.path.join(home, "conversations"), exist_ok=True)
+db = sqlite3.connect(os.path.join(home, "conversations", cid + ".db"))
+db.execute("create table if not exists steps (idx integer, step_type integer)")
+if prompted == "prompted":
+    db.execute("insert into steps values (0, 1)")
+db.commit()
+db = sqlite3.connect(os.path.join(home, "conversation_summaries.db"))
+db.execute("create table if not exists conversation_summaries (conversation_id text primary key, "
+           "title text, workspace_uris text, parent_conversation_id text)")
+db.execute("insert or replace into conversation_summaries values (?, ?, ?, ?)",
+           (cid, title, json.dumps([pathlib.Path(cwd).as_uri()]), parent))
+db.commit()
+PY
+}
+
+# Open a window running agy on a conversation, and wait until it is up.
+# Usage: agy_window <window> <conversation id> [directory]
+agy_window() {
+  local window="$1" cid="$2" cwd="${3:-$HOME}"
+  tx new-window -d -t work -n "$window" -c "$cwd" "agy --conversation $cid"
+  wait_until 10 pane_runs "work:$window" agy
 }
 
 daemon_log() { cat "$HOME/.local/state/tmux-agent-panes/daemon.log" 2>/dev/null; }

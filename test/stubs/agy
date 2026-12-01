@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# A stand-in for the Antigravity CLI, used only by the test suite. It never
+# talks to a model. It behaves like a session closely enough for
+# tmux-agent-panes to save and restore it:
+#
+#   agy                         a fresh agy, with no conversation yet
+#   agy --conversation <id>     opens conversation <id>, if its file exists
+#
+# Like the real CLI, it holds its conversation's lock file open,
+# ~/.gemini/antigravity-cli/presence/<id>.lock, and holds nothing before it
+# has a conversation. With STUB_AGY_ALSO set to another conversation's id, it
+# holds that lock too, as a process that runs a sub-agent does. It then
+# replaces itself with a process named `agy`, a copy of bash that runs
+# ~/.stub/sleep-for.
+#
+# Some of this is a guess, because no run of the real CLI showed it:
+# - How the real CLI fails on `--conversation` with an id whose file is gone.
+#   The stub exits 1. restore checks for the file first.
+# - How the real CLI opens and locks its lock file, and what it writes there.
+#   The stub holds an empty file on a plain descriptor. tmux-agent-panes reads
+#   only the paths a process holds open.
+#
+# Every launch is logged to ~/stub-launches.log as "<cwd> :: agy <arguments>".
+set -u
+[ "${TAP_TEST:-}" = 1 ] || { echo "test stub agy: run only by the test suite" >&2; exit 64; }
+
+printf '%s :: agy %s\n' "$PWD" "$*" >> "$HOME/stub-launches.log"
+home="$HOME/.gemini/antigravity-cli"
+
+if [ "$#" -eq 0 ]; then
+  exec "$HOME/.stub/sleepers/agy" "$HOME/.stub/sleep-for" 900
+elif [ "$1" = "--conversation" ] && [ "$#" -eq 2 ]; then
+  id="$2"
+  if [ ! -f "$home/conversations/$id.db" ]; then
+    echo "test stub agy: no conversation $id" >&2
+    exit 1
+  fi
+else
+  echo "test stub agy: unsupported arguments: $*" >&2
+  exit 2
+fi
+
+mkdir -p "$home/presence"
+: >> "$home/presence/$id.lock"
+exec 3<"$home/presence/$id.lock"
+if [ -n "${STUB_AGY_ALSO:-}" ]; then
+  : >> "$home/presence/$STUB_AGY_ALSO.lock"
+  exec 4<"$home/presence/$STUB_AGY_ALSO.lock"
+fi
+exec "$HOME/.stub/sleepers/agy" "$HOME/.stub/sleep-for" 900
