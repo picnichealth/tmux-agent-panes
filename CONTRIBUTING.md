@@ -14,6 +14,15 @@ Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT
 - **Keep Linux and macOS both working.** Code that reads `/proc` goes behind the existing shims, which have a branch for each platform.
 - **To try a change to the Claude Code plugin,** start Claude Code with `claude --plugin-dir .` from your clone. It loads the plugin from the clone for that session only, without installing it. Start it outside tmux, or with the opt-out marker `~/.claude/no-tmux-agent-panes` present: inside tmux, the clone's hook saves your own tmux server to your own snapshots, and replaces your running timer with one from the clone. `claude plugin validate --strict .` checks the manifests and `hooks/hooks.json`.
 
+## Adding an agent
+
+`bin/tmux-agent-panes` keeps how a pane's session is identified, and how its launch line is built, in one place: the section headed "agent kinds". `save`, `restore` and the check for running sessions ask a pane's kind through the functions there. To add an agent:
+
+- **Add the kind.** Add its `<kind>:<process name>` entry to `AGENT_KINDS`, and its `agent_<kind>_…` functions. The comment above the table says what each function answers.
+- **Teach `doctor` the kind.** `doctor` has its own checks for each CLI, such as whether its save hook is installed and whether each live session is in a snapshot.
+- **Add a stand-in and tests.** A stub under `test/stubs/` plays the CLI, as `test/stubs/claude` and `test/stubs/codex` do. Add the stub to the shellcheck command above and to `.github/workflows/shellcheck.yml`.
+- **List what the kind depends on.** A kind reads the CLI's own files, which are not a public contract. Add them to the list under [Testing](README.md#testing) in the README, so a release of the CLI that changes one is easy to trace.
+
 ## Releasing
 
 Releases are cut by maintainers, from `main`:

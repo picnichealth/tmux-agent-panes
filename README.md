@@ -191,7 +191,7 @@ One case the rule doesn't reach: a session cleared after it moved starts a fresh
 
 **Generations.** Every content change except a pane's status also writes a timestamped copy beside the snapshot. They are the undo for a `save` you didn't want: `list --all` prints each one, and `restore --at <timestamp>` rebuilds from one. The newest 30 are kept. The cap is a count rather than an age on purpose, because an age cutoff deletes old generations exactly when you have few, after time away from the machine.
 
-**Each snapshot records its format version.** A copy of `tmux-agent-panes` that finds a snapshot in a newer format than it reads won't `restore` or `list` it, and says to update. Its `save` still writes, and the generations keep what the newer copy saved. A snapshot that holds a pane on a listed config directory is written in format 2, because a copy that reads only format 1 would bring that pane back on the default config directory. A snapshot with no such pane is still written in format 1.
+**Each snapshot records its format version.** A copy of `tmux-agent-panes` that finds a snapshot in a newer format than it reads won't `restore` or `list` it, and says to update. Its `save` still writes, and the generations keep what the newer copy saved. A snapshot that holds a pane on a listed config directory is written in format 2, because a copy that reads only format 1 would bring that pane back on the default config directory. A snapshot with no such pane is still written in format 1. From this version on, `restore` skips a pane saved as an agent it doesn't know, with a line that says so. Earlier copies start such a pane as Claude.
 
 **A save just after a restart leaves the snapshot alone.** A save is skipped when every agent pane holds a fresh, empty session, or a session it can't identify yet, and a save that finds no agent panes at all is ignored. Those are what a reboot looks like before you have restored: a shell plugin or terminal profile starts tmux, and maybe an empty `claude`, and recording that would replace the snapshot you were about to restore from. The trade-off is that the snapshot never shrinks to empty. To clear it on purpose, delete `~/.claude/tmux-snapshots/state.json`. The generations beside it stay.
 
@@ -217,7 +217,7 @@ The tool depends on Claude Code and Codex internals that are not a public contra
 
 ## Testing
 
-The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, and `timeout` or `gtimeout`, which macOS gets from Homebrew's coreutils. Three tests also need `script`, and skip themselves without it.
+The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, and `timeout` or `gtimeout`, which macOS gets from Homebrew's coreutils. Four tests also need `script`, and skip themselves without it.
 
 ```bash
 bats test/                 # the whole suite
