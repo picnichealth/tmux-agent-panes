@@ -15,10 +15,15 @@ TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 # server, and a bare `tmux` command follows it whatever TMUX_TMPDIR says.
 isolate() {
   unset TMUX TMUX_PANE
+  # cleanup acts on both, so neither may come from the developer's shell.
+  unset STANDIN TAP_TMUX_TMPDIR
   # BASH_ENV names a file every non-interactive bash sources, and a pane's
   # `bash -c "claude …"` is one. A user's rc file there can define a `claude`
   # function that would run instead of the stub.
   unset BASH_ENV ENV
+  # An exported prompt can set the pane title from every pane's shell, which
+  # some tests read.
+  unset PS1 PROMPT_COMMAND
   unset -f claude codex 2>/dev/null || true
   # Every one of the tool's own settings, matched by prefix, so neither a
   # developer's settings nor one added to the tool later changes what a test sees.
@@ -33,12 +38,32 @@ isolate() {
   export XDG_STATE_HOME="$HOME/.local/state"
   # A short path of its own: a unix socket path is limited to about 100
   # characters, and BATS_TEST_TMPDIR on macOS is long.
-  TMUX_TMPDIR="$(mktemp -d /tmp/tapt.XXXXXX)"
+  TMUX_TMPDIR="$(mktemp -d /tmp/tapt.XXXXXX)" || return 1
   export TMUX_TMPDIR
+  # What cleanup removes, recorded only once the directory is this test's own.
+  TAP_TMUX_TMPDIR="$TMUX_TMPDIR"
   export TMUX_AGENT_PANES_SOCKET="$SOCK"
   export SHELL=/bin/bash
   export TAP_TEST=1
-  export PATH="$REPO/test/stubs:$PATH"
+  # PATH is cut down to the stubs, the directories of the commands the suite
+  # runs, and the system directories. A developer's PATH can hold another copy
+  # of tmux-agent-panes, which doctor would report on. The directory of the
+  # first bash on PATH comes first, because CI picks the bash a run uses by
+  # putting it first, and the scripts find it through `#!/usr/bin/env bash`.
+  local cmd dir path="$REPO/test/stubs"
+  for cmd in bash tmux python3 git timeout gtimeout script; do
+    dir="$(command -v "$cmd" 2>/dev/null)" || continue
+    case "$dir" in /*/*) dir="${dir%/*}" ;; *) continue ;; esac
+    case ":$path:" in *":$dir:"*) ;; *) path="$path:$dir" ;; esac
+  done
+  for dir in /usr/bin /bin /usr/sbin /sbin; do
+    case ":$path:" in *":$dir:"*) ;; *) path="$path:$dir" ;; esac
+  done
+  export PATH="$path"
+  # doctor reads the settings of the directory it runs in and of its git
+  # checkout, so a test doesn't run in the checkout bats was started from.
+  mkdir -p "$BATS_TEST_TMPDIR/cwd"
+  cd "$BATS_TEST_TMPDIR/cwd" || return 1
 
   mkdir -p "$HOME/.claude/sessions" "$HOME/.claude/projects/-fixture" "$HOME/.stub/sleepers"
   # Panes run a shell that reads no rc file, so nothing reorders PATH ahead of
@@ -105,11 +130,16 @@ kill_test_timers() {
   return 0
 }
 
+# Only after isolate made the directories its own. A fixture that fails before
+# isolate leaves the developer's HOME and TMUX_TMPDIR in place, and stopping
+# the timer or removing that directory would act on theirs.
 cleanup() {
-  [ -n "${TMUX_TMPDIR:-}" ] || return 0
+  [ -n "${TAP_TMUX_TMPDIR:-}" ] && [ "${TMUX_TMPDIR:-}" = "$TAP_TMUX_TMPDIR" ] || return 0
   "$DAEMON" stop >/dev/null 2>&1 || true
   kill_test_timers
   tmux -L "$SOCK" kill-server >/dev/null 2>&1 || true
+  # The second server some doctor tests start.
+  tmux -L tap-other kill-server >/dev/null 2>&1 || true
   pkill -f "$HOME/.stub/sleepers/" >/dev/null 2>&1 || true
   [ -z "${STANDIN:-}" ] || kill "$STANDIN" >/dev/null 2>&1 || true
   rm -rf "$TMUX_TMPDIR"
@@ -196,8 +226,9 @@ claude_split() {
 # Open window $1 running a process named claude that has no registry entry,
 # with the remaining arguments as its command line. That is how a session looks
 # to save before Claude Code writes its entry. The claude stub can't stand in,
-# because it replaces itself with sleep, which drops its arguments. A copy of
-# bash keeps them, on Linux and macOS alike.
+# because it replaces itself with a copy of bash that runs the sleep-for script,
+# which drops the arguments it was given. A copy of bash given these arguments
+# keeps them, on Linux and macOS alike.
 argv_claude_window() {
   local window="$1"; shift
   mkdir -p "$HOME/.stub/sleepers/argv"
@@ -224,9 +255,12 @@ PY
 }
 
 # Start session $1 as a background session under job $2, the way a /fork
-# runs: a process named claude with a registry entry of kind "bg". Sets BG_PID.
+# runs: a process named claude with a registry entry of kind "bg". With $3, the
+# process is named that instead. Sets BG_PID.
 start_bg_session() {
-  "$HOME/.stub/sleepers/claude" "$HOME/.stub/sleep-for" 900 >/dev/null 2>&1 3>&- &
+  BG_COMM="${3:-claude}"
+  [ -x "$HOME/.stub/sleepers/$BG_COMM" ] || cp /bin/bash "$HOME/.stub/sleepers/$BG_COMM"
+  "$HOME/.stub/sleepers/$BG_COMM" "$HOME/.stub/sleep-for" 900 >/dev/null 2>&1 3>&- &
   BG_PID=$!
   wait_until 10 bg_session_ready
   python3 - "$HOME/.claude/sessions/$BG_PID.json" "$BG_PID" "$1" "$2" \
@@ -238,7 +272,7 @@ json.dump({"pid": int(pid), "sessionId": sid, "name": "forked", "cwd": "",
            "startedAt": int(time.time() * 1000)}, open(path, "w"))
 PY
 }
-bg_session_ready() { [ "$(ps -o comm= -p "$BG_PID" | sed 's|.*/||')" = claude ]; }
+bg_session_ready() { [ "$(ps -o comm= -p "$BG_PID" | sed 's|.*/||')" = "$BG_COMM" ]; }
 
 # True once a `claude attach $1` client is running.
 attach_running() { pgrep -f "claude attach $1" >/dev/null 2>&1; }
@@ -390,19 +424,66 @@ codex_client_pane() {
 
 daemon_log() { cat "$HOME/.local/state/tmux-agent-panes/daemon.log" 2>/dev/null; }
 
-# Whether this machine lets an unprivileged user make a mount namespace.
-can_unshare() {
-  [ "$(uname)" = Linux ] && command -v unshare >/dev/null 2>&1 &&
-    unshare -r --mount --propagation unchanged true 2>/dev/null
-}
-
 # Start a stand-in for a timer running in another container: a process whose
-# arguments match the timer's, in a mount namespace of its own. Sets STANDIN.
+# arguments are a timer's, `bash <path>/tmux-agent-panes-daemon _run`. The
+# timer and doctor read mount namespaces under TMUX_AGENT_PANES_PROC_DIR, which
+# this exports, pointing at a directory where this process's namespace differs
+# from everyone else's. Sets STANDIN.
 start_standin_timer() {
-  mkdir -p "$HOME/.local/state/tmux-agent-panes"
-  unshare -r --mount --propagation unchanged \
-    bash -c 'exec -a "bash /elsewhere/tmux-agent-panes-daemon _run" sleep 600' &
+  mkdir -p "$HOME/.local/state/tmux-agent-panes" "$HOME/elsewhere"
+  printf 'while :; do sleep 1; done\n' > "$HOME/elsewhere/tmux-agent-panes-daemon"
+  bash "$HOME/elsewhere/tmux-agent-panes-daemon" _run >/dev/null 2>&1 3>&- &
   STANDIN=$!
   echo "$STANDIN" > "$HOME/.local/state/tmux-agent-panes/daemon.pid"
-  wait_until 5 bash -c "ps -p $STANDIN -o args= | grep -q 'tmux-agent-panes-daemon _run'"
+  mkdir -p "$HOME/proc/self/ns" "$HOME/proc/$STANDIN/ns"
+  ln -s "mnt:[4026531841]" "$HOME/proc/self/ns/mnt"
+  ln -s "mnt:[4026532999]" "$HOME/proc/$STANDIN/ns/mnt"
+  export TMUX_AGENT_PANES_PROC_DIR="$HOME/proc"
+}
+
+# Print a directory holding a link to every command on PATH except the ones
+# named, to put in PATH's place.
+path_without() {
+  local dir="$BATS_TEST_TMPDIR/path-without" d f name skip
+  mkdir -p "$dir"
+  local IFS=:
+  for d in $PATH; do
+    for f in "$d"/*; do
+      [ -x "$f" ] && [ ! -d "$f" ] || continue
+      name="${f##*/}"
+      [ ! -e "$dir/$name" ] || continue
+      for skip in "$@"; do [ "$name" != "$skip" ] || continue 2; done
+      ln -s "$f" "$dir/$name"
+    done
+  done
+  echo "$dir"
+}
+
+# The working directory of process $1, with symlinks resolved.
+cwd_of() {
+  if [ "$(uname)" = Darwin ]; then
+    lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'
+  else
+    readlink "/proc/$1/cwd"
+  fi
+}
+
+# A snapshot holding an escape sequence in every name and directory list
+# prints. save can no longer store one, but an older snapshot can hold it.
+write_snapshot_with_escapes() {
+  mkdir -p "$(SNAPSHOT_DIR)"
+  python3 - "$(snapshot)" "$HOME" "${1:-}" <<'PY'
+import json, sys
+path, home, sid = sys.argv[1:4]
+e = "\x1b]0;set-by-a-name\x07"
+panes = [{"session_id": sid or None, "name": "na" + e, "cwd": home + "/di" + e, "repo": "",
+          "title": "ti" + e, "active": True, "tool": "claude", "status": None}]
+json.dump({"version": 1, "sessions": [{"name": "se" + e, "windows": [
+    {"index": "1", "name": "wi" + e, "layout": "", "panes": panes}]}]}, open(path, "w"))
+PY
+}
+
+# A file's permission bits, in octal, such as 600.
+mode_of() {
+  if [ "$(uname)" = Darwin ]; then stat -f %Lp "$1"; else stat -c %a "$1"; fi
 }

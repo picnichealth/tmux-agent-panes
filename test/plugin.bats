@@ -274,3 +274,40 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   refute_contains "$output" "failed"
   [ -n "$output" ]
 }
+
+@test "hooks at once replace a timer from another copy once, not once each" {
+  old="$BATS_TEST_TMPDIR/old version"
+  copy_plugin "$old"
+  "$old/bin/tmux-agent-panes-daemon" start >/dev/null
+  for i in 1 2 3 4; do
+    ( TMUX="$TEST_TMUX" CLAUDE_PLUGIN_ROOT="$REPO" "$HOOK" 3>&- ) &
+  done
+  wait
+  wait_until 20 timer_runs_from "$REPO"
+  wait_until 40 no_hook_children
+  # The old copy's timer, and one from this copy.
+  [ "$(daemon_log | grep -c 'Daemon started')" -eq 2 ]
+  [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
+}
+
+@test "the timer the hook starts doesn't follow the pane's tmux server" {
+  # A timer started from a pane would otherwise send every bare tmux call to
+  # that pane's server, rather than the default one.
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_PANE=%0
+  wait_until 15 timer_runs_from "$REPO"
+  pid="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
+  env_of_timer="$(command_and_env "$pid")"
+  refute_contains "$env_of_timer" " TMUX="
+  refute_contains "$env_of_timer" " TMUX_PANE="
+}
+
+@test "the timer the hook starts watches the server TMUX_AGENT_PANES_SOCKET names" {
+  # The README tells someone whose tmux server runs on a named socket to set
+  # the variable in the environment Claude Code runs in, which the hook passes
+  # on to the timer.
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_AGENT_PANES_SOCKET=tap-named
+  wait_until 15 timer_runs_from "$REPO"
+  pid="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
+  wait_until 10 grep -qx "$pid" "$HOME/.local/state/tmux-agent-panes/daemon.server"
+  [ "$(sed -n 2p "$HOME/.local/state/tmux-agent-panes/daemon.server")" = tap-named ]
+}

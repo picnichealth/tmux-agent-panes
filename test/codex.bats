@@ -390,3 +390,50 @@ restored_client_that_moved_on() {
   run tap save
   assert_contains "$output" "has no recoverable codex session id"
 }
+
+@test "a Codex process holding two sessions' rollouts is saved with no id, and save warns" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  ra="$(write_rollout "$a" "$HOME")"; rb="$(write_rollout "$b" "$HOME")"
+  # The shared server has one of them open under the name in the pane's
+  # title, which the lookup by name would otherwise settle on.
+  write_thread "$a" "Shown name" "$HOME"
+  start_codex_server "$ra"
+  tx new-window -d -t work -n two -c "$HOME" \
+    "exec 3<\"$ra\" 4<\"$rb\"; exec \"$HOME/.stub/sleepers/codex\" \"$HOME/.stub/sleep-for\" 900"
+  wait_until 10 pane_runs work:two codex
+  tx select-pane -t work:two -T "Shown name | project"
+  # A prompted Claude session beside it, so the save writes a snapshot.
+  c="$(new_uuid)"; write_transcript "$c" "$HOME"
+  claude_window one "$c"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "has no recoverable codex session id"
+  assert_contains "$(snapshot_panes)" "codex None"
+  refute_contains "$(snapshot_panes)" "$a"
+  refute_contains "$(snapshot_panes)" "$b"
+}
+
+@test "restore doesn't resume either session of a live Codex process holding two" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  ra="$(write_rollout "$a" "$HOME")"; rb="$(write_rollout "$b" "$HOME")"
+  tx new-window -d -t work -n two -c "$HOME" \
+    "exec 3<\"$ra\" 4<\"$rb\"; exec \"$HOME/.stub/sleepers/codex\" \"$HOME/.stub/sleep-for\" 900"
+  wait_until 10 pane_runs work:two codex
+  # A snapshot from before the process held both, with each of them in a pane.
+  mkdir -p "$(SNAPSHOT_DIR)"
+  python3 - "$(snapshot)" "$a" "$b" "$HOME" <<'PY'
+import json, sys
+path, sa, sb, home = sys.argv[1:5]
+panes = [{"session_id": sid, "name": None, "cwd": home, "repo": "", "title": "t",
+          "active": True, "tool": "codex", "status": None} for sid in (sa, sb)]
+json.dump({"version": 1, "sessions": [{"name": "work", "windows": [
+    {"index": "7", "name": "older", "layout": "", "panes": panes}]}]}, open(path, "w"))
+PY
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  refute_contains "$(cat "$HOME/stub-launches.log")" "codex resume $a"
+  refute_contains "$(cat "$HOME/stub-launches.log")" "codex resume $b"
+}

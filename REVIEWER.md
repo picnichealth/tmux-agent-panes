@@ -17,6 +17,8 @@ Flag these:
 
 These are public, so don't flag them: the `picnichealth` GitHub organization and this repository's URLs, the copyright line in `LICENSE`, the contact in `CODE_OF_CONDUCT.md`, the Maintenance section of the README, and this repository's automated review comments, with their hidden markers and the labels the review adds.
 
+The maintainers have accepted these, so don't flag them either: the maintainer's own work address in the author field of commits GitHub created when merging, before 2026-11-18; and the "Ben/Claude:" prefix on disposition lines in this repository's review comments, with the question codes beside it.
+
 These are not private on their own, so don't flag them: generic file paths, such as a home directory or the layout of a checkout; the names of tools; and links to third-party services that only their owner can open, such as an agent-session link. A path, name, or link is still private when it shows something in the list above, such as an internal hostname, a private repository, or a work email.
 
 Commits that force-pushes replaced before this repository was published stay reachable on GitHub. The maintainers reviewed their contents and judged them not sensitive, so don't flag them.
@@ -25,7 +27,7 @@ When you report one of these, give the file and line and describe the kind of in
 
 ## Real tmux servers
 
-- The tool can be pointed at a test server, and a call that misses that setting reaches the developer's real server. Flag any tmux call in `bin/tmux-agent-panes` that doesn't go through `tmux_cmd`, and any function named `tmux`, which would shadow the override a caller set. Two calls are expected: the `exec` that attaches after a restore spells out `tmux_cmd`'s flags, because a function can't be `exec`'d, and the timer in `bin/tmux-agent-panes-daemon` selects the socket the same way in `tmux_server_visible`.
+- The tool can be pointed at a test server, and a call that misses that setting reaches the developer's real server. Flag any tmux call in `bin/tmux-agent-panes` that doesn't go through `tmux_cmd`, and any function named `tmux`, which would shadow the override a caller set. Three calls are expected: the `exec` that attaches after a restore spells out `tmux_cmd`'s flags, because a function can't be `exec`'d; the timer in `bin/tmux-agent-panes-daemon` selects the socket the same way in `tmux_server_visible`; and `doctor`'s `timer_watches_another_server` lists the panes of the server the timer recorded, read-only, and only while `TMUX_AGENT_PANES_SOCKET` is unset.
 - Flag a test or script that could reach a real tmux server, real snapshots, or a running timer. Tests isolate themselves first, and a check on real sessions runs on a tmux server and snapshot directory of its own. Two exceptions are expected:
   - `test/setup_suite.bash` lists the sessions on the server a bare `tmux` reaches, before and after the run, to catch a test that escaped its isolation. It only reads, and prints no session names.
   - In `test/manual-check`, the real Codex CLI runs its hooks in its shared server, outside the check's settings, so an installed Codex save hook can save the real tmux server to the real snapshots, as any Codex session does. The README says so.

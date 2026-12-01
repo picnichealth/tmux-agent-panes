@@ -168,11 +168,29 @@ PY
 @test "retention keeps the newest 30 generations" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window gen "$a"
+  written=()
   for i in $(seq 1 35); do
     tx select-pane -t work:gen -T "title-$i"
     tap save >/dev/null
+    # The generation this save wrote, which is the newest by its name.
+    written+=("$(ls "$(SNAPSHOT_DIR)" | grep '^state\.[0-9]\{8\}-[0-9]\{6\}\.json$' | sort | tail -1)")
   done
   [ "$(generation_count)" -eq 30 ]
+  for i in 0 1 2 3 4; do [ ! -e "$(SNAPSHOT_DIR)/${written[$i]}" ]; done
+  for ((i = 5; i < 35; i++)); do [ -e "$(SNAPSHOT_DIR)/${written[$i]}" ]; done
+}
+
+@test "the snapshot, its generations and the timer's log are readable only by their owner" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window private "$a"
+  tap save >/dev/null
+  generation="$(ls "$(SNAPSHOT_DIR)" | grep '^state\.[0-9]\{8\}-[0-9]\{6\}\.json$' | head -1)"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 test -s "$HOME/.local/state/tmux-agent-panes/daemon.log"
+
+  [ "$(mode_of "$(snapshot)")" = 600 ]
+  [ "$(mode_of "$(SNAPSHOT_DIR)/$generation")" = 600 ]
+  [ "$(mode_of "$HOME/.local/state/tmux-agent-panes/daemon.log")" = 600 ]
 }
 
 @test "a save whose only change is a pane's status writes no generation" {
@@ -212,4 +230,198 @@ PY
 
   run tap save
   assert_contains "$output" "skip: the only claude pane(s) run against a private CLAUDE_CONFIG_DIR"
+}
+
+@test "list shows control characters in names and directories as escapes" {
+  write_snapshot_with_escapes
+  run tap list
+  [ "$status" -eq 0 ]
+  refute_contains "$output" $'\033'
+  assert_contains "$output" 'se\x1b]0;set-by-a-name\x07'
+  assert_contains "$output" 'wi\x1b]0;set-by-a-name\x07'
+  assert_contains "$output" 'na\x1b]0;set-by-a-name\x07'
+  assert_contains "$output" 'di\x1b]0;set-by-a-name\x07'
+}
+
+@test "save's warnings show control characters in a name as escapes" {
+  a="$(new_uuid)"
+  # No cwd in the transcript, so save warns, naming the session.
+  write_transcript "$a" ""
+  claude_window escaped "$a"
+  set_registry_field "$a" name $'na\033]0;set-by-a-name\007'
+  run tap save
+  assert_contains "$output" "has a transcript with no cwd"
+  refute_contains "$output" $'\033'
+}
+
+@test "a tab in a pane's directory or its window's name doesn't move values into other saved fields" {
+  a="$(new_uuid)"
+  d="$HOME/t"$'\t'"X"$'\t'"Y"$'\t'"codex"
+  mkdir -p "$d"
+  write_transcript "$a" "$d"
+  # tmux prints a window name given with -n with its tabs, as it does a
+  # directory. tmux 3.8 refuses such a name, so there only the directory is
+  # checked.
+  wname="ta b bed"
+  pane="$(tx new-window -d -P -F '#{pane_id}' -t work -n "ta"$'\t'"b"$'\t'"bed" -c "$d" "claude --resume $a" 2>/dev/null)" ||
+    { wname="tabbed"; pane="$(tx new-window -d -P -F '#{pane_id}' -t work -n tabbed -c "$d" "claude --resume $a")"; }
+  wait_until 10 claude_running "$a"
+  title="$(tx display-message -p -t "$pane" '#{pane_title}')"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" "$a" "$HOME/t X Y codex" "$title" "$wname" <<'PY'
+import json, sys
+path, sid, cwd, title, wname = sys.argv[1:6]
+windows = [w for s in json.load(open(path))["sessions"] for w in s["windows"]]
+assert [w["name"] for w in windows] == [wname], windows
+panes = [p for w in windows for p in w["panes"]]
+assert len(panes) == 1, panes
+p = panes[0]
+assert (p["session_id"], p["tool"], p["active"], p["status"]) == (sid, "claude", True, "idle"), p
+assert p["cwd"] == cwd, p
+assert p["title"] == title, p
+PY
+}
+
+@test "a line or record separator in a session name stays inside its own pane" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  claude_window two "$b"
+  # A record separator followed by the other session's id, a Unicode line
+  # separator, a carriage return and a tab.
+  set_registry_field "$b" name "nice"$'\x1e'"$a"$'\xe2\x80\xa8'"tail"$'\r'"cr"$'\t'"tab"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" "$a" "$b" "$HOME" <<'PY'
+import json, sys
+path, a, b, home = sys.argv[1:5]
+d = json.load(open(path))
+assert [s["name"] for s in d["sessions"]] == ["work"], d
+panes = {p["session_id"]: p for s in d["sessions"] for w in s["windows"] for p in w["panes"]}
+assert set(panes) == {a, b}, panes
+assert panes[b]["name"] == f"nice {a} tail cr tab", panes[b]
+assert panes[b]["cwd"] == home, panes[b]
+PY
+
+  tx kill-window -t work:two
+  : > "$HOME/stub-launches.log"
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(cat "$HOME/stub-launches.log")" "--resume $b"
+  refute_contains "$(cat "$HOME/stub-launches.log")" "--resume $a"
+}
+
+@test "a CLAUDE_CONFIG_DIR that names the default directory another way is not private (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  ln -s "$HOME/.claude" "$HOME/claude-link"
+  tx new-window -d -t work -n linked "CLAUDE_CONFIG_DIR=$HOME/claude-link claude --resume $a"
+  tx new-window -d -t work -n doubled "CLAUDE_CONFIG_DIR=$HOME//.claude claude --resume $b"
+  wait_until 10 claude_running "$a"
+  wait_until 10 claude_running "$b"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "saved 2 pane(s)"
+}
+
+@test "a save runs once a restore has settled for its whole minutes, not a minute later" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window settled "$a"
+  mkdir -p "$(SNAPSHOT_DIR)"
+  # A restore that started 70 seconds ago, with a one-minute settle time.
+  : > "$(SNAPSHOT_DIR)/.state.restoring"
+  python3 -c 'import os, sys, time; t = time.time() - 70; os.utime(sys.argv[1], (t, t))' \
+    "$(SNAPSHOT_DIR)/.state.restoring"
+
+  # find's -mmin rounds an age to whole minutes, up on macOS and down in some
+  # Linux builds, such as bfs, which reads 70 seconds as one minute, not more.
+  # The settle time doesn't depend on find, so a find that matches nothing
+  # changes nothing.
+  mkdir -p "$HOME/rounding-find"
+  printf '#!/bin/sh\nexit 0\n' > "$HOME/rounding-find/find"
+  chmod +x "$HOME/rounding-find/find"
+
+  PATH="$HOME/rounding-find:$PATH" TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES=1 run tap save
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "still settling"
+  assert_contains "$output" "saved 1 pane(s)"
+}
+
+@test "save refuses a settle time that isn't a whole number of minutes" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window settled "$a"
+  mkdir -p "$(SNAPSHOT_DIR)"
+  : > "$(SNAPSHOT_DIR)/.state.restoring"
+  touch -t 202001010000 "$(SNAPSHOT_DIR)/.state.restoring"
+
+  TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES=2m run tap save
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES must be a whole number of minutes"
+}
+
+@test "list --all shows a generation it can't read as unreadable, and lists the rest" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window listed "$a"
+  tap save >/dev/null
+  printf '{"version": 1, "sess' > "$(SNAPSHOT_DIR)/state.20200101-000000.json"
+
+  run tap list --all
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "generation 20200101-000000  ·  unreadable"
+  assert_contains "$output" "${a:0:8}"
+}
+
+@test "an empty pane title doesn't move the pane's directory into its title" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  # No registry entry, so the pane's own directory is what save records.
+  argv_claude_window two
+  tx select-pane -t work:two -T ''
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" "$HOME" <<'PY'
+import json, os, sys
+path, home = sys.argv[1:3]
+panes = [p for s in json.load(open(path))["sessions"] for w in s["windows"] for p in w["panes"]
+         if not p["session_id"]]
+assert len(panes) == 1, panes
+# Compared with symlinks resolved, because macOS's temporary directory is
+# under a symlink.
+assert os.path.realpath(panes[0]["cwd"]) == os.path.realpath(home), panes[0]
+assert panes[0]["title"] == "", panes[0]
+PY
+}
+
+@test "a relative CLAUDE_CONFIG_DIR stays private, whatever directory save runs in (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  mkdir -p "$HOME/project/.claude"
+  tx new-window -d -t work -n relative -c "$HOME/project" "CLAUDE_CONFIG_DIR=.claude claude --resume $a"
+  wait_until 10 claude_running "$a"
+
+  # The timer runs save from HOME, where .claude names the default directory.
+  cd "$HOME"
+  run tap save
+  assert_contains "$output" "skip: the only claude pane(s) run against a private CLAUDE_CONFIG_DIR"
+}
+
+@test "a Unicode line separator in a session's name keeps its window's layout and name" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  tx new-session -d -s "lin"$'\xe2\x80\xa8'"sep" -n named -c "$HOME" "claude --resume $a"
+  wait_until 10 claude_running "$a"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" <<'PY'
+import json, sys
+windows = [w for s in json.load(open(sys.argv[1]))["sessions"] for w in s["windows"]]
+assert len(windows) == 1, windows
+assert windows[0]["name"] == "named" and windows[0]["layout"], windows[0]
+PY
 }

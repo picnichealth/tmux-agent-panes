@@ -14,6 +14,7 @@ tmux-agent-panes doctor              # check that snapshotting is working
 ## Requirements
 
 - bash (3.2 or later, so the macOS system bash works), tmux, and `python3` on `PATH`
+- `ps` and `pgrep`, which most systems have, and which a minimal Linux container gets from procps. Without `pgrep`, `save` finds no agent in a pane and saves nothing, and `doctor` warns.
 - Linux or macOS
 - For the timer: `timeout` (GNU coreutils) or `gtimeout`
 
@@ -114,6 +115,8 @@ tmux-agent-panes-daemon start      # also: stop, status, restart
 
 Start it from wherever your machine runs things at login, such as a shell profile. With the plugin installed too, the next session start replaces a timer started from your clone with one that runs from the plugin. One instance runs at a time, guarded by a pidfile at `~/.local/state/tmux-agent-panes/daemon.pid`, or under `$XDG_STATE_HOME` when that is set, and it logs to `daemon.log` beside it. Set `TMUX_AGENT_PANES_SYNC_INTERVAL` to change the interval, in whole seconds.
 
+**If your tmux server runs on a named socket** (`tmux -L <name>`), set `TMUX_AGENT_PANES_SOCKET` to that name. Without it, a timer the plugin's hook starts watches the default tmux server: the hook doesn't pass the pane's `TMUX` on, because the timer outlives that pane. A timer you start by hand inside a pane, with the variable unset, watches that pane's server. The variable takes a socket name, as `tmux -L` does, not a path. Export it in your shell profile, or wherever else you set the environment you start Claude Code from. The plugin's hook passes its environment on to the timer it starts, except `TMUX` and `TMUX_PANE`, so a timer started by a session's hook inherits the variable from the shell that started Claude Code. A running timer keeps the environment it started with, and the hook leaves alone a timer that runs from the same copy of the plugin. So after you set the variable, run `tmux-agent-panes-daemon restart` once from a shell that has it. Every `tmux-agent-panes` command reads the variable, not only the timer, so set it only when your agent panes all run in that one server: a save from a pane on another server would save the named server instead. `doctor`, run in a tmux pane, warns when the timer watches another server than the one `TMUX_AGENT_PANES_SOCKET` names in your shell, or, with the variable unset, when the timer's server has no panes while the pane's server has some. It prints the full path of the `tmux-agent-panes-daemon` to restart, which the plugin doesn't put on your `PATH`.
+
 **The timer has to run in the same container as the tmux server.** It reaches tmux through a socket under `/tmp`. A Kubernetes pod gives each container its own `/tmp` while sharing the home volume and the PID namespace, so a daemon started in a sidecar looks alive to `ps` but can never see the server. `start` replaces a daemon it finds in another container, and `status` and `doctor` report the mismatch.
 
 It's a timer rather than a tmux `window-layout-changed` hook, although a hook would fire the moment a pane closes. A save per layout change is triggered by the thing it reacts to, so a burst of window activity would start an unbounded number of concurrent saves, enough to exhaust a container's memory. A timer is one process, at a rate that doesn't depend on what tmux is doing. The cost is that a closed pane is recorded within one interval rather than within seconds.
@@ -186,7 +189,7 @@ The tool depends on Claude Code and Codex internals that are not a public contra
 
 ## Testing
 
-The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later.
+The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, and `timeout` or `gtimeout`, which macOS gets from Homebrew's coreutils. Two tests also need `script`, and skip themselves without it.
 
 ```bash
 bats test/                 # the whole suite
@@ -195,9 +198,9 @@ test/run-in-docker         # the same, inside an Ubuntu 24.04 container
 UBUNTU_VERSION=26.04 test/run-in-docker   # inside Ubuntu 26.04
 ```
 
-The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time under the system bash 3.2. Ubuntu 26.04 is worth a run of its own when a change touches a lock or a stand-in, because its coreutils are the Rust rewrite: its `mkdir` can report success to two copies racing to create one directory, and a copy of `sleep` or `tail` under another name doesn't run.
+The suite runs in GitHub Actions on Linux and macOS, and on macOS twice: under Homebrew's bash 5, and under the system bash 3.2. Ubuntu 26.04 is worth a run of its own when a change touches a lock or a stand-in, because its coreutils are the Rust rewrite: its `mkdir` can report success to two copies racing to create one directory, and a copy of `sleep` or `tail` under another name doesn't run.
 
-**Each test isolates itself, so the suite is safe to run on your own machine.** Before anything runs, a test unsets `TMUX`, points `HOME` and `TMUX_TMPDIR` at fresh directories, gives the tool its own tmux socket name, and unsets `BASH_ENV`, which could otherwise load a `claude` shell function into a pane. It then refuses to continue unless a bare `tmux` command reaches no server, and unless `claude` and `codex` resolve to the test stand-ins. Every file the tool keeps is under `HOME`, so the snapshots, registry, transcripts, rollouts and timer a test uses are its own. The suite also records the sessions on the tmux server that a bare `tmux` command reaches from where you start it, which is the one `TMUX` names inside tmux and the default server outside it, and fails if they differ at the end. It doesn't check servers on other sockets.
+**Each test isolates itself, so the suite is safe to run on your own machine.** Before anything runs, a test unsets `TMUX`, points `HOME` and `TMUX_TMPDIR` at fresh directories, gives the tool its own tmux socket name, and unsets `BASH_ENV`, which could otherwise load a `claude` shell function into a pane. It also moves to a fresh directory, because `doctor` reads the Claude Code settings of the directory it runs in, and cuts `PATH` down to the stand-ins, the directories of the commands the suite runs, and the system directories, so another copy of the tool on your `PATH` isn't seen. It then refuses to continue unless a bare `tmux` command reaches no server, and unless `claude` and `codex` resolve to the test stand-ins. Every file the tool keeps is under `HOME`, so the snapshots, registry, transcripts, rollouts and timer a test uses are its own. The suite also records the sessions on the tmux server that a bare `tmux` command reaches from where you start it, which is the one `TMUX` names inside tmux and the default server outside it, and fails if they differ at the end. It doesn't check servers on other sockets.
 
 **No test runs the real Claude Code or Codex CLI.** `test/stubs/claude` and `test/stubs/codex` stand in for them. The `claude` stub registers itself in `~/.claude/sessions/<pid>.json` and then becomes a process named `claude`, as a resumed session does. The `codex` stub holds its session's rollout file open, or, as a client, nothing, with a test helper standing in for the server. Both log what they were asked to run, which is how the tests see what `restore` typed.
 
@@ -217,7 +220,7 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS a second time 
 
 **After you upgrade either CLI, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check. The check sets `TMUX_AGENT_PANES_NO_TIMER` in its server, so the Claude Code plugin's hook, if you installed it, saves to the check's snapshots and leaves your timer alone.
 
-Two tests also need an unprivileged mount namespace (`unshare -r --mount`), and skip themselves where it isn't allowed. Three more are Linux-only: two because their check reads `/proc`, and one because macOS's `ps` joins a command line's arguments with spaces.
+Five tests are Linux-only: four because what they check reads `/proc`, and one because macOS's `ps` joins a command line's arguments with spaces.
 
 ## Maintenance
 

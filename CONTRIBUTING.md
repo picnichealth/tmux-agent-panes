@@ -7,8 +7,8 @@ Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT
 ## Before you open a pull request
 
 - **Run the test suite, and add a test for what you change.** The README's [Testing](README.md#testing) section says how to run it.
-- **Try a change by hand in a throwaway tmux server, never against your own:** set `TMUX_AGENT_PANES_SOCKET` to a server name of your own choosing and `TMUX_AGENT_PANES_DIR` to an empty directory, so the tool can't reach your real server or snapshots. To try the timer, also point `HOME` at an empty directory and unset `XDG_STATE_HOME`: its pidfile and log live under `${XDG_STATE_HOME:-$HOME/.local/state}`, and its opt-out marker under `$HOME`, so without that `tmux-agent-panes-daemon` acts on your real timer.
-- **Run shellcheck** the way the workflow does: `shellcheck -e SC2016 bin/tmux-agent-panes bin/tmux-agent-panes-daemon scripts/session-start test/helpers.bash test/setup_suite.bash test/stubs/claude test/stubs/codex test/run-in-docker test/manual-check`.
+- **Try a change by hand in a throwaway tmux server, never against your own:** set `TMUX_AGENT_PANES_SOCKET` to a server name of your own choosing and `TMUX_AGENT_PANES_DIR` to an empty directory, so the tool can't reach your real server or snapshots. To try the timer, also point `HOME` at an empty directory and unset `XDG_STATE_HOME`: its pidfile and log live under `${XDG_STATE_HOME:-$HOME/.local/state}`, and its opt-out marker under `$HOME`, so without that `tmux-agent-panes-daemon` acts on your real timer. If you start a real `claude` in the throwaway server with the plugin installed, also set `TMUX_AGENT_PANES_NO_TIMER=1` in the environment you start that server from, so the plugin's hook leaves your timer alone. Without it, the hook replaces your timer with one that watches the throwaway server.
+- **Run shellcheck** the way the workflow does, with ShellCheck 0.11.0, the version the workflow pins: `shellcheck -e SC2016 bin/tmux-agent-panes bin/tmux-agent-panes-daemon scripts/session-start test/helpers.bash test/setup_suite.bash test/stubs/claude test/stubs/codex test/run-in-docker test/manual-check`.
 - **Keep the scripts working under bash 3.2,** the version macOS ships. That rules out `mapfile`, and an array expanded under `set -u` needs a guard for the empty case.
 - **Changing what a snapshot holds:** adding an optional field needs no version change, because every reader looks a field up with a default. Renaming or removing a field, or changing what one means, bumps `SNAPSHOT_VERSION` in `bin/tmux-agent-panes`, and the same pull request teaches every reader the previous version. The comment above the code that writes the snapshot, in `cmd_save`, has the full rules.
 - **Keep Linux and macOS both working.** Code that reads `/proc` goes behind the existing shims, which have a branch for each platform.
@@ -19,15 +19,16 @@ Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT
 Releases are cut by maintainers, from `main`:
 
 1. In a pull request, set `VERSION` near the top of `bin/tmux-agent-panes` and `version` in `.claude-plugin/plugin.json` to the new version, following [semantic versioning](https://semver.org), and set `ref` in `.claude-plugin/marketplace.json` to the new tag, such as `v0.2.0`. A test fails while the three differ. Merge it.
-2. Tag the merged commit and push the tag right away. Claude Code reads the marketplace from `main` and installs the plugin from the tag it names, so until the tag exists, installing or updating the plugin fails. `-s` signs the tag, so use `-a` instead if you don't sign.
+2. Tag the release pull request's merge commit, by its SHA, and push the tag right away. Tagging `origin/main` instead would tag whatever merged after it too. Claude Code reads the marketplace from `main` and installs the plugin from the tag it names, so until the tag exists, installing or updating the plugin fails. `-s` signs the tag, so use `-a` instead if you don't sign.
 
    ```bash
    git fetch origin
-   git tag -s v0.2.0 -m v0.2.0 origin/main
+   sha="$(gh pr view <release PR number> --json mergeCommit --jq .mergeCommit.oid)"
+   git tag -s v0.2.0 -m v0.2.0 "$sha"
    git push origin v0.2.0
    ```
 
-3. The release workflow checks that `tmux-agent-panes --version` and the plugin manifest report the tag's version, that the marketplace installs the plugin from the tag unless the tag is a pre-release, and that the commit is on `main`. It then runs the test suite and publishes a GitHub release. The release has notes generated from the merged pull requests, a `.tar.gz` archive, and the archive's SHA-256 checksum.
+3. The release workflow checks that `tmux-agent-panes --version` and the plugin manifest report the tag's version, that the marketplace installs the plugin from the tag unless the tag is a pre-release, and that the commit is on `main`. It then runs the test suite and shellcheck, and publishes a GitHub release. The release has notes generated from the merged pull requests, a `.tar.gz` archive, the archive's SHA-256 checksum, and a provenance attestation for the archive, which `gh attestation verify` checks.
 
 A tag with a hyphen, such as `v0.2.0-rc.1`, is published as a pre-release. For a pre-release, leave `ref` in `.claude-plugin/marketplace.json` at the last full release, because every installed plugin follows that `ref`. A pre-release can be tried from a clone. If the workflow refuses a tag, delete it on GitHub with `git push origin :refs/tags/v0.2.0` and locally with `git tag -d v0.2.0`, fix the cause, and tag again.
 

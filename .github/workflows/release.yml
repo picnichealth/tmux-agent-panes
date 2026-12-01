@@ -19,7 +19,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -56,13 +56,24 @@ jobs:
     needs: check
     uses: ./.github/workflows/test.yml
 
+  shellcheck:
+    needs: check
+    uses: ./.github/workflows/shellcheck.yml
+
   publish:
-    needs: test
+    needs: [test, shellcheck]
     runs-on: ubuntu-latest
+    # id-token and attestations are what the provenance attestation needs.
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      # The job's token can write releases, so it isn't left in the checkout,
+      # where any later step could read it. `gh` gets it through GH_TOKEN.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # GitHub's own source archives aren't promised to keep the same bytes, so
       # a checksum taken of one could stop matching. The release carries its
@@ -74,6 +85,13 @@ jobs:
           git archive --format=tar.gz --prefix="$name/" -o "dist/$name.tar.gz" "$GITHUB_SHA"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           cat dist/*.sha256
+
+      # A signed statement, stored with GitHub, that this workflow built the
+      # archive from the tagged commit. `gh attestation verify` checks it.
+      - name: Attest the archive's provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
 
       # A tag with a hyphen, such as v0.2.0-rc.1, is published as a pre-release.
       - name: Create the release

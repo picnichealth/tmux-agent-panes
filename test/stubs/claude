@@ -11,8 +11,9 @@
 #                            registers nothing, and keeps its arguments
 #
 # Like the real CLI, it registers itself in ~/.claude/sessions/<pid>.json, and
-# then replaces itself with a process named `claude` (a copy of sleep). `exec`
-# keeps the pid and start time, so the registry entry stays valid.
+# then replaces itself with a process named `claude`, a copy of bash that runs
+# ~/.stub/sleep-for. `exec` keeps the pid and start time, so the registry entry
+# stays valid.
 #
 # Every launch is logged to ~/stub-launches.log as "<cwd> :: <arguments>". A
 # session id listed in ~/stub-fail-ids makes the launch fail, the way a shell

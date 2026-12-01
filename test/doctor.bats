@@ -4,7 +4,7 @@
 load helpers
 
 setup() { isolate; start_server; }
-teardown() { tmux -L tap-other kill-server >/dev/null 2>&1 || true; cleanup; }
+teardown() { cleanup; }
 
 @test "doctor finds the save hooks for Claude Code and Codex" {
   mkdir -p "$HOME/.codex"
@@ -26,6 +26,126 @@ teardown() { tmux -L tap-other kill-server >/dev/null 2>&1 || true; cleanup; }
   TMUX_AGENT_PANES_SYNC_INTERVAL=5 "$DAEMON" start >/dev/null
   run tap doctor
   assert_contains "$output" "timer running"
+}
+
+# TMUX as a pane of the test's server sees it, so doctor runs as if in one.
+test_pane_tmux() { printf '%s,0,0' "$(tx display-message -p '#{socket_path}')"; }
+timer_server_recorded() { [ -n "$(sed -n 1p "$HOME/.local/state/tmux-agent-panes/daemon.server" 2>/dev/null)" ]; }
+# doctor run in a pane of the test's server with TMUX_AGENT_PANES_SOCKET unset,
+# which reaches that server through TMUX, as in everyday use.
+doctor_in_pane() { TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= tap doctor; }
+
+@test "doctor warns when the timer watches a server with no panes and this pane's server has some" {
+  # Started without TMUX_AGENT_PANES_SOCKET, the timer watches the default
+  # server under this test's TMUX_TMPDIR, where nothing runs.
+  env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  run doctor_in_pane
+  # The path with symlinks resolved, as tmux resolves it, because macOS's /tmp
+  # is a symlink.
+  assert_contains "$output" "it watches the tmux server at $(cd "$TMUX_TMPDIR" && pwd -P)/tmux-$(id -u)/default"
+  assert_contains "$output" "/default, which has no panes"
+  assert_contains "$output" "set TMUX_AGENT_PANES_SOCKET"
+  assert_contains "$output" "tmux-agent-panes-daemon restart"
+}
+
+@test "doctor's warning names the socket of the pane's server" {
+  env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  run doctor_in_pane
+  assert_contains "$output" "'$SOCK' if it was started with tmux -L $SOCK"
+}
+
+@test "doctor warns when the timer watches another server than TMUX_AGENT_PANES_SOCKET names" {
+  # doctor itself runs with the variable set, so it reaches only that server.
+  env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  TMUX="$(test_pane_tmux)" run tap doctor
+  assert_contains "$output" "/default, not the one TMUX_AGENT_PANES_SOCKET names here ('$SOCK')"
+  assert_contains "$output" "tmux-agent-panes-daemon restart"
+}
+
+@test "doctor with TMUX_AGENT_PANES_SOCKET set doesn't ask the timer's server anything" {
+  # The timer's server has a pane, so a doctor that asked it would find one
+  # and say nothing.
+  tmux -L tap-other new-session -d -s other
+  TMUX_AGENT_PANES_SOCKET=tap-other TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  TMUX="$(test_pane_tmux)" run tap doctor
+  assert_contains "$output" "it watches the tmux server named 'tap-other', not the one TMUX_AGENT_PANES_SOCKET names here ('$SOCK')"
+}
+
+@test "doctor tells a timer's server by its socket path, not only its name" {
+  # Another TMUX_TMPDIR, so the timer's tap-test is another server than
+  # doctor's tap-test.
+  # Every step that can fail is run with `run`, so the timer is stopped and
+  # the directory removed before any assertion stops the test.
+  pane_tmux="$(test_pane_tmux)"
+  doctor_sock="${pane_tmux%%,*}"
+  other="$(mktemp -d /tmp/tapo.XXXXXX)"
+  # The path with symlinks resolved, as the timer records it, because macOS's
+  # /tmp is a symlink.
+  other_real="$(cd "$other" && pwd -P)"
+  TMUX_TMPDIR="$other" TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" start
+  started="$status"
+  run wait_until 10 timer_server_recorded
+  recorded="$status"
+  TMUX="$pane_tmux" run tap doctor
+  doctor_output="$output"
+  "$DAEMON" stop >/dev/null 2>&1 || true
+  # Only the directory this test made.
+  case "$other" in
+    /tmp/tapo.??????)
+      TMUX_TMPDIR="$other" tmux -L "$SOCK" kill-server >/dev/null 2>&1 || true
+      rm -rf "$other" ;;
+  esac
+  [ "$started" -eq 0 ]
+  [ "$recorded" -eq 0 ]
+  assert_contains "$doctor_output" "it watches the tmux server at $other_real/tmux-$(id -u)/$SOCK, not the one TMUX_AGENT_PANES_SOCKET names here ('$SOCK', at $doctor_sock)"
+  assert_contains "$doctor_output" "with the variable and TMUX_TMPDIR set as here"
+}
+
+@test "teardown leaves a tap-other server alone when isolate didn't make its directory" {
+  # Stands in for the developer's socket directory, with a server named as the
+  # second server these tests start.
+  # Every step that can fail is run with `run`, so the server and directory
+  # are removed before any assertion stops the test.
+  developer="$(mktemp -d /tmp/tapd.XXXXXX)"
+  TMUX_TMPDIR="$developer" run tmux -f /dev/null -L tap-other new-session -d 'sleep 60'
+  started="$status"
+  # What teardown sees when isolate failed before it made TMUX_TMPDIR.
+  TAP_TMUX_TMPDIR="" TMUX_TMPDIR="$developer" teardown
+  TMUX_TMPDIR="$developer" run tmux -L tap-other has-session
+  TMUX_TMPDIR="$developer" tmux -L tap-other kill-server >/dev/null 2>&1 || true
+  rm -rf "$developer"
+  [ "$started" -eq 0 ]
+  [ "$status" -eq 0 ]
+}
+
+@test "doctor doesn't warn about a timer started by hand inside the pane's server" {
+  # Started inside a pane with no TMUX_AGENT_PANES_SOCKET, the timer follows
+  # TMUX to that pane's server, while the default server has nothing.
+  TMUX="$(test_pane_tmux)" env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  run doctor_in_pane
+  assert_contains "$output" "timer running (pid"
+  refute_contains "$output" "TMUX_AGENT_PANES_SOCKET"
+  # The same server, named by TMUX_AGENT_PANES_SOCKET instead.
+  TMUX="$(test_pane_tmux)" run tap doctor
+  assert_contains "$output" "timer running (pid"
+  refute_contains "$output" "TMUX_AGENT_PANES_SOCKET"
+}
+
+@test "doctor doesn't warn when the timer watches the server this pane runs in" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  [ "$(sed -n 2p "$HOME/.local/state/tmux-agent-panes/daemon.server")" = "$SOCK" ]
+  TMUX="$(test_pane_tmux)" run tap doctor
+  assert_contains "$output" "timer running (pid"
+  refute_contains "$output" "TMUX_AGENT_PANES_SOCKET"
+  run doctor_in_pane
+  assert_contains "$output" "timer running (pid"
+  refute_contains "$output" "TMUX_AGENT_PANES_SOCKET"
 }
 
 @test "doctor reports every live session as saved" {
@@ -106,8 +226,7 @@ PY
   refute_contains "$output" "ffffffff"
 }
 
-@test "doctor reports a timer in another container (Linux)" {
-  can_unshare || skip "this machine doesn't allow an unprivileged mount namespace"
+@test "doctor reports a timer in another container" {
   start_standin_timer
   run tap doctor
   assert_contains "$output" "in ANOTHER container"
@@ -363,4 +482,27 @@ handoff_on_path() {
   PATH="$HOME/pathbin:$PATH" run tap doctor
   assert_contains "$output" "DIFFERENT content"
   [ ! -e "$HOME/ran" ]
+}
+
+@test "doctor warns when pgrep is missing" {
+  PATH="$(path_without pgrep)" run tap doctor
+  assert_contains "$output" "WARN  pgrep missing"
+}
+
+@test "doctor says why the plugin's timer can't start without timeout or gtimeout" {
+  install_plugin_records
+  PATH="$(path_without timeout gtimeout)" run tap doctor
+  assert_contains "$output" "WARN  timer not running, and the plugin can't start it: neither timeout nor gtimeout is on PATH"
+}
+
+@test "doctor says why the plugin's timer can't start with a bad interval" {
+  install_plugin_records
+  TMUX_AGENT_PANES_SYNC_INTERVAL=0 run tap doctor
+  assert_contains "$output" "WARN  timer not running, and the plugin can't start it: TMUX_AGENT_PANES_SYNC_INTERVAL"
+}
+
+@test "doctor says the plugin starts a timer that isn't running yet" {
+  install_plugin_records
+  run tap doctor
+  assert_contains "$output" "timer not running — the plugin starts it"
 }

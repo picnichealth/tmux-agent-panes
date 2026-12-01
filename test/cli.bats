@@ -46,3 +46,12 @@ teardown() { cleanup; }
   [ "$status" -eq 0 ]
   assert_contains "$output" "Run the test suite inside a Linux container"
 }
+
+@test "--help prints the usage, not the design notes" {
+  run tap --help
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "tmux-agent-panes restore [opts]"
+  assert_contains "$output" "--continue-busy"
+  refute_contains "$output" "PORTABILITY"
+  [ "${#lines[@]}" -lt 20 ]
+}

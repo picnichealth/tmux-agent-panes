@@ -56,11 +56,21 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
 }
 
+# Start a process that looks like a running restore, a script named
+# tmux-agent-panes run with `restore`, and set holder to its pid. It sleeps a
+# second at a time, so that no child outlives it once it is killed, and fd 3,
+# which bats reads, is closed.
+start_restore_holder() {
+  mkdir -p "$HOME/holder"
+  printf 'while :; do sleep 1; done\n' > "$HOME/holder/tmux-agent-panes"
+  bash "$HOME/holder/tmux-agent-panes" restore 3>&- &
+  holder=$!
+}
+
 @test "restore refuses to run while another restore holds the lock" {
   save_pair
   tx kill-server
-  sleep 300 &
-  holder=$!
+  start_restore_holder
   mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
   printf '%s' "$holder" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
   : > "$HOME/stub-launches.log"
@@ -75,8 +85,7 @@ launches() { cat "$HOME/stub-launches.log"; }
 @test "restore refuses a held lock where mkdir doesn't fail on an existing directory" {
   save_pair
   tx kill-server
-  sleep 300 &
-  holder=$!
+  start_restore_holder
   mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
   printf '%s' "$holder" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
   : > "$HOME/stub-launches.log"
@@ -87,6 +96,23 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$status" -ne 0 ]
   assert_contains "$output" "another restore is running (pid $holder)"
   [ ! -s "$HOME/stub-launches.log" ]
+}
+
+@test "restore takes over a lock whose pid now belongs to something else" {
+  # After a restart, the pid a lock names can belong to an unrelated process.
+  save_pair
+  tx kill-server
+  sleep 300 3>&- &
+  other=$!
+  mkdir "$(SNAPSHOT_DIR)/state.restore.lock"
+  printf '%s' "$other" > "$(SNAPSHOT_DIR)/state.restore.lock/owner"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  kill "$other"
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "another restore"
+  assert_contains "$(launches)" "--resume $A"
 }
 
 @test "restore takes over a lock whose restore is gone, and releases it" {
@@ -170,6 +196,29 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
   # Both windows carry the saved name, each with one pane.
   [ "$(tx list-windows -t work -F '#{window_name} #{window_panes}')" = "$(printf 'pair 1\npair 1')" ]
+}
+
+@test "a partly running window's missing panes get an even split, not part of the saved layout" {
+  A="$(new_uuid)"; B="$(new_uuid)"; C="$(new_uuid)"
+  for id in "$A" "$B" "$C"; do write_transcript "$id" "$HOME"; done
+  claude_window trio "$A"
+  claude_split trio "$B"
+  claude_split trio "$C"
+  # Stacked, which an even split of the two missing panes, side by side, isn't.
+  tx select-layout -t work:trio even-vertical
+  tap save >/dev/null
+  tx kill-pane -t work:trio.1
+  tx kill-pane -t work:trio.1
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 2 ]
+  rebuilt="$(tx list-windows -t work -F '#{window_index} #{window_panes}' | awk '$2 == 2 { print $1 }')"
+  [ -n "$rebuilt" ]
+  got="$(tx display-message -p -t "work:$rebuilt" '#{window_layout}')"
+  tx select-layout -t "work:$rebuilt" even-horizontal
+  [ "$got" = "$(tx display-message -p -t "work:$rebuilt" '#{window_layout}')" ]
 }
 
 @test "a session with no transcript is resumed by name" {
@@ -286,6 +335,62 @@ PY2
   [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
 }
 
+@test "a pane title that starts with a dash starts a fresh claude, not an option" {
+  untitled_pane_restore "--dangerously-skip-permissions"
+  [ "$status" -eq 0 ]
+  wait_until 10 bash -c "grep -qE ' :: \$' '$HOME/stub-launches.log'"
+  refute_contains "$(launches)" "--resume -"
+  [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
+}
+
+@test "a session name that starts with a dash starts a fresh claude, not an option" {
+  save_pair
+  python3 - "$(snapshot)" "$A" <<'PY2'
+import json, sys
+path, sid = sys.argv[1:3]
+d = json.load(open(path))
+for s in d["sessions"]:
+    for w in s["windows"]:
+        for p in w["panes"]:
+            if p.get("session_id") == sid:
+                p["session_id"], p["name"] = "", "--mcp-config={}"
+json.dump(d, open(path, "w"))
+PY2
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+  run tap restore
+  [ "$status" -eq 0 ]
+  wait_until 10 bash -c "grep -qE ' :: \$' '$HOME/stub-launches.log'"
+  refute_contains "$(launches)" "--resume -"
+}
+
+@test "a # in a directory, a session, a window or a name is restored as written, and #() runs nothing" {
+  A="$(new_uuid)"
+  mkdir -p "$HOME/out"
+  d="$HOME/proj#S#(touch $HOME/out/ran)"
+  mkdir -p "$d"
+  write_transcript "$A" "$d"
+  # tmux expands formats in these values, so the test doubles each # to make
+  # them, as restore has to.
+  tx new-session -d -s 'se##S' -n 'wi##S' -c "${d//\#/##}" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  set_registry_field "$A" name 'na#S'
+  tap save >/dev/null
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  sleep 1
+  [ ! -e "$HOME/out/ran" ]
+  [ "$(tx list-panes -a -F '#{session_name}|#{window_name}|#{pane_title}')" = 'se#S|wi#S|na#S' ]
+  # Compared with symlinks resolved, because macOS's temporary directory is
+  # under a symlink.
+  [ "$(cd "$(tx list-panes -a -F '#{pane_current_path}')" && pwd -P)" = "$(cd "$d" && pwd -P)" ]
+  launched_in="$(sed -n "s/ :: --resume $A\$//p" "$HOME/stub-launches.log")"
+  [ "$(cd "$launched_in" && pwd -P)" = "$(cd "$d" && pwd -P)" ]
+}
+
 @test "a pane whose directory is gone opens in its checkout" {
   make_checkout
   A="$(new_uuid)"; write_transcript "$A" "$CHECKOUT"
@@ -308,6 +413,40 @@ PY
   assert_contains "$output" "is gone — opening in"
   launched_in="$(sed -n 's/ :: .*//p' "$HOME/stub-launches.log" | head -1)"
   [ "$(cd "$launched_in" && pwd -P)" = "$(cd "$CHECKOUT" && pwd -P)" ]
+}
+
+@test "restore's messages show control characters in names and directories as escapes" {
+  # A session id with no transcript, so restore warns, naming the pane, and a
+  # directory that is gone, beside a checkout that isn't. The session's own
+  # name is plain, because tmux 3.8 refuses one with a control character.
+  make_checkout
+  write_snapshot_with_escapes "$(new_uuid)"
+  python3 - "$(snapshot)" "$CHECKOUT" <<'PY'
+import json, sys
+path, checkout = sys.argv[1:3]
+d = json.load(open(path))
+d["sessions"][0]["name"] = "plain"
+d["sessions"][0]["windows"][0]["panes"][0]["repo"] = checkout
+json.dump(d, open(path, "w"))
+PY
+  tx kill-server
+
+  run tap restore
+  assert_contains "$output" "has no transcript for session"
+  assert_contains "$output" "is gone — opening in"
+  refute_contains "$output" $'\033'
+}
+
+@test "restore shows a control character in a session's name as an escape, in tmux's errors too" {
+  # tmux 3.8 refuses such a name, and earlier versions store it escaped, so
+  # restore can't find the session it made. Either way it fails, and says so.
+  write_snapshot_with_escapes "$(new_uuid)"
+  tx kill-server
+
+  run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" 'se\E]0;set-by-a-name\a'
+  refute_contains "$output" $'\033'
 }
 
 @test "restore reports a pane whose agent did not start" {
@@ -381,4 +520,40 @@ PY
   for id in "${ids[@]}"; do
     [ "$(grep -c -- "--resume $id" "$HOME/stub-launches.log")" -eq 1 ]
   done
+}
+
+@test "restore --session rebuilds only the session named" {
+  save_pair
+  O="$(new_uuid)"; write_transcript "$O" "$HOME"
+  tx new-session -d -s other -n solo -c "$HOME" "claude --resume $O"
+  wait_until 10 claude_running "$O"
+  tap save >/dev/null
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore --session other
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "restored 1 window(s)"
+  [ "$(tx list-sessions -F '#{session_name}')" = other ]
+  assert_contains "$(launches)" "--resume $O"
+  refute_contains "$(launches)" "--resume $A"
+
+  run tap restore --session nosuch
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "nothing to restore for session 'nosuch'"
+}
+
+@test "restore run inside tmux doesn't attach, even with a terminal for its output" {
+  command -v script >/dev/null || skip "no script command"
+  save_pair
+  tx kill-server
+  # A server that is still exiting refuses the new session, so try until it
+  # exists.
+  wait_until 10 bash -c "tmux -L $SOCK has-session -t elsewhere 2>/dev/null || tmux -L $SOCK new-session -d -s elsewhere 2>/dev/null"
+  inside="$(tx display-message -p '#{socket_path}'),0,0"
+
+  TMUX="$inside" run restore_on_a_terminal
+  assert_contains "$output" "restored 1 window(s)"
+  refute_contains "$output" "attaching to"
+  refute_contains "$output" "attach with:"
 }
