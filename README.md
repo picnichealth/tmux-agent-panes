@@ -217,7 +217,7 @@ The tool depends on Claude Code and Codex internals that are not a public contra
 
 ## Testing
 
-The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, and `timeout` or `gtimeout`, which macOS gets from Homebrew's coreutils. Three tests also need `script`, and skip themselves without it.
+The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, and `timeout` or `gtimeout`, which macOS gets from Homebrew's coreutils. Four tests also need `script`, and skip themselves without it.
 
 ```bash
 bats test/                 # the whole suite

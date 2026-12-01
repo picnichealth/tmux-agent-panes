@@ -23,6 +23,18 @@ json.dump({"version": 1, "sessions": [{"name": "work", "windows": [{
 PY
 }
 
+# Add a Claude pane on session $1 to the snapshot's one window.
+add_claude_pane() {
+  python3 - "$(snapshot)" "$1" "$HOME" <<'PY'
+import json, sys
+path, b, home = sys.argv[1:4]
+d = json.load(open(path))
+d["sessions"][0]["windows"][0]["panes"].append(
+    {"session_id": b, "name": "known", "cwd": home, "title": "known", "active": True, "tool": "claude"})
+json.dump(d, open(path, "w"))
+PY
+}
+
 @test "every agent kind supplies each function that save and restore call" {
   run bash -c '
     source "$1"
@@ -63,14 +75,7 @@ PY
   a="$(new_uuid)"; b="$(new_uuid)"
   write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
   write_snapshot_with_tool "unknown" "$a"
-  python3 - "$(snapshot)" "$b" "$HOME" <<'PY'
-import json, sys
-path, b, home = sys.argv[1:4]
-d = json.load(open(path))
-d["sessions"][0]["windows"][0]["panes"].append(
-    {"session_id": b, "name": "known", "cwd": home, "title": "known", "active": True, "tool": "claude"})
-json.dump(d, open(path, "w"))
-PY
+  add_claude_pane "$b"
   tx kill-server
 
   run tap restore
@@ -80,6 +85,21 @@ PY
   refute_contains "$output" "no agent in"
   assert_contains "$(launches)" ":: --resume $b"
   refute_contains "$(launches)" "$a"
+}
+
+@test "a restore that skipped a pane of an unknown kind doesn't attach over the line that names it" {
+  command -v script >/dev/null || skip "no script command"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  write_snapshot_with_tool "unknown" "$a"
+  add_claude_pane "$b"
+  tx kill-server
+
+  run restore_on_a_terminal
+  assert_contains "$output" "skip: pane 'saved' was saved as a 'unknown' pane"
+  assert_contains "$output" "(1 pane(s) skipped for an agent this copy doesn't know)"
+  assert_contains "$output" "attach with: tmux"
+  refute_contains "$output" "attaching to"
 }
 
 @test "a row whose tool is no kind never names a function, whatever the plan let through" {
