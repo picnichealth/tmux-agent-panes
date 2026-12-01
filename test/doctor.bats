@@ -676,7 +676,7 @@ assert_warning() { assert_contains " $(jcodes warnings) " " $1 "; }
   [ "$(jmessage warnings no_snapshot_dir)" = "no snapshot directory yet ($dir) — nothing has been saved" ]
 }
 
-@test "doctor --json reports a session name with quotes and control characters" {
+@test "doctor --json leaves session names out of its messages" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   b="$(new_uuid)"; write_transcript "$b" "$HOME"
   claude_window one "$a"
@@ -685,6 +685,10 @@ assert_warning() { assert_contains " $(jcodes warnings) " " $1 "; }
   set_registry_field "$b" name $'a "quoted"\x1b]0;name\x07\\'
   doctor_json
   assert_problem sessions_not_in_snapshot
+  # The id prefix, and not the name: names are free text, and --json output is
+  # collected by scripts.
+  assert_contains "$(jmessage problems sessions_not_in_snapshot)" "${b:0:8}"
+  refute_contains "$(jmessage problems sessions_not_in_snapshot)" "quoted"
 }
 
 @test "doctor --json reports a plugin enabled but not installed as a problem" {
@@ -757,6 +761,26 @@ PY
   doctor_json
   [ "$(jget timer.running)" = true ]
   [ "$(jget timer.reachable)" = null ]
+}
+
+@test "doctor --json reports a timer that watches another server with panes as unreachable, without a problem" {
+  # Plain doctor doesn't warn here, because the timer's server may be the one
+  # you mean, but the timer still doesn't snapshot the server doctor checked.
+  tmux -L tap-other new-session -d -s other
+  TMUX_AGENT_PANES_SOCKET=tap-other TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= doctor_json
+  [ "$JSON_STATUS" -eq 0 ]
+  [ "$(jget timer.reachable)" = false ]
+}
+
+@test "doctor --json counts live sessions before anything has been saved" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  [ ! -e "$(SNAPSHOT_DIR)" ]
+  doctor_json
+  [ "$JSON_STATUS" -eq 0 ]
+  [ "$(jget live_sessions)" = '{"total": 1, "missing_from_snapshot": null}' ]
 }
 
 @test "doctor --json reports a timer that watches another server as unreachable" {
@@ -860,12 +884,23 @@ ROWS
 }
 
 @test "doctor --json reports a snapshot check that fails as a problem, and stays JSON" {
-  # A generation that is a broken link stops the check where it adds up sizes.
+  # A state.json that is a broken link stops the check where it reads its age.
   mkdir -p "$(SNAPSHOT_DIR)"
-  ln -s "$BATS_TEST_TMPDIR/nothing-here" "$(SNAPSHOT_DIR)/state.20260101-000000.json"
+  ln -s "$BATS_TEST_TMPDIR/nothing-here" "$(snapshot)"
   doctor_json
   [ "$JSON_STATUS" -ne 0 ]
   assert_problem snapshot_check_failed
+}
+
+# The timer prunes generations while doctor runs, so one can vanish between
+# the listing and the size total. A broken link stands in for that.
+@test "doctor doesn't fail on a generation that vanishes while it adds up sizes" {
+  mkdir -p "$(SNAPSHOT_DIR)"
+  ln -s "$BATS_TEST_TMPDIR/nothing-here" "$(SNAPSHOT_DIR)/state.20260101-000000.json"
+  doctor_json
+  [ "$JSON_STATUS" -eq 0 ]
+  refute_contains "$(jcodes problems)" snapshot_check_failed
+  [ "$(jget snapshot.generations)" = 1 ]
 }
 
 @test "doctor --json reports an unidentified Codex pane as a problem" {

@@ -3708,7 +3708,7 @@ cmd_doctor() {
   # panes, which is the one tmux call in this file that bypasses tmux_cmd on
   # purpose: it reads, and only a server the timer itself already talks to.
   local timer_server_file="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.server"
-  local timer_label="" timer_path="" doctor_path="" timer_same_name=0 timer_server_checked=0
+  local timer_label="" timer_path="" doctor_path="" timer_same_name=0 timer_server_checked=0 timer_server_differs=0
   # True when the timer watches another server than the one doctor checks, and
   # doctor's server has panes. With TMUX_AGENT_PANES_SOCKET unset, also only
   # when the timer's server has none.
@@ -3736,6 +3736,7 @@ cmd_doctor() {
     # From here the answer is known either way, which --json reports.
     timer_server_checked=1
     [ "$timer_path" != "$doctor_path" ] || return 1
+    timer_server_differs=1
     [ -z "$TMUX_SOCKET" ] || return 0
     # Bounded where timeout or gtimeout exists, because a server that has
     # stopped answering would otherwise hold doctor.
@@ -3777,7 +3778,10 @@ cmd_doctor() {
       say_more "where the timer starts, set TMUX_AGENT_PANES_SOCKET to this server's name, '$(printable "${doctor_path##*/}")' if it was started with tmux -L $(printable "${doctor_path##*/}"), then run: $daemon_cmd restart"
     fi
   elif [ -n "$daemon_pid" ]; then
-    [ "$timer_server_checked" -eq 0 ] || timer_reachable=yes
+    # A timer that watches another server with panes gets no warning, because
+    # that server may be the one you mean. It still doesn't snapshot this one.
+    if [ "$timer_server_differs" -eq 1 ]; then timer_reachable=no
+    elif [ "$timer_server_checked" -eq 1 ]; then timer_reachable=yes; fi
     say_ok "timer running (pid $daemon_pid) — a closed pane is recorded within its interval"
   elif [ "$plugin_on" -eq 1 ] && [ ! -e "$HOME/.claude/no-tmux-agent-panes" ]; then
     # The plugin's hook starts the timer, and sends what `start` prints to
@@ -4015,9 +4019,17 @@ for f in primaries:
     except Exception as err:
         unreadable.append((f, err))
 
-if have_dir:
+# The timer prunes generations while this runs, so a file listed a moment ago
+# can be gone by the time its size is read.
+def size_of(f):
+    try:
+        return os.path.getsize(f)
+    except OSError:
+        return 0
+
+if have_dir and not as_json:
     say(f"  --    {len(primaries)} snapshot(s), {gens} generation(s), "
-        f"{sum(os.path.getsize(f) for f in glob.glob(os.path.join(snap_dir,'*.json')))//1024} KB total")
+        f"{sum(size_of(f) for f in glob.glob(os.path.join(snap_dir,'*.json')))//1024} KB total")
 for f, err in unreadable:
     say(f"  WARN  unreadable snapshot {os.path.basename(f)}: {err}", 'problem', 'snapshot_unreadable')
 if legacy:
@@ -4072,9 +4084,12 @@ if not live and not unidentified and not unidentified_attach and not unknown_con
 elif live and not missing:
     say(f"  ok    all {len(live)} live session(s) appear in a snapshot")
 elif missing:
+    # --json gives only the id prefixes. A name is free text, and the JSON is
+    # made to be collected by scripts.
     say(f"  WARN  {len(missing)} of {len(live)} live session(s) are in NO snapshot:",
         'problem', 'sessions_not_in_snapshot',
-        [f"          {sid[:8]}  {''.join(c if c.isprintable() else repr(c)[1:-1] for c in name)}"
+        [f"          {sid[:8]}" + ("" if as_json else
+                                    f"  {''.join(c if c.isprintable() else repr(c)[1:-1] for c in name)}")
          for sid, name in list(missing.items())[:6]] +
         ["        run `save` — or the hook and the timer are both not firing"])
 if unidentified:
@@ -4169,10 +4184,13 @@ PY
   fi
 
   if [ "$as_json" -eq 1 ]; then
-    local hook_codex=0 timer_socket=""
+    local hook_codex=0 timer_socket="" timer_record
     [ -z "$codex_hook" ] || hook_codex=1
-    if [ -n "$daemon_pid" ] && [ "$(sed -n 1p "$timer_server_file" 2>/dev/null)" = "$daemon_pid" ]; then
-      timer_socket="$(sed -n 3p "$timer_server_file" 2>/dev/null)"
+    # Read once: a timer stopping now removes the file, and a second read that
+    # failed would end doctor under set -e before it printed anything.
+    timer_record="$(cat "$timer_server_file" 2>/dev/null || true)"
+    if [ -n "$daemon_pid" ] && [ "$(printf '%s\n' "$timer_record" | sed -n 1p)" = "$daemon_pid" ]; then
+      timer_socket="$(printf '%s\n' "$timer_record" | sed -n 3p)"
     fi
     local server_running=0
     ! tmux_cmd list-sessions >/dev/null 2>&1 || server_running=1
