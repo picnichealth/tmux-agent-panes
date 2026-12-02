@@ -1334,7 +1334,8 @@ GEN_GLOB='.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-
 #       Every argument but the first comes from the snapshot, which anyone
 #       can edit. Put an id on LAUNCH only after usable_session_id, a name
 #       only through quote_resume_arg and never one that starts with a dash,
-#       and nothing else from the snapshot.
+#       and nothing else from the snapshot. Quote any other value on LAUNCH
+#       with shell_quote, not printf %q.
 #
 # To add a kind, add its entry and its functions, a stub and tests under
 # test/, and its internals to the list in README.md.
@@ -2492,13 +2493,13 @@ cmd_save() {
   local rowsfile="$SAVE_ROWSFILE"
   printf '%s' "$rows" > "$rowsfile"
 
-  # Layouts are fetched per window rather than per pane, so the walk above stays
-  # one tmux call. Its failure is fatal for the same reason the walk's is: an
-  # empty result reads as every window having no layout, and every window would
-  # then be written with an empty one, costing the geometry of a restore.
+  # Layouts are fetched for every window in one call, rather than for each
+  # pane. Its failure is fatal for the same reason the walk's is: an empty
+  # result reads as every window having no layout, and every window would then
+  # be written with an empty one, costing the geometry of a restore.
   local layouts
-  # The window's name comes last, for the reason the pane walk puts the
-  # directory last.
+  # The window's name comes last, because tmux prints it with any tab in it,
+  # and the Python below splits each line into four fields at most.
   layouts="$(tmux_cmd list-windows -a -F '#{session_name}	#{window_index}	#{window_layout}	#{window_name}' 2>/dev/null)" ||
     die "could not read window layouts from the tmux server — leaving the snapshot untouched"
 
