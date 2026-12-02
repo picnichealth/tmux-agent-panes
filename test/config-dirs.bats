@@ -162,6 +162,41 @@ PY
   refute_contains "$(launches)" "$a"
 }
 
+@test "a session on a relative config directory that names the default one is never resumed (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"
+  write_transcript "$b" "$HOME"
+  mkdir -p "$(SNAPSHOT_DIR)"
+  python3 - "$(snapshot)" "$a" "$HOME" <<'PY'
+import json, sys
+path, a, home = sys.argv[1:4]
+json.dump({"version": 1, "sessions": [{"name": "work", "windows": [{
+    "index": "1", "name": "main", "layout": "",
+    "panes": [{"session_id": a, "name": "saved", "cwd": home, "title": "saved", "active": True}],
+}]}]}, open(path, "w"))
+PY
+  # Started from HOME with CLAUDE_CONFIG_DIR=.claude, so it writes the default
+  # registry, though the environment names a relative directory that save
+  # treats as private. It now runs session a, as after the /resume picker: its
+  # entry names a, and its command line names b.
+  tx new-window -d -t work -n other -c "$HOME" "CLAUDE_CONFIG_DIR=.claude claude --resume $b"
+  wait_until 10 claude_running "$b"
+  set_registry_field "$b" sessionId "$a"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "already restored — all 1 session(s) in the snapshot are running"
+  refute_contains "$(launches)" "$a"
+
+  # Only the check for running sessions reads the default registry for this
+  # pane. save still skips it.
+  clear_settling
+  run tap save
+  assert_contains "$output" "skip: the only claude pane(s) run against a private CLAUDE_CONFIG_DIR"
+}
+
 @test "with no list, a snapshot holds no config directory" {
   b="$(new_uuid)"; write_transcript "$b" "$HOME"
   claude_window main "$b"
