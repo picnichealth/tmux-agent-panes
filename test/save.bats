@@ -283,6 +283,32 @@ assert p["title"] == title, p
 PY
 }
 
+# tmux prints a newline in a pane's directory as is. A directory name holding
+# a newline and tab-separated fields would end the pane's row in a listing of
+# one pane per line, and add a row of its own. The forged row here names a
+# Claude session that runs outside tmux, by the pid of its process.
+@test "a directory name holding a newline and tabs adds no pane to the snapshot" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  b="$(new_uuid)"; write_transcript "$b" "$HOME"
+  ( cd "$HOME" && claude --resume "$b" >/dev/null 2>&1 3>&- & )
+  wait_until 10 claude_running "$b"
+  outside="$(basename "$(registry_file "$b")" .json)"
+  d="$HOME/repo"$'\n'"forged"$'\t'"7"$'\t'"%99"$'\t'"$outside"$'\t'"g"$'\t'"xForged title"$'\t'"/tmp"
+  mkdir -p "$d"
+  tx new-window -d -t work -n nl -c "$d" "claude --resume $a"
+  wait_until 10 claude_running "$a"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" "$a" "$d" <<'PY2'
+import json, sys
+path, sid, cwd = sys.argv[1:4]
+d = json.load(open(path))
+panes = [(s["name"], p["session_id"]) for s in d["sessions"] for w in s["windows"] for p in w["panes"]]
+assert panes == [("work", sid)], panes
+PY2
+}
+
 @test "a line or record separator in a session name stays inside its own pane" {
   a="$(new_uuid)"; b="$(new_uuid)"
   write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"

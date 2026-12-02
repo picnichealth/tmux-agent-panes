@@ -266,6 +266,18 @@ tmux_cmd() {
   fi
 }
 
+# The current directory of pane $1, by its pane id, or nothing when the pane
+# has closed. Read for one pane at a time, never in a listing of every pane.
+# tmux prints a newline in a directory's name as is, so in a listing of one
+# pane per line, a directory named with a newline and tabs ends its pane's row
+# and adds a row of its own. That row would name any session, title and
+# process it liked, and save would record the agent it found there, even one
+# running outside tmux. A directory is someone else's content when it comes
+# from a cloned repository or an unpacked archive.
+pane_path_of() {
+  tmux_cmd display-message -p -t "$1" '#{pane_current_path}' 2>/dev/null || true
+}
+
 # Every subcommand shells out to python3 for JSON work. Without this check the
 # first call is swallowed by a `|| true` and the failure surfaces much later as
 # a bare "python3: command not found", after the tool has already walked every
@@ -2207,17 +2219,18 @@ cmd_save() {
   # between the probe above and this call would otherwise be reported as a
   # server holding no agent panes.
   #
-  # The directory comes last, because tmux prints it with any tab in it, and
-  # the `read` below gives the last field the rest of the line. A window name
-  # keeps its tabs too, so it is read from the layouts below instead. tmux
-  # escapes a session name and refuses a title with a control character.
+  # The pane's directory isn't in this listing. pane_path_of reads it for each
+  # agent pane, and says why. A window name keeps its tabs, so it is read from
+  # the layouts below instead. tmux escapes a session name and refuses a title
+  # with a control character, so the title can come last, where `read` gives
+  # it the rest of the line.
   #
   # The title can be empty, and `read` treats two tabs in a row as one, which
-  # would move the directory into the title. So the title comes with an `x` in
-  # front of it, which the loop strips. The session's group, empty for a
-  # session in no group, comes with a `g` in front for the same reason.
+  # would move a field after it. So the title comes with an `x` in front of
+  # it, which the loop strips. The session's group, empty for a session in no
+  # group, comes with a `g` in front for the same reason.
   local panes_raw
-  panes_raw="$(tmux_cmd list-panes -a -F '#{session_name}	#{window_index}	#{pane_id}	#{pane_pid}	g#{session_group}	x#{pane_title}	#{pane_current_path}' 2>/dev/null)" ||
+  panes_raw="$(tmux_cmd list-panes -a -F '#{session_name}	#{window_index}	#{pane_id}	#{pane_pid}	g#{session_group}	x#{pane_title}' 2>/dev/null)" ||
     die "could not read panes from the tmux server — leaving the snapshot untouched"
 
   # tmux lists a pane once for each session that shows its window: each
@@ -2256,7 +2269,7 @@ cmd_save() {
 
   local rows="" total=0 unresolved=0 unidentified=0 substantive=0 isolated=0 ambiguous=0
   local pane_path pane_title agent cpid tool uuid sname scwd sstatus cfg info info_rc active lcwd lcwd_rc live_cwd srepo
-  while IFS=$'\t' read -r sess widx pane_id pane_pid group pane_title pane_path; do
+  while IFS=$'\t' read -r sess widx pane_id pane_pid group pane_title; do
     [ -n "$pane_pid" ] || continue
     case "$seen" in *" $pane_id "*) continue ;; esac
     if [ "$sess" != "${group#g}" ]; then
@@ -2267,6 +2280,7 @@ cmd_save() {
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
     [ -n "$agent" ] || continue
     IFS=$'\t' read -r cpid tool <<<"$agent"
+    pane_path="$(pane_path_of "$pane_id")"
     uuid="" sname="" scwd="" sstatus="" cfg="" info="" info_rc=0
     info="$("agent_${tool}_session_for_pid" "$cpid" "$pane_title" "$pane_path")" || info_rc=$?
     # Only the Claude kind returns 3 and 4 today, for a pane on a config
@@ -2580,22 +2594,23 @@ quote_resume_arg() {
 # Prints nothing when no tmux server is running, which is the normal case for a
 # recovery after a reboot: nothing is live, so nothing is skipped.
 live_agent_panes() {
-  local pane_pid win pane_title pane_path agent cpid tool sid
+  local pane_id pane_pid win pane_title pane_path agent cpid tool sid
   # A session on a config directory that save skips is running all the same,
   # so its directory's registry is read too. See claude_session_for_pid.
   local READ_UNLISTED_CONFIG_DIRS=1
-  # The directory comes last, and the title carries an `x` in front, for the
-  # reasons cmd_save's pane walk gives.
-  while IFS=$'\t' read -r pane_pid win pane_title pane_path; do
+  # The title comes last and carries an `x` in front, and the directory is
+  # read for each agent pane, for the reasons cmd_save's pane walk gives.
+  while IFS=$'\t' read -r pane_id pane_pid win pane_title; do
     [ -n "$pane_pid" ] || continue
     pane_title="${pane_title#x}"
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
     [ -n "$agent" ] || continue
     IFS=$'\t' read -r cpid tool <<<"$agent"
+    pane_path="$(pane_path_of "$pane_id")"
     while IFS= read -r sid; do
       [ -z "$sid" ] || printf '%s\t%s\n' "$sid" "$win"
     done < <("agent_${tool}_live_sessions" "$cpid" "$pane_title" "$pane_path" || true)
-  done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{session_name}:#{window_index}	x#{pane_title}	#{pane_current_path}' 2>/dev/null || true)
+  done < <(tmux_cmd list-panes -a -F '#{pane_id}	#{pane_pid}	#{session_name}:#{window_index}	x#{pane_title}' 2>/dev/null || true)
   return 0
 }
 
@@ -3893,7 +3908,7 @@ cmd_doctor() {
     # for every Claude that was running.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
-    local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 unidentified_other="" rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
+    local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 unidentified_other="" rf pid info sid name cxpane_id cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
     local clpane clagent clpid cltool clrc rdir cdir
     # The default registry, then the registry of each listed config directory.
     # The guard on the array is for bash 3.2, as in cmd_list.
@@ -3922,13 +3937,15 @@ cmd_doctor() {
     # snapshot. As in save, only the shallowest agent in a pane counts, so a
     # `codex exec` run inside a Claude session isn't taken for a session of its
     # own. Claude panes attached to a background session are found here too.
-    # The title carries an `x` in front, for the reason cmd_save's pane walk gives.
-    while IFS=$'\t' read -r cxpane cxtitle cxpath; do
+    # The title comes last and carries an `x` in front, and the directory is
+    # read for each agent pane, for the reasons cmd_save's pane walk gives.
+    while IFS=$'\t' read -r cxpane_id cxpane cxtitle; do
       [ -n "$cxpane" ] || continue
       cxtitle="${cxtitle#x}"
       cxagent="$(agent_pid_for_pane "$cxpane" || true)"
       [ -n "$cxagent" ] || continue
       IFS=$'\t' read -r cxpid cxtool <<<"$cxagent"
+      cxpath="$(pane_path_of "$cxpane_id")"
       if [ "$cxtool" = "claude" ]; then
         # A /fork's `claude attach` client has no registry entry of its own, so
         # the loop over the registry never reaches it. Its background session's
@@ -3968,7 +3985,7 @@ cmd_doctor() {
       fi
       sid="${cxinfo%%$'\x1f'*}"
       live_in_tmux="${live_in_tmux}${sid}	codex"$'\n'
-    done < <(tmux_cmd list-panes -a -F '#{pane_pid}	x#{pane_title}	#{pane_current_path}' 2>/dev/null || true)
+    done < <(tmux_cmd list-panes -a -F '#{pane_id}	#{pane_pid}	x#{pane_title}' 2>/dev/null || true)
 
     # A Claude process whose registry entry gives no session id, or that no
     # entry describes, which save and restore identify by the session id in its
