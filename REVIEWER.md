@@ -17,7 +17,7 @@ Flag these:
 
 These are public, so don't flag them: the `picnichealth` GitHub organization and this repository's URLs, the copyright line in `LICENSE`, the contact in `CODE_OF_CONDUCT.md`, the Maintenance section of the README, and this repository's automated review comments, with their hidden markers and the labels the review adds.
 
-The maintainers have accepted these, so don't flag them either: the maintainer's own work address in the author field of commits GitHub created when merging, before 2026-11-18; and the "Ben/Claude:" prefix on disposition lines in this repository's review comments, with the question codes beside it.
+The maintainers have accepted these, so don't flag them either: the maintainer's own work address in the author field of commits GitHub created when merging, before 2026-11-18; the "Ben/Claude:" prefix on disposition lines in this repository's review comments, with the question codes beside it; and the attribution in `AGENTS.md`, which names the maintainer's GitHub account and his public writing guide, and mentions PicnicAI's internal style guide without linking to it.
 
 These are not private on their own, so don't flag them: generic file paths, such as a home directory or the layout of a checkout; the names of tools; and links to third-party services that only their owner can open, such as an agent-session link. A path, name, or link is still private when it shows something in the list above, such as an internal hostname, a private repository, or a work email.
 
@@ -47,6 +47,10 @@ When you report one of these, give the file and line and describe the kind of in
 
 - Every runnable script prints usage and exits on `-h` or `--help` before it does anything, wherever the flag appears among its arguments. The stand-ins in `test/stubs/` are exempt, because only the test suite runs them.
 - A new script belongs in the shellcheck workflow, and in the command in `CONTRIBUTING.md`, which has to match it.
+
+## Commits and pull requests
+
+- Flag a session link, a session-ID trailer, or other agent metadata in a commit message, or in the pull request's title or description. `AGENTS.md` allows only a `Co-Authored-By:` trailer. The Private information section's exception for agent-session links is about privacy only, so it doesn't apply here. A plain sentence saying that an assistant helped, which `CONTRIBUTING.md` asks for, isn't agent metadata.
 
 ## Documentation
 
