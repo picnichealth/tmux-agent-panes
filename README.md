@@ -8,7 +8,7 @@ Rebuilding a window of agent panes by hand means splitting each pane, rememberin
 tmux-agent-panes save                # snapshot the whole tmux state
 tmux-agent-panes list [--all]        # what is saved, and its generations
 tmux-agent-panes restore             # put it all back
-tmux-agent-panes doctor              # check that snapshotting is working
+tmux-agent-panes doctor [--json]     # check that snapshotting is working
 ```
 
 ## Requirements
@@ -240,6 +240,97 @@ Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has n
 Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they record session ids, directories and conversation titles. They are machine-local on purpose: a session id only resolves against that machine's transcripts.
 
 The tool depends on Claude Code, Codex, Grok and Antigravity internals that are not a public contract: the `~/.claude/sessions/<pid>.json` registry, the `~/.claude/projects/*/<uuid>.jsonl` transcript layout, the Codex rollout files, server and state database, Grok's `active_sessions.json` registry and session files, and Antigravity's lock files, conversation files and summaries database. A release of any of them can change them. `doctor` reporting that no live session appears in the snapshot, that a live Codex, Grok or Antigravity pane or a pane attached to a background session has no session id, or that a Claude pane's config directory can't be told, is what that breakage looks like from outside.
+
+### `doctor --json`, for scripts and monitoring
+
+`tmux-agent-panes doctor --json` runs the same checks and prints one JSON object on stdout, and nothing else. It exits 0 when there are no problems and non-zero otherwise, as plain `doctor` does. For example:
+
+```json
+{"schema": 1, "version": "0.2.1", "ok": false,
+ "problems": [{"code": "leftover_locks", "message": "1 leftover lock dir(s), older than 60s — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
+ "warnings": [{"code": "no_save_hook", "message": "no SessionStart hook found — a save then depends on the timer, or on you running `save` yourself"}],
+ "opted_out": false,
+ "tmux": {"server_running": true},
+ "timer": {"running": true, "count": 1, "reachable": true, "pid": 4242, "script": "/home/me/src/tmux-agent-panes/bin/tmux-agent-panes-daemon", "socket": "/tmp/tmux-1000/default"},
+ "hooks": {"claude": [], "codex": false, "grok": false, "antigravity": false},
+ "snapshot": {"exists": true, "format": 1, "age_seconds": 95, "generations": 12, "sessions": 2, "windows": 5, "panes": 9},
+ "live_sessions": {"total": 9, "missing_from_snapshot": 0},
+ "locks": {"leftover": 1}}
+```
+
+- **`schema`** is 1. It changes only when a field is renamed or removed, or changes meaning, so a reader can check it without parsing versions. **`version`** is the tool's version.
+- **`ok`** is true when `problems` is empty.
+- **`problems`** and **`warnings`** are lists of `{"code", "message"}`. A problem is what plain `doctor` prints as `WARN`, and makes the exit status non-zero. The exceptions are `snapshot_missing` and `lock_scan_failed`: plain `doctor` prints them as `WARN`, but they don't count toward the exit status, so `--json` reports them as warnings. A warning is a state worth knowing about that isn't a problem. Codes are stable, so a monitor can match on them. Messages are for people, and can change.
+- **`opted_out`** is true when `~/.claude/no-tmux-agent-panes` exists.
+- **`tmux.server_running`** is whether doctor reaches a tmux server: the one `TMUX_AGENT_PANES_SOCKET` names, else the one `TMUX` names, else the default one.
+- **`timer`:**
+  - `running` is whether the timer in the pidfile is running, wherever it runs. `pid` and `script` are its process id and the script it runs, and `socket` is the path of the tmux socket it recorded watching. Each is null when it doesn't apply.
+  - `count` is how many timers are running in this PID namespace, from any copy of the tool and for any user. More than 1 usually means a timer that another copy started is still running beside this one.
+  - `reachable` is false when the timer can't reach the tmux server it should: it runs in another container, or it watches another server than doctor's. It is true when doctor checked and the timer reaches it, and null when the timer isn't running or doctor couldn't check. doctor compares the two servers only when it runs inside a tmux pane. With `TMUX_AGENT_PANES_SOCKET` unset, a timer that watches another server that has panes is not a problem, because that server may be the one you mean, so `ok` can be true while `reachable` is false.
+- **`hooks.claude`** lists Claude Code's save triggers: `"plugin"`, `"settings"` for a hook in a settings file, or both, which saves twice. **`hooks.codex`**, **`hooks.grok`** and **`hooks.antigravity`** are whether a save trigger runs for that CLI's sessions, and are false on a machine without the CLI. For Grok that is its own trigger or, failing that, the hook in Claude Code's settings, which `grok_hook_via_claude` reports.
+- **`snapshot`** is null when the snapshot check itself failed. Otherwise `exists` is whether `state.json` exists. `format` is its format version, and `age_seconds` is the time since it was saved. Both are null when it doesn't exist, and `format` is null when it can't be read. `generations`, `sessions`, `windows` and `panes` are counts.
+- **`live_sessions`** is null when no tmux server is running, or when the snapshot check failed. `total` is the agent sessions identified in tmux panes, and `missing_from_snapshot` is how many of them no snapshot holds, or null before the snapshot directory exists.
+- **`locks.leftover`** is the number of lock directories that a save left behind, or null when doctor couldn't list them. A lock counts only once it is older than 60 seconds, the age at which the next save reclaims it, because a younger one belongs to a save in progress.
+
+Without `python3`, the tool exits with an error before `doctor` runs, so `--json` prints nothing, and `python3_missing` never appears in its output.
+
+The problem codes:
+
+| Code | Problem |
+|---|---|
+| `python3_missing` | `python3` isn't on `PATH` |
+| `tmux_missing` | `tmux` isn't on `PATH` |
+| `pgrep_missing` | `pgrep` isn't on `PATH`, so `save` finds no agent |
+| `path_shadowed` | another copy of the script, with different content, comes first on `PATH` |
+| `path_handoff_version` | a hand-off script on `PATH` runs another version |
+| `settings_unreadable` | a Claude Code settings file isn't valid JSON |
+| `plugin_not_installed` | the plugin is enabled in settings but not installed |
+| `duplicate_save_hooks` | both the plugin and a settings hook are installed, so each session start saves twice |
+| `config_dirs_line_invalid` | a line of the config directories list holds a control character or isn't an absolute path, so it is ignored |
+| `claude_config_dir_inherited` | panes start with `CLAUDE_CONFIG_DIR` set, so a pane saved on the default config directory comes back on another |
+| `config_dir_missing` | a listed config directory doesn't exist |
+| `config_dir_settings_unreadable` | a listed config directory's `settings.json` isn't valid JSON |
+| `config_dirs_share_sessions` | on macOS, two config directories share one sessions folder, so save skips their panes |
+| `codex_hook_missing` | Codex is installed without the save hook |
+| `grok_hook_missing` | Grok is installed with no save trigger, of its own or in Claude Code's settings |
+| `antigravity_hook_missing` | Antigravity is installed without the save hook |
+| `timer_other_container` | the timer runs in another container, where it can't reach tmux |
+| `timer_script_deleted` | the timer runs from a script that no longer exists |
+| `timer_other_server` | the timer watches another tmux server |
+| `timer_no_timeout_command` | the timer isn't running, and the plugin can't start it without `timeout` or `gtimeout` |
+| `timer_bad_interval` | the timer isn't running, and the plugin can't start it with this `TMUX_AGENT_PANES_SYNC_INTERVAL` |
+| `snapshot_unreadable` | the snapshot can't be read |
+| `snapshot_newer_format` | a newer copy of the tool wrote the snapshot, so `restore` and `list` refuse it |
+| `sessions_not_in_snapshot` | a live session in a tmux pane is in no snapshot |
+| `codex_pane_unidentified` | a live Codex pane has no session id |
+| `attach_pane_unidentified` | a live pane attached to a background session has no session id |
+| `claude_pane_unknown_config` | a live Claude pane is on a config directory that can't be told, so a save records it with no session id |
+| `grok_pane_unidentified` | a live Grok pane has no session id |
+| `antigravity_pane_unidentified` | a live Antigravity pane has no session id |
+| `snapshot_unlisted_config_dir` | a saved pane is on a config directory that is no longer listed, so restore skips it |
+| `snapshot_check_failed` | the snapshot check itself failed |
+| `leftover_locks` | a lock directory is older than 60 seconds, so a save died holding it |
+
+The warning codes:
+
+| Code | Warning |
+|---|---|
+| `not_on_path` | `tmux-agent-panes` isn't on `PATH` |
+| `path_identical_copy` | `PATH` finds an identical copy of the script |
+| `plugin_disabled` | the plugin is installed but disabled in settings |
+| `plugin_other_project` | the plugin is installed only for another project |
+| `no_save_hook` | no Claude Code save trigger is installed |
+| `config_dirs_line_unneeded` | a line of the config directories list names the default directory or repeats another, so it is ignored |
+| `config_dir_no_save_hook` | a listed config directory has no save hook or plugin, so its panes are saved only by the timer |
+| `config_dirs_share_sessions_told_apart` | on Linux, two config directories share one sessions folder, and a pane's environment tells which one it runs under |
+| `grok_hook_via_claude` | Grok has no save trigger of its own, and runs the one in Claude Code's settings unless its Claude compatibility is off |
+| `timer_not_running` | the timer isn't running |
+| `opted_out` | the opt-out marker exists |
+| `no_snapshot_dir` | nothing has been saved yet |
+| `snapshot_missing` | the snapshot directory has no snapshot |
+| `legacy_snapshots` | per-window snapshots from an old version are left over |
+| `sessions_outside_tmux` | live Claude sessions run outside tmux, where nothing saves them |
+| `lock_scan_failed` | doctor couldn't list the snapshot directory's lock directories, so whether a save left one behind is unknown |
 
 ## Testing
 

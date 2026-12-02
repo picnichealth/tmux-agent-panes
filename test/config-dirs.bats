@@ -467,6 +467,8 @@ EOF
   refute_contains "$output" "no live agent sessions"
   refute_contains "$output" "are in NO snapshot"
   refute_contains "$output" "${a:0:8}"
+  doctor_json without_environment cmd_doctor
+  assert_problem claude_pane_unknown_config
 }
 
 @test "doctor reports an attached pane with no session id once, where its config directory is unknown too" {
@@ -576,6 +578,10 @@ EOF
   assert_contains "$output" "WARN  config directory ~/.claude-second is listed in ~/.config/tmux-agent-panes/claude-config-dirs, but it doesn't exist"
   assert_contains "$output" "WARN  ~/.config/tmux-agent-panes/claude-config-dirs: line 3 is not an absolute path — the line is ignored"
   assert_contains "$output" "--    ~/.config/tmux-agent-panes/claude-config-dirs: line 4 names the default config directory, which needs no line — the line is ignored"
+  doctor_json
+  assert_problem config_dir_missing
+  assert_problem config_dirs_line_invalid
+  assert_warning config_dirs_line_unneeded
 }
 
 @test "doctor shows a listed directory's launch command" {
@@ -596,6 +602,10 @@ EOF
   run tap doctor
   assert_contains "$output" "save hook installed in ~/.claude/settings.json"
   assert_contains "$output" "no SessionStart hook or plugin found for it"
+  # Under --json the line stands alone, so its message names the directory.
+  doctor_json
+  assert_warning config_dir_no_save_hook
+  assert_contains "$(jmessage warnings config_dir_no_save_hook)" "config directory ~/.claude-work: no SessionStart hook or plugin found for it"
 
   cp "$HOME/.claude/settings.json" "$WORK/settings.json"
   run tap doctor
@@ -610,6 +620,8 @@ EOF
 
   run tap doctor
   assert_contains "$output" "WARN  CLAUDE_CONFIG_DIR is set to ~/.claude-work where panes start"
+  doctor_json
+  assert_problem claude_config_dir_inherited
 
   # A running server gives a new pane the server's environment, so the
   # variable in doctor's own shell says nothing.
@@ -631,6 +643,8 @@ EOF
   run tap doctor
   assert_contains "$output" "WARN  ~/.claude-work/settings.json is not valid JSON"
   refute_contains "$output" "no SessionStart hook or plugin found for it"
+  doctor_json
+  assert_problem config_dir_settings_unreadable
 }
 
 @test "doctor reports a list line that holds a control character" {
@@ -677,6 +691,8 @@ EOF
   [ "$status" -ne 0 ]
   assert_contains "$output" "WARN  1 saved pane(s) are on a config directory that is no longer listed, so restore skips them:"
   assert_contains "$output" "          $WORK"
+  doctor_json
+  assert_problem snapshot_unlisted_config_dir
 }
 
 @test "doctor says when two listed directories share one sessions folder" {
@@ -689,5 +705,12 @@ EOF
     assert_contains "$output" "WARN  config directories ~/.claude-work and ~/.claude-second share one sessions folder"
   else
     assert_contains "$output" "it shares one sessions folder with ~/.claude-work"
+  fi
+  doctor_json
+  if [ "$(uname)" = Darwin ]; then
+    assert_problem config_dirs_share_sessions
+  else
+    assert_warning config_dirs_share_sessions_told_apart
+    assert_contains "$(jmessage warnings config_dirs_share_sessions_told_apart)" "config directory ~/.claude-second: it shares one sessions folder with ~/.claude-work"
   fi
 }
