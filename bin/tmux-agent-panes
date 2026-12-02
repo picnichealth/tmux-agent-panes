@@ -4191,17 +4191,19 @@ PY
       # unreadable while doctor runs, leaves the count unknown, not zero. It
       # runs as an `if` condition, because under set -e and pipefail a failed
       # scan would otherwise end doctor before the report, or the JSON.
-      local lock_list=""
-      if ! lock_list="$(find "$SNAP_DIR" -maxdepth 1 -name '*.lock' ! -name '*.restore.lock' -type d 2>/dev/null)"; then
+      if ! find "$SNAP_DIR" -maxdepth 1 -name '*.lock' ! -name '*.restore.lock' -type d >/dev/null 2>&1; then
         locks=""
         say_warn_uncounted lock_scan_failed "couldn't list the lock directories in $(printable "$SNAP_DIR") — whether a save left one behind is unknown"
       else
         # The same test a save makes before it reclaims a lock. A lock gone
-        # since find listed it was released, and isn't counted either way.
+        # since the scan was released, and isn't counted either way. The locks
+        # are read through a glob rather than from find's output, so a newline
+        # in the directory's path can't split one.
         local lk lk_age stale="" fresh=0 shown=0
         locks=0
-        while IFS= read -r lk; do
-          [ -n "$lk" ] || continue
+        for lk in "$SNAP_DIR"/*.lock; do
+          [ -d "$lk" ] || continue
+          case "$lk" in *.restore.lock) continue ;; esac
           lk_age="$(age_seconds "$lk")"
           [ -n "$lk_age" ] || continue
           if [ "$lk_age" -gt "$LOCK_STALE_SECONDS" ]; then
@@ -4211,7 +4213,7 @@ PY
           else
             fresh=$((fresh + 1))
           fi
-        done <<<"$lock_list"
+        done
         if [ "$locks" -eq 0 ]; then
           say_ok "no leftover lock directories"
         else

@@ -918,8 +918,26 @@ age_by() {
   run tap doctor
   [ "$status" -ne 0 ]
   assert_contains "$output" "1 leftover lock dir(s)"
-  assert_contains "$output" "state.lock (age 9"
+  # The age it shows, which a slow run can carry past 99 seconds.
+  re='state\.lock \(age ([0-9]+)s\)'
+  [[ "$output" =~ $re ]]
+  [ "${BASH_REMATCH[1]}" -gt 60 ]
   refute_contains "$output" "other.lock (age"
+}
+
+@test "doctor counts a stale lock in a snapshot directory with a newline in its name" {
+  # The newline must not split the lock's path, or doctor can't read its age
+  # and counts nothing.
+  dir="$BATS_TEST_TMPDIR/"$'new\nline'
+  mkdir -p "$dir/state.lock"
+  age_by "$dir/state.lock" 120
+  TMUX_AGENT_PANES_DIR="$dir" doctor_json
+  [ "$JSON_STATUS" -ne 0 ]
+  assert_problem leftover_locks
+  [ "$(jget locks.leftover)" = 1 ]
+  TMUX_AGENT_PANES_DIR="$dir" run tap doctor
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "1 leftover lock dir(s)"
 }
 
 @test "doctor --json counts leftover locks, as a problem" {
