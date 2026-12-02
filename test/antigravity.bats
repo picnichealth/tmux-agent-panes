@@ -308,6 +308,9 @@ PY
   run tap doctor
   assert_contains "$output" "all 1 live session(s) appear in a snapshot"
   assert_contains "$output" "WARN  Antigravity SessionStart save trigger not installed (~/.gemini/config/hooks.json)"
+  doctor_json
+  assert_problem antigravity_hook_missing
+  [ "$(jget hooks.antigravity)" = false ]
 }
 
 @test "doctor doesn't warn about a fresh agy, and warns about one whose conversation can't be told" {
@@ -324,6 +327,8 @@ PY
   wait_until 10 pane_runs work:two agy
   run tap doctor
   assert_contains "$output" "WARN  1 live antigravity pane(s) have no session id, so a restore would open a fresh one there"
+  doctor_json
+  assert_problem antigravity_pane_unidentified
 }
 
 @test "doctor finds an Antigravity save trigger in its hooks file" {
@@ -333,6 +338,8 @@ PY
 
   run tap doctor
   assert_contains "$output" "ok    Antigravity save trigger installed in ~/.gemini/config/hooks.json"
+  doctor_json
+  [ "$(jget hooks.antigravity)" = true ]
 }
 
 @test "doctor says nothing about Antigravity on a machine without it" {

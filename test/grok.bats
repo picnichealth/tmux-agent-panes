@@ -358,6 +358,9 @@ PY
   run tap doctor
   assert_contains "$output" "all 1 live session(s) appear in a snapshot"
   assert_contains "$output" "WARN  Grok SessionStart save trigger not installed (~/.grok/hooks)"
+  doctor_json
+  assert_problem grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
 }
 
 @test "doctor warns about a live Grok pane that has no session id" {
@@ -367,6 +370,8 @@ PY
   run tap doctor
   [ "$status" -ne 0 ]
   assert_contains "$output" "WARN  1 live grok pane(s) have no session id, so a restore would open a fresh one there"
+  doctor_json
+  assert_problem grok_pane_unidentified
 }
 
 @test "doctor finds a Grok save trigger in Grok's hooks directory" {
@@ -376,6 +381,8 @@ PY
 
   run tap doctor
   assert_contains "$output" "ok    Grok save trigger installed in ~/.grok/hooks/tmux-agent-panes.json"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
 }
 
 @test "doctor finds a Grok save trigger in Grok's config file" {
@@ -396,6 +403,9 @@ PY
   run tap doctor
   assert_contains "$output" "Grok has no save trigger of its own (~/.grok/hooks) — it runs the save hook in Claude Code's settings"
   refute_contains "$output" "Grok SessionStart save trigger not installed"
+  doctor_json
+  assert_warning grok_hook_via_claude
+  [ "$(jget hooks.grok)" = true ]
 }
 
 @test "doctor says nothing about Grok on a machine without it" {

@@ -16,15 +16,20 @@
 #                                       and monitoring; see the README
 #   problem codes, which make doctor exit non-zero: python3_missing tmux_missing
 #     pgrep_missing path_shadowed path_handoff_version settings_unreadable
-#     plugin_not_installed duplicate_save_hooks codex_hook_missing
-#     timer_other_container timer_script_deleted timer_other_server
-#     timer_no_timeout_command timer_bad_interval snapshot_unreadable
-#     snapshot_newer_format sessions_not_in_snapshot codex_pane_unidentified
-#     attach_pane_unidentified snapshot_check_failed leftover_locks
+#     plugin_not_installed duplicate_save_hooks config_dirs_line_invalid
+#     claude_config_dir_inherited config_dir_missing config_dir_settings_unreadable
+#     config_dirs_share_sessions codex_hook_missing grok_hook_missing
+#     antigravity_hook_missing timer_other_container timer_script_deleted
+#     timer_other_server timer_no_timeout_command timer_bad_interval
+#     snapshot_unreadable snapshot_newer_format sessions_not_in_snapshot
+#     codex_pane_unidentified attach_pane_unidentified claude_pane_unknown_config
+#     grok_pane_unidentified antigravity_pane_unidentified
+#     snapshot_unlisted_config_dir snapshot_check_failed leftover_locks
 #   warning codes: not_on_path path_identical_copy plugin_disabled
-#     plugin_other_project no_save_hook timer_not_running opted_out
-#     no_snapshot_dir snapshot_missing legacy_snapshots sessions_outside_tmux
-#     lock_scan_failed
+#     plugin_other_project no_save_hook config_dirs_line_unneeded
+#     config_dir_no_save_hook config_dirs_share_sessions_told_apart
+#     grok_hook_via_claude timer_not_running opted_out no_snapshot_dir
+#     snapshot_missing legacy_snapshots sessions_outside_tmux lock_scan_failed
 #
 # ONE snapshot describes the whole state: every tmux session that holds agent
 # panes, its windows, and the panes in them. save replaces it, restore puts it
@@ -3364,7 +3369,8 @@ print(json.dumps({
         "script": opt_text("TAP_DOCTOR_TIMER_SCRIPT"),
         "socket": opt_text("TAP_DOCTOR_TIMER_SOCKET"),
     },
-    "hooks": {"claude": claude_hooks, "codex": flag("TAP_DOCTOR_HOOK_CODEX")},
+    "hooks": {"claude": claude_hooks, "codex": flag("TAP_DOCTOR_HOOK_CODEX"),
+              "grok": flag("TAP_DOCTOR_HOOK_GROK"), "antigravity": flag("TAP_DOCTOR_HOOK_ANTIGRAVITY")},
     # The snapshot check always runs with --json, so no result means it failed:
     # unknown, which is not the same as absent.
     "snapshot": snap.get("snapshot"),
@@ -3631,13 +3637,17 @@ cmd_doctor() {
   # unless that compatibility is turned off in its config, so a save hook
   # found above can serve Grok too. Only asked about on a machine that has
   # Grok at all.
-  local grok_dir grok_hook=""
+  # hook_grok and hook_agy are for --json: whether a save trigger runs for a
+  # session of that kind, Grok's own or the one in Claude Code's settings.
+  local grok_dir grok_hook="" hook_grok=0 hook_agy=0
   grok_dir="$(grok_home)"
   if [ -d "$grok_dir" ]; then
     grok_hook="$(grep -l 'tmux-agent-panes' "$grok_dir"/hooks/*.json "$grok_dir/config.toml" 2>/dev/null | head -1 || true)"
     if [ -n "$grok_hook" ]; then
+      hook_grok=1
       say_ok "Grok save trigger installed in ${grok_hook/#$HOME/$tilde}"
     elif [ "$hook_found" -eq 1 ]; then
+      hook_grok=1
       say_info grok_hook_via_claude "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings unless its Claude compatibility is off"
     else
       say_warn grok_hook_missing "Grok SessionStart save trigger not installed (${grok_dir/#$HOME/$tilde}/hooks) — a grok pane is then snapshotted only by the timer"
@@ -3650,6 +3660,7 @@ cmd_doctor() {
   local agy_hooks="$HOME/.gemini/config/hooks.json"
   if [ -d "$(agy_home)" ]; then
     if grep -q 'tmux-agent-panes' "$agy_hooks" 2>/dev/null; then
+      hook_agy=1
       say_ok "Antigravity save trigger installed in ${agy_hooks/#$HOME/$tilde}"
     else
       say_warn antigravity_hook_missing "Antigravity SessionStart save trigger not installed (${agy_hooks/#$HOME/$tilde}) — an agy pane is then snapshotted only by the timer"
@@ -4232,7 +4243,8 @@ PY
       TAP_DOCTOR_TIMER_PID="$daemon_pid" TAP_DOCTOR_TIMER_SCRIPT="$daemon_script" \
       TAP_DOCTOR_TIMER_SOCKET="$timer_socket" TAP_DOCTOR_TIMER_REACHABLE="$timer_reachable" \
       TAP_DOCTOR_HOOK_PLUGIN="$plugin_on" TAP_DOCTOR_HOOK_SETTINGS="$hook_found" \
-      TAP_DOCTOR_HOOK_CODEX="$hook_codex" TAP_DOCTOR_LOCKS="$locks" \
+      TAP_DOCTOR_HOOK_CODEX="$hook_codex" TAP_DOCTOR_HOOK_GROK="$hook_grok" \
+      TAP_DOCTOR_HOOK_ANTIGRAVITY="$hook_agy" TAP_DOCTOR_LOCKS="$locks" \
       doctor_json ${found[@]+"${found[@]}"} || return 1
     [ "$problems" -eq 0 ] || return 1
     return 0

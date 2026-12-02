@@ -53,6 +53,7 @@ teardown() { cleanup; }
   assert_contains "$output" "tmux-agent-panes restore [opts]"
   assert_contains "$output" "--continue-busy"
   refute_contains "$output" "PORTABILITY"
-  # The usage, the options, and the codes doctor --json reports.
-  [ "${#lines[@]}" -lt 30 ]
+  # The usage, the options, and the codes doctor --json reports, which grow
+  # with the agent kinds.
+  [ "${#lines[@]}" -lt 40 ]
 }

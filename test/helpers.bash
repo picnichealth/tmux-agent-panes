@@ -608,3 +608,61 @@ PY
 mode_of() {
   if [ "$(uname)" = Darwin ]; then stat -f %Lp "$1"; else stat -c %a "$1"; fi
 }
+
+# Run doctor --json into JSON and JSON_STATUS, after checking three things:
+# the output is one JSON object and nothing else, stderr included, because
+# `run` merges it in; `ok` agrees with the exit status; and plain doctor
+# agrees on whether there is a problem.
+#
+# The command that runs doctor is the arguments, `tap doctor` when there are
+# none, and --json is added to it for the second run.
+# bats's run sets status and output.
+# shellcheck disable=SC2154
+doctor_json() {
+  local plain_status
+  [ "$#" -gt 0 ] || set -- tap doctor
+  run "$@"
+  plain_status="$status"
+  run "$@" --json
+  JSON="$output"
+  JSON_STATUS="$status"
+  python3 - "$JSON" "$JSON_STATUS" "$plain_status" <<'PY'
+import json, sys
+out, status, plain = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+d = json.loads(out)
+assert isinstance(d, dict), "not an object"
+assert d["ok"] == (status == 0), f"ok is {d['ok']} with exit status {status}"
+assert (status == 0) == (plain == 0), f"--json exited {status}, plain doctor {plain}"
+assert d["ok"] == (not d["problems"]), "ok disagrees with problems"
+PY
+}
+
+# Print one value of the JSON as JSON, for example `jget timer.running`.
+jget() {
+  python3 - "$JSON" "$1" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+for key in sys.argv[2].split("."):
+    d = d[key]
+print(json.dumps(d))
+PY
+}
+
+# The codes in the JSON's `problems` or `warnings`, space-separated.
+jcodes() {
+  python3 - "$JSON" "$1" <<'PY'
+import json, sys
+print(" ".join(f["code"] for f in json.loads(sys.argv[1])[sys.argv[2]]))
+PY
+}
+
+# The message of the first finding with code $2 in list $1.
+jmessage() {
+  python3 - "$JSON" "$1" "$2" <<'PY'
+import json, sys
+print(next(f["message"] for f in json.loads(sys.argv[1])[sys.argv[2]] if f["code"] == sys.argv[3]), end="")
+PY
+}
+
+assert_problem() { assert_contains " $(jcodes problems) " " $1 "; }
+assert_warning() { assert_contains " $(jcodes warnings) " " $1 "; }

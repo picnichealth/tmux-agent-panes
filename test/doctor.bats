@@ -509,58 +509,6 @@ handoff_on_path() {
 
 # --- doctor --json ---------------------------------------------------------
 
-# Run doctor --json into JSON and JSON_STATUS, after checking three things:
-# the output is one JSON object and nothing else, stderr included, because
-# `run` merges it in; `ok` agrees with the exit status; and plain doctor
-# agrees on whether there is a problem.
-doctor_json() {
-  local plain_status
-  run tap doctor
-  plain_status="$status"
-  run tap doctor --json
-  JSON="$output"
-  JSON_STATUS="$status"
-  python3 - "$JSON" "$JSON_STATUS" "$plain_status" <<'PY'
-import json, sys
-out, status, plain = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-d = json.loads(out)
-assert isinstance(d, dict), "not an object"
-assert d["ok"] == (status == 0), f"ok is {d['ok']} with exit status {status}"
-assert (status == 0) == (plain == 0), f"--json exited {status}, plain doctor {plain}"
-assert d["ok"] == (not d["problems"]), "ok disagrees with problems"
-PY
-}
-
-# Print one value of the JSON as JSON, for example `jget timer.running`.
-jget() {
-  python3 - "$JSON" "$1" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-for key in sys.argv[2].split("."):
-    d = d[key]
-print(json.dumps(d))
-PY
-}
-
-# The codes in the JSON's `problems` or `warnings`, space-separated.
-jcodes() {
-  python3 - "$JSON" "$1" <<'PY'
-import json, sys
-print(" ".join(f["code"] for f in json.loads(sys.argv[1])[sys.argv[2]]))
-PY
-}
-
-# The message of the first finding with code $2 in list $1.
-jmessage() {
-  python3 - "$JSON" "$1" "$2" <<'PY'
-import json, sys
-print(next(f["message"] for f in json.loads(sys.argv[1])[sys.argv[2]] if f["code"] == sys.argv[3]), end="")
-PY
-}
-
-assert_problem() { assert_contains " $(jcodes problems) " " $1 "; }
-assert_warning() { assert_contains " $(jcodes warnings) " " $1 "; }
-
 @test "doctor --json prints every field on a machine with nothing set up" {
   doctor_json
   [ "$JSON_STATUS" -eq 0 ]
@@ -576,7 +524,7 @@ assert_warning() { assert_contains " $(jcodes warnings) " " $1 "; }
   [ "$(jget timer.script)" = null ]
   [ "$(jget timer.socket)" = null ]
   [[ "$(jget timer.count)" =~ ^[0-9]+$ ]]
-  [ "$(jget hooks)" = '{"claude": [], "codex": false}' ]
+  [ "$(jget hooks)" = '{"claude": [], "codex": false, "grok": false, "antigravity": false}' ]
   [ "$(jget snapshot)" = '{"exists": false, "format": null, "age_seconds": null, "generations": 0, "sessions": 0, "windows": 0, "panes": 0}' ]
   [ "$(jget live_sessions)" = '{"total": 0, "missing_from_snapshot": null}' ]
   [ "$(jget locks)" = '{"leftover": 0}' ]
@@ -718,7 +666,7 @@ PY
   printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
     "$TOOL" | tee "$HOME/.claude/settings.json" > "$HOME/.codex/hooks.json"
   doctor_json
-  [ "$(jget hooks)" = '{"claude": ["settings"], "codex": true}' ]
+  [ "$(jget hooks)" = '{"claude": ["settings"], "codex": true, "grok": false, "antigravity": false}' ]
   assert_warning timer_not_running
 }
 
@@ -1008,15 +956,20 @@ age_by() {
 }
 
 @test "every code doctor can report is listed in --help and the README" {
-  codes="$(sed -n -E -e 's/.*say_(warn|info|warn_uncounted) ([a-z0-9_]+) ".*/\2/p' \
+  codes="$(sed -n -E -e 's/.*say_(warn|info|warn_uncounted|info_under) ([a-z0-9_]+) ".*/\2/p' \
       -e "s/.*'(problem|warning)', '([a-z0-9_]+)'.*/\2/p" "$TOOL" | sort -u)"
+  # A pane with no session id, of a kind that has no check of its own, is
+  # reported as <kind>_pane_unidentified, so every such kind adds a code.
+  for entry in $(sed -n 's/^AGENT_KINDS="\(.*\)"$/\1/p' "$TOOL"); do
+    case "${entry%%:*}" in claude | codex) ;; *) codes="$codes"$'\n'"${entry%%:*}_pane_unidentified" ;; esac
+  done
   [ "$(printf '%s\n' "$codes" | wc -l)" -ge 30 ]
   # Every call names its code first, so none is missing from the list above.
   python3 - "$TOOL" <<'PY'
 import re, sys
-calls = [l for l in open(sys.argv[1]) if re.search(r"\bsay_(warn|info|warn_uncounted) ", l) and not l.lstrip().startswith("#")]
+calls = [l for l in open(sys.argv[1]) if re.search(r"\bsay_(warn|info|warn_uncounted|info_under) ", l) and not l.lstrip().startswith("#")]
 # An info line that only gives a count passes an empty code, and has no code to list.
-bad = [l for l in calls if not re.search(r'\bsay_(warn|info|warn_uncounted) [a-z0-9_]+ "|\bsay_info "" "', l)]
+bad = [l for l in calls if not re.search(r'\bsay_(warn|info|warn_uncounted|info_under) [a-z0-9_]+ "|\bsay_info "" "', l)]
 assert len(calls) >= 25 and not bad, bad
 PY
   help="$(tap --help)"
