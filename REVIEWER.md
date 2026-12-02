@@ -48,6 +48,10 @@ When you report one of these, give the file and line and describe the kind of in
 - Every runnable script prints usage and exits on `-h` or `--help` before it does anything, wherever the flag appears among its arguments. The stand-ins in `test/stubs/` are exempt, because only the test suite runs them.
 - A new script belongs in the shellcheck workflow, and in the command in `CONTRIBUTING.md`, which has to match it.
 
+## Commits and pull requests
+
+- Flag a session link, a session-ID trailer, or other agent metadata in a commit message or the pull request description, beyond a `Co-Authored-By:` trailer. `AGENTS.md` asks for that, and the Private information section's exception for agent-session links doesn't cover it, because that exception is about privacy only.
+
 ## Documentation
 
 - Flag documentation the change made false.
