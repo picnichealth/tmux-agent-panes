@@ -183,11 +183,28 @@ wait_until() {
   done
 }
 
-# True once tmux reports the process running in pane $1 as $2. That is the
-# binary named after the CLI, which a stub execs as its last step, and it is
-# what save goes by to identify a pane.
+# True once the process in pane $1, or one of its children, runs a program
+# named $2. A stub execs that program, a copy of bash named after the CLI, as
+# its last step, after it has written its registry entry or opened the files
+# save reads. So those exist by the time this is true.
+#
+# The program is the first word of the process's command line, read with
+# `ps -ww` so that ps doesn't cut a long path to a column width. tmux's
+# #{pane_current_command} can't be used: when tmux can't read which program
+# the pane runs, it reports the command the pane was started with, and that
+# names the CLI before the stub has run. Nor can the process's name: on Linux,
+# while env starts a stub's script, the process is already named after the
+# script, and the stub hasn't written anything yet.
 pane_runs() {
-  [ "$(tx display-message -p -t "$1" '#{pane_current_command}' 2>/dev/null)" = "$2" ]
+  local pid args
+  pid="$(tx display-message -p -t "$1" '#{pane_pid}' 2>/dev/null)"
+  [ -n "$pid" ] || return 1
+  for pid in "$pid" $(pgrep -P "$pid" 2>/dev/null); do
+    args="$(ps -ww -p "$pid" -o args= 2>/dev/null)" || continue
+    args="${args%% *}"
+    [ "${args##*/}" != "$2" ] || return 0
+  done
+  return 1
 }
 
 # A Claude transcript: written before the session starts, as the real CLI's
