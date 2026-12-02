@@ -219,6 +219,24 @@ printable() {
   esac
 }
 
+# Value $1 quoted for a shell to read back, as in the line restore types into a
+# pane, or a command printed for you to paste. printf %q alone isn't enough.
+# For a value holding a byte that bash counts as unprintable, %q writes the
+# $'…' form, and leaves each ! in it bare. Bash 4.0 and older, which includes
+# macOS's /bin/bash, don't know that form when they look for a ! to expand
+# from history. To them, the ' in a \' ends the quoted part, so a later !# is
+# expanded. It puts a copy of the line into the line, which ends the quoted
+# value early, and the rest of the value runs as shell code. So each ! in that
+# form is written as \041, which $'…' turns back into a !.
+shell_quote() {
+  local q
+  q="$(printf '%q' "$1")"
+  case "$q" in
+    "\$'"*) q="${q//!/\\041}" ;;
+  esac
+  printf '%s' "$q"
+}
+
 # NOTHING here may define a shell function named `tmux`, which is why the
 # wrapper below is `tmux_cmd`.
 #
@@ -1287,7 +1305,7 @@ plan_launch_by_id() {
     id=""
   fi
   if [ -n "$id" ]; then
-    LAUNCH="$command $resume $(printf '%q' "$id")"
+    LAUNCH="$command $resume $(shell_quote "$id")"
   else
     LAUNCH="$command"
   fi
@@ -1355,7 +1373,7 @@ agent_claude_plan_launch() {
         prefix="${EXTRA_CMDS[$cfg]}"
         # `env` rather than an assignment in front of the command, because
         # bash, zsh and fish all run it the same way.
-        [ -n "$prefix" ] || prefix="env CLAUDE_CONFIG_DIR=$(printf '%q' "$cdir") claude"
+        [ -n "$prefix" ] || prefix="env CLAUDE_CONFIG_DIR=$(shell_quote "$cdir") claude"
       fi ;;
   esac
   [ -z "$id" ] || job="$(in_claude_dir "$cdir" live_bg_job_for_session "$id")"
@@ -1376,11 +1394,11 @@ agent_claude_plan_launch() {
     LAUNCH="$prefix attach $job"
     LAUNCH_NOTE="attached"
   elif [ -n "$id" ]; then
-    LAUNCH="$prefix --resume $(printf '%q' "$id")"
+    LAUNCH="$prefix --resume $(shell_quote "$id")"
     # Only an exact resume gets the prompt. A by-name resume opens the
     # picker, and a prompt there would go to whichever session you pick.
     if [ "$continue_busy" -eq 1 ] && [ "$status" = "busy" ]; then
-      LAUNCH="$LAUNCH $(printf '%q' "$CONTINUE_PROMPT")"
+      LAUNCH="$LAUNCH $(shell_quote "$CONTINUE_PROMPT")"
       LAUNCH_NOTE="continued"
     fi
   else
@@ -1545,7 +1563,7 @@ PY
 # need not have the variable.
 grok_command() {
   if [ -n "${GROK_HOME:-}" ] && [ "${GROK_HOME%/}" != "${HOME%/}/.grok" ]; then
-    printf 'env GROK_HOME=%q grok' "$GROK_HOME"
+    printf 'env GROK_HOME=%s grok' "$(shell_quote "$GROK_HOME")"
   else
     printf 'grok'
   fi
@@ -2515,7 +2533,7 @@ tmux_literal() { printf '%s' "${1//\#/##}"; }
 
 quote_resume_arg() {
   local q
-  q="$(printf '%q' "$1")"
+  q="$(shell_quote "$1")"
   # Two patterns rather than [=~]*: inside a bracket expression `[=` opens a
   # POSIX equivalence class, so `[=~]` is ambiguous.
   case "$q" in
@@ -2642,7 +2660,7 @@ restore_one_window() {
     panes+=("$pid")
   done
   for ((; i < ${#launches[@]}; i++)); do
-    unbuilt+=("$(printable "${titles[$i]}"): cd $(printf '%q' "${cwds[$i]}") && ${launches[$i]}")
+    unbuilt+=("$(printable "${titles[$i]}"): cd $(shell_quote "${cwds[$i]}") && ${launches[$i]}")
   done
 
   # The saved layout only fits when every saved pane was built. tmux applies
@@ -3588,7 +3606,7 @@ cmd_doctor() {
   for ((cfg_i = 0; cfg_i < ${#EXTRA_DIRS[@]}; cfg_i++)); do
     cfg_dir="${EXTRA_DIRS[$cfg_i]}"
     cfg_launch="${EXTRA_CMDS[$cfg_i]}"
-    [ -n "$cfg_launch" ] || cfg_launch="env CLAUDE_CONFIG_DIR=$(printf '%q' "$cfg_dir") claude"
+    [ -n "$cfg_launch" ] || cfg_launch="env CLAUDE_CONFIG_DIR=$(shell_quote "$cfg_dir") claude"
     if [ ! -d "$cfg_dir" ]; then
       say_warn config_dir_missing "config directory $(printable "${cfg_dir/#$HOME/$tilde}") is listed in ${CONFIG_DIRS_FILE/#$HOME/$tilde}, but it doesn't exist"
       continue
@@ -3781,7 +3799,7 @@ cmd_doctor() {
   # need not be on PATH. It sits beside this script. Quoted as the shell reads
   # it back, so a path with a space or a quote still pastes as one word.
   local daemon_cmd
-  daemon_cmd="$(printf '%q' "$(dirname "$self")/tmux-agent-panes-daemon")"
+  daemon_cmd="$(shell_quote "$(dirname "$self")/tmux-agent-panes-daemon")"
   if [ -n "$daemon_pid" ] && [ -n "$ns_self" ] && [ -n "$ns_daemon" ] && [ "$ns_self" != "$ns_daemon" ]; then
     timer_reachable=no
     say_warn timer_other_container "timer running (pid $daemon_pid) in ANOTHER container — it cannot reach this container's tmux server, so nothing is being snapshotted on a timer"
