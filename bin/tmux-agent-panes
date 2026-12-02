@@ -2214,10 +2214,25 @@ cmd_save() {
   #
   # The title can be empty, and `read` treats two tabs in a row as one, which
   # would move the directory into the title. So the title comes with an `x` in
-  # front of it, which the loop strips.
+  # front of it, which the loop strips. The session's group, empty for a
+  # session in no group, comes with a `g` in front for the same reason.
   local panes_raw
-  panes_raw="$(tmux_cmd list-panes -a -F '#{session_name}	#{window_index}	#{pane_id}	#{pane_pid}	x#{pane_title}	#{pane_current_path}' 2>/dev/null)" ||
+  panes_raw="$(tmux_cmd list-panes -a -F '#{session_name}	#{window_index}	#{pane_id}	#{pane_pid}	g#{session_group}	x#{pane_title}	#{pane_current_path}' 2>/dev/null)" ||
     die "could not read panes from the tmux server — leaving the snapshot untouched"
+
+  # tmux lists a pane once for each session that shows its window: each
+  # session of a group, such as one `tmux new-session -t work` makes for a
+  # second view of `work`, and each session a window is linked into. A pane
+  # recorded under two sessions is restored twice, and the second copy opens
+  # the /resume picker on a session the first copy resumed. So the loop keeps
+  # each pane once. It keeps the pane under the session its group is named
+  # after, which is the session the others were made from, when that session
+  # lists it. Otherwise it keeps the pane under the first session that lists
+  # it. Strings rather than arrays, because bash 3.2 has no associative ones.
+  local owned=" " seen=" " sess widx pane_id pane_pid group
+  while IFS=$'\t' read -r sess widx pane_id pane_pid group _; do
+    [ "$sess" != "${group#g}" ] || owned+="$pane_id "
+  done <<<"$panes_raw"
 
   # What the previous snapshot recorded, as "<session id><tab><checkout>" lines.
   # A session launched inside a worktree that has since been deleted has no
@@ -2240,9 +2255,14 @@ cmd_save() {
   prev_repos="$(snapshot_repos "$SNAP_DIR/$STATE_NAME.json" 2>/dev/null || true)"
 
   local rows="" total=0 unresolved=0 unidentified=0 substantive=0 isolated=0 ambiguous=0
-  local sess widx pane_id pane_pid pane_path pane_title agent cpid tool uuid sname scwd sstatus cfg info info_rc active lcwd lcwd_rc live_cwd srepo
-  while IFS=$'\t' read -r sess widx pane_id pane_pid pane_title pane_path; do
+  local pane_path pane_title agent cpid tool uuid sname scwd sstatus cfg info info_rc active lcwd lcwd_rc live_cwd srepo
+  while IFS=$'\t' read -r sess widx pane_id pane_pid group pane_title pane_path; do
     [ -n "$pane_pid" ] || continue
+    case "$seen" in *" $pane_id "*) continue ;; esac
+    if [ "$sess" != "${group#g}" ]; then
+      case "$owned" in *" $pane_id "*) continue ;; esac
+    fi
+    seen+="$pane_id "
     pane_title="${pane_title#x}"
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
     [ -n "$agent" ] || continue

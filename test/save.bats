@@ -423,3 +423,50 @@ assert len(windows) == 1, windows
 assert windows[0]["name"] == "named" and windows[0]["layout"], windows[0]
 PY
 }
+
+# The sessions of a group show the same windows, and tmux lists each pane once
+# for every session that shows it. `tmux new-session -t work` makes such a
+# session, for a second view of `work`, and puts both in a group named `work`.
+@test "a pane that grouped sessions share is saved once, under the session the group is named after, and resumed once" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  # Listed before `work` and after it.
+  tx new-session -d -s grp -t work
+  tx new-session -d -s xtra -t work
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "saved 1 pane(s) in 1 window(s)"
+  python3 - "$(snapshot)" "$a" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+found = [(s["name"], w["name"]) for s in d["sessions"] for w in s["windows"]
+         for p in w["panes"] if p["session_id"] == sys.argv[2]]
+assert found == [("work", "one")], found
+PY
+
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+  run tap restore
+  [ "$status" -eq 0 ]
+  wait_until 10 grep -q -- "--resume $a" "$HOME/stub-launches.log"
+  sleep 1
+  [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
+}
+
+@test "a grouped pane is saved under the first session that lists it once its group's own session is gone" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  tx new-session -d -s grp -t work
+  tx new-session -d -s xtra -t work
+  tx kill-session -t work
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "saved 1 pane(s) in 1 window(s)"
+  python3 - "$(snapshot)" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [s["name"] for s in d["sessions"]] == ["grp"], d["sessions"]
+PY
+}
