@@ -5,8 +5,9 @@
 #   tmux-agent-panes-daemon start|stop|status|restart [--if-other-copy]
 #
 # restart --if-other-copy restarts the timer only when it runs from another copy
-# of this script, which is how the Claude Code plugin's hook replaces a timer
-# from an older version without replacing its own.
+# of this script that is older than this one, or whose files are gone. That is
+# how the Claude Code plugin's hook replaces a timer from an older version
+# without replacing its own, or a newer one.
 #
 # Why a timer, when a save already runs on SessionStart:
 #
@@ -358,7 +359,8 @@ start_daemon() {
 # this script, which it checks under the lock. Several Claude Code sessions
 # starting at once each run the plugin's hook, which each find the old timer,
 # and without the check each would replace the timer the one before had
-# just started.
+# just started. The other copy also has to be older than this one, or gone,
+# as copy_is_older says.
 restart_daemon() {
   local if_other=0 arg running
   for arg in "$@"; do
@@ -374,10 +376,17 @@ restart_daemon() {
   }
   local rc=0
   if [ "$if_other" -eq 1 ] && is_running_here &&
-     running="$(timer_script_of "$(cat "$PIDFILE" 2>/dev/null)")" && [ "$running" -ef "$SELF" ]; then
-    echo "Daemon is already running from this copy (PID: $(cat "$PIDFILE"))"
-    release_start_lock
-    return 0
+     running="$(timer_script_of "$(cat "$PIDFILE" 2>/dev/null)")"; then
+    if [ "$running" -ef "$SELF" ]; then
+      echo "Daemon is already running from this copy (PID: $(cat "$PIDFILE"))"
+      release_start_lock
+      return 0
+    fi
+    if ! copy_is_older "$running"; then
+      echo "Daemon is running from $running, version ${COPY_VERSION_THEIRS:-unknown}, which isn't older than this copy, version ${COPY_VERSION_OURS:-unknown} — leaving it running (PID: $(cat "$PIDFILE"))"
+      release_start_lock
+      return 0
+    fi
   fi
   # Bail if the old daemon outlived `stop`: it kept its pidfile on purpose, so a
   # start would report "already running" and restart would exit 0 having
@@ -392,6 +401,58 @@ restart_daemon() {
   fi
   release_start_lock
   return "$rc"
+}
+
+# True when the timer whose script is $1 runs from a copy that restart
+# --if-other-copy should replace: one whose files are gone, or one older than
+# this copy. A plugin update leaves the previous version's directory in place
+# for some days, and a session still loaded with it runs its hook from there
+# when it is cleared or compacts. Replacing any other copy would let that
+# session put the previous version's timer back, and its saves would drop the
+# panes that version doesn't know. Two copies of one version, such as one
+# installed for each config directory, would replace each other's timer on
+# every session start.
+#
+# Each copy's version is read from the VERSION line of the tool beside its
+# script, without running it. A copy whose script or tool is gone counts as
+# older. A version that can't be read, on either side, doesn't, so a timer
+# that may be newer is left running. Sets COPY_VERSION_OURS and
+# COPY_VERSION_THEIRS for the message.
+COPY_VERSION_OURS="" COPY_VERSION_THEIRS=""
+copy_is_older() {
+  local tool
+  tool="$(dirname "$1")/tmux-agent-panes"
+  { [ -e "$1" ] && [ -e "$tool" ]; } || return 0
+  COPY_VERSION_OURS="$(copy_version "$(dirname "$SELF")/tmux-agent-panes")"
+  COPY_VERSION_THEIRS="$(copy_version "$tool")"
+  [ -n "$COPY_VERSION_OURS" ] && [ -n "$COPY_VERSION_THEIRS" ] &&
+    version_lower "$COPY_VERSION_THEIRS" "$COPY_VERSION_OURS"
+}
+
+# The version in the VERSION line of tool script $1, or nothing.
+copy_version() {
+  awk -F'"' '/^VERSION="/ { print $2; exit }' "$1" 2>/dev/null || true
+}
+
+# True when version $1 is lower than version $2. A version is whole numbers
+# joined by dots, such as 0.3.0, compared number by number, with an optional
+# pre-release after a hyphen, such as 0.4.0-rc.1. A pre-release is lower than
+# the same numbers without one, and two pre-releases of the same numbers count
+# as equal. A version of any other form is neither lower nor higher.
+version_lower() {
+  local re='^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.-]+)?$' a b x y
+  { [[ "$1" =~ $re ]] && [[ "$2" =~ $re ]]; } || return 1
+  a="${1%%-*}" b="${2%%-*}"
+  while [ -n "$a" ] || [ -n "$b" ]; do
+    x="${a%%.*}" y="${b%%.*}"
+    if [ "$a" = "$x" ]; then a=""; else a="${a#*.}"; fi
+    if [ "$b" = "$y" ]; then b=""; else b="${b#*.}"; fi
+    x="$((10#${x:-0}))" y="$((10#${y:-0}))"
+    [ "$x" -eq "$y" ] || { [ "$x" -lt "$y" ]; return; }
+  done
+  case "$1" in *-*) ;; *) return 1 ;; esac
+  case "$2" in *-*) return 1 ;; esac
+  return 0
 }
 
 # The reasons not to start at all, each printed, and each a success rather than

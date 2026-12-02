@@ -241,3 +241,19 @@ log_has() { daemon_log | grep -qF "$1"; }
   refute_contains "$output" "forced"
   wait_until 5 bash -c "! kill -0 $(cat "$HOME/save.pid") 2>/dev/null"
 }
+
+@test "restart --if-other-copy compares versions number by number" {
+  run bash -c '
+    source "$1"
+    for pair in "0.3.0 0.3.1" "0.9.0 0.10.0" "0.4.0-rc.1 0.4.0" "1 1.0.1" "0.3.0 1.0.0"; do
+      set -- $pair
+      version_lower "$1" "$2" || echo "not lower: $pair"
+    done
+    for pair in "0.3.1 0.3.0" "0.3.0 0.3.0" "0.10.0 0.9.0" "0.4.0 0.4.0-rc.1" "0.4.0-rc.1 0.4.0-rc.2" "1.0 1" "dev 0.3.0" "0.3.0 dev"; do
+      set -- $pair
+      ! version_lower "$1" "$2" || echo "lower: $pair"
+    done
+    ! version_lower "" 0.3.0 || echo "lower: empty"' _ "$DAEMON"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
