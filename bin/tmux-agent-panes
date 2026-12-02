@@ -655,9 +655,14 @@ session_info_for_pid() {
 # config directory that is neither the default nor listed, which save skips.
 # With READ_UNLISTED_CONFIG_DIRS set, which only the check for running
 # sessions does, status 3 also prints the line from that directory's
-# registry, with an empty last field, when the environment names the
-# directory by an absolute path. A session there is running too, and restore
-# must not resume it a second time.
+# registry, with an empty last field. A session there is running too, and
+# restore must not resume it a second time. A relative path is relative to the
+# directory the claude process started in, which isn't known here, so the
+# default registry is read for it. That registry holds the process's entry
+# when the path names the default directory, as `.claude` does from HOME. An
+# entry counts only when its pid and start time match a live process: the
+# pane's own, or for a `claude attach` client, the background session it
+# attached to.
 # Returns 4, with the line still printed, when more than one directory holds
 # the entry. That happens when two of them share one sessions folder through a
 # symlink, and then nothing here says which one the pane runs under.
@@ -676,7 +681,7 @@ claude_session_for_pid() {
     return 0
   fi
   if [ "$rc" -eq 2 ]; then
-    if [ -n "$READ_UNLISTED_CONFIG_DIRS" ] && [ -n "$dir" ]; then
+    if [ -n "$READ_UNLISTED_CONFIG_DIRS" ]; then
       info="$(in_claude_dir "$dir" session_info_for_pid "$pid" || true)"
       [ -z "$info" ] || printf '%s\n' "$info$us"
     fi

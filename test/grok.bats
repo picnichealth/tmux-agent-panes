@@ -90,6 +90,22 @@ save_grok_pane() {
   refute_contains "$(launches)" "--resume"
 }
 
+@test "the tests' wait for a pane goes by its process, not by the command tmux reports" {
+  # When tmux can't read which program a pane runs, it reports the command the
+  # pane was started with. A pane whose process has exited is one such pane.
+  # pane_runs must not take that for a running grok, or a test can save before
+  # the stub has registered.
+  tx set-option -g remain-on-exit on
+  tx new-window -d -t work -n gone -c "$HOME" "grok --resume $(new_uuid)"
+  pane_dead() { [ "$(tx display-message -p -t work:gone '#{pane_dead}')" = 1 ]; }
+  wait_until 10 pane_dead
+  [ "$(tx display-message -p -t work:gone '#{pane_current_command}')" = grok ] ||
+    skip "this tmux doesn't report a dead pane's start command"
+
+  run pane_runs work:gone grok
+  [ "$status" -ne 0 ]
+}
+
 @test "a Grok session that received no prompt is not worth a snapshot of its own" {
   tx new-window -d -t work -n fresh -c "$HOME" "grok"
   wait_until 10 pane_runs work:fresh grok
