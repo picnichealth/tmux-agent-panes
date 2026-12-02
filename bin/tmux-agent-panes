@@ -358,9 +358,14 @@ comm_of() {
 # parentheses, which can hold spaces, such as Claude Code's "claude bg-spare",
 # so the fields are counted from after the last `)`, where the start time is
 # the 20th.
+#
+# On macOS it is `ps -o lstart=`, run under the C locale. Apple's ps writes the
+# date in the language of the locale, and the Python that compares it reads
+# only the English form, so in a German locale, for example, every registry
+# entry would be rejected.
 proc_start_of() {
   if [ "$UNAME" = "Darwin" ]; then
-    ps -p "$1" -o lstart= 2>/dev/null || true
+    LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null || true
   else
     local stat
     stat="$(cat /proc/"$1"/stat 2>/dev/null)" || return 0

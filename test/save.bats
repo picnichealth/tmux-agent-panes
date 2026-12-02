@@ -496,3 +496,45 @@ d = json.load(open(sys.argv[1]))
 assert [s["name"] for s in d["sessions"]] == ["grp"], d["sessions"]
 PY
 }
+
+# A ps that answers `-o lstart=` as Apple's does: in the language of the
+# locale that LC_ALL, LC_TIME or LANG selects, here German, and in English
+# under the C locale. Python reads only the English form.
+german_lstart_ps() {
+  mkdir -p "$BATS_TEST_TMPDIR/german-ps"
+  cat > "$BATS_TEST_TMPDIR/german-ps/ps" <<'SH'
+#!/bin/sh
+case "${LC_ALL:-${LC_TIME:-${LANG:-}}}" in
+  '' | C | POSIX) echo "Sat Jan 31 12:00:00 2026" ;;
+  *) echo "Sa 31 Jan 12:00:00 2026" ;;
+esac
+SH
+  chmod +x "$BATS_TEST_TMPDIR/german-ps/ps"
+}
+
+@test "on macOS in a German locale, a registry entry still matches its process" {
+  german_lstart_ps
+  a="$(new_uuid)"
+  printf '{"pid": 4242, "sessionId": "%s", "name": "n", "cwd": "/w", "procStart": "Sat Jan 31 12:00:00 2026", "status": "idle"}\n' \
+    "$a" > "$HOME/.claude/sessions/4242.json"
+  run env -u LC_ALL TZ=UTC LANG=de_DE.UTF-8 LC_TIME=de_DE.UTF-8 PATH="$BATS_TEST_TMPDIR/german-ps:$PATH" bash -c '
+    source "$1"
+    UNAME=Darwin
+    registry_session_for_pid 4242' _ "$TOOL"
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "$a"
+}
+
+# The same on a real Mac, where ps is Apple's. A pane whose registry entry
+# names another session than its command line, as after /clear, shows which
+# of the two save used.
+@test "on macOS in a German locale, save reads a pane's session from its registry entry" {
+  [ "$(uname)" = Darwin ] || skip "only macOS reads a process's start time from ps"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  set_registry_field "$a" sessionId "$b"
+  run env -u LC_ALL LANG=de_DE.UTF-8 LC_TIME=de_DE.UTF-8 "$TOOL" save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "claude $b"
+}
