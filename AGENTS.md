@@ -6,30 +6,38 @@ These rules apply to every agent working in this repository. [CONTRIBUTING.md](C
 
 Everything a person reads follows these rules: pull request titles and descriptions, commit messages, review comments, issue comments, the README and other documentation, code comments, and the messages the tool itself prints.
 
-- **Write clearly, for a skilled engineer who isn't an expert in every field.** Optimize for clarity over brevity. Explain causal chains step by step: "A triggers B, which causes C", not "A causes C" with the middle step left out.
+These rules are adapted from @benbuckman's writing guide, [`claude--voice.md`](https://github.com/benbuckman/benbuckman-claude-shared/blob/main/claude--voice.md) in [benbuckman/benbuckman-claude-shared](https://github.com/benbuckman/benbuckman-claude-shared), and from PicnicAI's internal style guide.
+
+- **Write clearly, for a skilled engineer who isn't an expert in every field.** Optimize for clarity over brevity. Explain causal chains step by step: "A triggers B, which causes C."
 - **Prefer plain, direct prose over compressed or jargony prose.** Compression takes many forms: semicolons that wedge two sentences into one, abbreviations, coined compound adjectives, and parentheticals that hide a cause. Each saves a few characters and makes the reader decompress it.
 - **One idea per sentence. Spend sentences freely.** A sentence that carries two or three ideas, such as an em-dash chain, a colon feeding a list of clauses, or a parenthetical with its own verb, makes the reader hold everything in mind until the grammar resolves. Split it. Caveats get their own sentences. Test: if the reader must remember two things before reaching the verb, split the sentence.
-  > ❌ "The timer saves every five minutes, but a save only writes a generation when content changed (pane titles excluded); stale entries are pruned."
+  > ❌ "Per-criterion confidence is a spectrum, so gate actions on the grade rather than on explicit-vs-implicit: high-confidence criteria can drive decisions; low-confidence (`inferred`) ones only produce a 'confirm?' comment."
   >
-  > ✅ "The timer saves every five minutes. A save writes a new generation only when the content changed. A change to a pane title alone doesn't count. Old generations are pruned."
-- **Two sentences, two periods.** Don't join two independent sentences with a semicolon. Semicolons are fine between list items that contain commas.
+  > ✅ "Treat explicitness as a confidence grade, not a binary. High-confidence criteria can drive decisions. Low-confidence ones should only produce a comment that asks a human to confirm."
+- **Two sentences, two periods.** Don't join two independent sentences with a semicolon. Use a period: "The fix shipped in PR 123. This PR extends it to push events." Semicolons are fine between list items that contain commas.
 - **Use sentence case for headings,** not title case.
 - **Don't introduce abbreviations or aliases.** If you use a name once, use the full name every time. A reader has to decode an alias at each use, and a search for the full name misses it. Established acronyms such as PR, CI and JSON are fine. Don't invent new ones.
-- **Verb phrases beat coined compound adjectives.** "The check is scoped to the selected server" is clearer than "the check is server-scoped".
-- **"Because" beats a parenthetical for cause and effect.** "The timer skips the save, because no agent pane is open" is clearer than "the timer skips the save (no agent pane is open)".
-- **Avoid emphatic intensifiers** such as *anywhere, at all, completely, absolutely, any, ever, not a single, nowhere, always, never* and *zero*. They amplify without adding information, and often read as aggressive. Test: if removing the word changes only the energy, not the meaning, cut it. Say "no behavior changes", not "zero behavior changes". Keep the word when it carries the claim, as in "this path has never been tested on macOS".
-- **The same test catches words that assert precision or obviousness the sentence already carries:** *exactly, precisely, actually, simply, just, clearly, obviously, of course.* "The snapshot keeps two fields" says as much as "exactly two fields". Keep *actually* only when the contrast is the point.
-- **Lead with the statement. Don't announce it first.** A clause like "this changes what counts:" or "here's where it gets interesting:" promises a fact and then delivers it after a colon. Delete the announcement and start with the fact.
-- **Say the operation, not a metaphor for it.** "Gate", "guard", "shield" and "pin" each stand for several operations, and the reader has to guess which. Name it: *filter to, set, check, skip, restrict to, select.* A dependency or ref pinned to an exact version is fine, because that is the tooling's own word.
-- **Don't borrow technical jargon for flavor,** especially a term whose everyday meaning inverts the technical one. "Orthogonal", "begs the question" and "strictly dominated" used loosely make a reader outside the source field guess, and sometimes guess wrong. Say it in plain words.
+- **Verb phrases, not compound adjectives.** "The new job is scoped to push events" is better than "the new job is event-scoped". "Capturing rendered HTML and text bodies" is better than "body capture (rendered HTML/text)".
+- **"Because" beats a parenthetical for cause and effect.** "PRs continue to operate as they do today, because every PR rebuilds the `main` baseline" is better than "PRs continue to operate as they do today (every PR rebuilds the `main` baseline)".
+- **Avoid emphatic intensifiers** such as *anywhere, at all, completely, absolutely, any, ever, not a single, nowhere, always, never* and *zero*. They amplify without adding information, and often read as aggressive. Test: if removing the word changes only the energy, not the meaning, cut it. Say "no backend changes", not "zero backend changes". Keep the word when it carries the claim, as in "this endpoint has **never** returned 200", a claim about its whole history.
+- **The same test catches words that assert precision or obviousness the sentence already carries:** *exactly, precisely, actually, simply, just, clearly, obviously, of course.* Keep *actually* only when the contrast is the point.
+- **Lead with the statement. Don't announce it first.** A clause like "narrows what counts", "changes the picture" or "is where it gets interesting" promises a fact and then delivers it after a colon or a dash. Delete the announcement and start with the fact.
+  > ❌ "The new retry setting narrows what counts: an upload now fails only after three attempts."
+  >
+  > ✅ "With the new retry setting, an upload fails only after three attempts."
+- **Say the operation, not a metaphor for it.** "Pin" stands for several verbs, and the reader has to guess which: "the query pins `user_id`" (filters to one user), "pin `createdAt`" (sets it), "the test pins that every foreign key has an index" (checks), "`ownerOnly` pins this to the author's own drafts" (restricts). Name the operation: *filter to, set, check, restrict to, fix at.* "Gate", "guard", "block" and "shield" have the same problem. A dependency or ref pinned to an exact version is fine, because that is the tooling's own word.
+  > ❌ "A read that pins one `user_id` and then an order is also wrong."
+  >
+  > ✅ "A query that filters to one `user_id` and one order is also wrong."
+- **Don't borrow technical jargon for flavor,** especially a term whose everyday meaning inverts the technical one. Calling a rejected option "strictly dominated", game theory's term for the option that loses on every axis, sounds as if it won. Say "worse on every axis, so never a contender". "Orthogonal", "begs the question" and "necessary and sufficient" used loosely cause the same trouble.
 - **Don't lean on stock metaphors.** For a fact a conclusion depends on, say *decisive, key, central, relevant* or *essential*, not "load-bearing".
-- **Don't use idioms as evidence.** "Battle-tested" and "put through its paces" perform confidence without stating it. Replace the idiom with the checkable fact behind it: "the suite passes on Ubuntu 24.04, Ubuntu 26.04 and macOS with bash 3.2". If there is no fact behind it, drop the claim.
-- **Don't perform honesty.** No "honestly", "frankly", "to be honest" or "candidly", in a sentence or a heading. State the claim plainly. Add a qualifier only when it changes how the reader should treat the claim, as in "not verified on macOS".
+- **Don't use idioms as evidence.** "Validated in anger", "battle-tested" and "put through its paces" perform confidence without stating it. Replace the idiom with the checkable fact behind it: "validated in anger" becomes "140 agents returned objects that conformed to these schemas". If there is no fact behind it, drop the claim.
+- **Don't perform honesty.** No "honestly", "frankly", "to be honest" or "candidly", in a sentence or a heading. State the claim plainly. Add a qualifier only when it changes how the reader should treat the claim, as in "I haven't verified this."
 - **Mark what was verified, and hedge what was inferred.** State a checked fact plainly, and say how it was checked. Say what an inference rests on. Over-hedging a verified fact misleads as much as stating a guess as fact.
-- **Don't quantify what wasn't measured.** No invented counts, percentages or time estimates. Describe the mechanism instead.
-- **Spend words where they change the meaning, not the volume.** "Tested on Linux in CI and on macOS by hand" beats "tested", because it says what was and wasn't covered.
+- **Don't quantify what wasn't measured.** No invented counts, percentages or time estimates. Describe the mechanism instead, such as "run a migration that flips one column".
+- **Spend words where they change the meaning, not the volume.** "Proven on staging against their UAT environment" beats "proven against UAT": there are two environments with two owners, and the short version blurs which is which.
 - **Name the loose ends.** A summary, PR description or status list includes what is unresolved, including what nobody has decided yet. A list that reads tidier than reality misleads the reader who acts on it.
-- **Give an open item an owner.** "This still needs to be decided" leaves nobody holding it. Ask the person directly: "Do you want to decide this here, or in a follow-up?"
+- **Give an open item an owner.** "We need to work out who owns it" leaves nobody holding it. Ask the person: "Do you want to do this, or should I?"
 - **Detail belongs in reference material.** A pull request description, a design note or the README is read deliberately and re-read later. Keep the evidence, the exact numbers, the alternatives considered and the risks there, so a reader can rebuild the reasoning without the author.
 
 ## Voice and attribution
