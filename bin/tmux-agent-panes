@@ -288,7 +288,13 @@ require_tmux() {
 # processes per pane on save, so going through the shim each time would cost
 # more than the work. A `python3` that is not a shim resolves to itself, so
 # this costs one extra spawn and changes nothing.
-PY_BIN="$(python3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
+#
+# Every call runs Python with -I, its isolated mode. Without it, Python puts
+# the directory the tool runs in first on its module path. A file there named
+# after a standard module, such as a json.py at the top of a cloned
+# repository, would then run in place of that module. -I also ignores the
+# PYTHON* environment variables. test/cli.bats checks that every call has it.
+PY_BIN="$(python3 -I -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
 { [ -n "$PY_BIN" ] && [ -x "$PY_BIN" ]; } || PY_BIN="python3"
 
 # A restore is "settling" for this long after it starts building panes. The
@@ -591,7 +597,7 @@ agent_pid_for_pane() {
 # <start>. Its own function because a here-document inside a command
 # substitution is parsed unreliably by bash 3.2, the macOS system bash.
 registry_entry_info() {
-  "$PY_BIN" - "$1" "$2" "$3" "$UNAME" <<'PY'
+  "$PY_BIN" -I - "$1" "$2" "$3" "$UNAME" <<'PY'
 import json, re, sys
 f, pid, start, uname = sys.argv[1:5]
 try:
@@ -762,7 +768,7 @@ attach_job_of_pid() {
 # fallback match for an entry that carries no jobId.
 bg_pids_for_job() {
   [ -d "$REGISTRY_DIR" ] || return 0
-  "$PY_BIN" - "$REGISTRY_DIR" "$1" <<'PY'
+  "$PY_BIN" -I - "$REGISTRY_DIR" "$1" <<'PY'
 import json, os, sys
 d, job = sys.argv[1:3]
 found = []
@@ -791,7 +797,7 @@ PY
 # the background. A function rather than inline in live_bg_job_for_session's
 # process substitution, for the bash 3.2 reason at snapshot_repos.
 bg_entries_for_session() {
-  "$PY_BIN" - "$REGISTRY_DIR" "$1" <<'PY'
+  "$PY_BIN" -I - "$REGISTRY_DIR" "$1" <<'PY'
 import json, os, re, sys
 d, sid = sys.argv[1:3]
 for name in os.listdir(d):
@@ -880,10 +886,10 @@ codex_session_for_pid() {
 codex_session_by_name() {
   local title="$1" cwd="$2" resumed="${3:-}" codex_home="${CODEX_HOME:-$HOME/.codex}" server id path
   [ -n "$title" ] && [ -n "$cwd" ] || return 2
-  server="$("$PY_BIN" -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' \
+  server="$("$PY_BIN" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' \
     "$codex_home/app-server-daemon/daemon.pid" 2>/dev/null)" || return 2
   [ "$(comm_of "$server")" = "codex" ] || return 2
-  id="$(open_paths_of "$server" | "$PY_BIN" -c '
+  id="$(open_paths_of "$server" | "$PY_BIN" -I -c '
 import glob, os, re, sqlite3, sys, urllib.parse
 
 home, title, cwd, resumed = sys.argv[1:5]
@@ -951,7 +957,7 @@ codex_session_from_open_files() {
     base="$(basename "$path" .jsonl)"
     uuid="$(printf '%s' "$base" | grep -oE "${UUID_RE}\$" || true)"
     [ -n "$uuid" ] || continue
-    owner="$(head -n 1 "$path" 2>/dev/null | "$PY_BIN" -c '
+    owner="$(head -n 1 "$path" 2>/dev/null | "$PY_BIN" -I -c '
 import json, sys
 try:
     print(json.loads(sys.stdin.readline()).get("payload", {}).get("session_id") or "")
@@ -1082,7 +1088,7 @@ codex_launch_cwd_for_session() {
   local f cwd
   f="$(codex_rollout_for_session "$1")"
   [ -n "$f" ] || return 1
-  cwd="$(head -n 1 "$f" 2>/dev/null | "$PY_BIN" -c '
+  cwd="$(head -n 1 "$f" 2>/dev/null | "$PY_BIN" -I -c '
 import json, sys
 try:
     print(json.loads(sys.stdin.readline()).get("payload", {}).get("cwd") or "")
@@ -1135,7 +1141,7 @@ launch_cwd_for_session() {
   # `set -o pipefail` the SIGPIPE that follows becomes the pipeline's status —
   # which would report a read failure on exactly the long transcripts the bound
   # exists for. The scan is over at most 200 lines either way.
-  cwd="$(head -n 200 "$f" 2>/dev/null | "$PY_BIN" -c '
+  cwd="$(head -n 200 "$f" 2>/dev/null | "$PY_BIN" -I -c '
 import json, sys
 found = ""
 for line in sys.stdin:
@@ -1504,7 +1510,7 @@ grok_sessions_for_pid() {
   [ -f "$file" ] || return 1
   start="$(proc_start_of "$1")"
   [ -n "$start" ] || return 1
-  "$PY_BIN" - "$file" "$1" "$start" "$UNAME" "$UUID_RE" <<'PY'
+  "$PY_BIN" -I - "$file" "$1" "$start" "$UNAME" "$UUID_RE" <<'PY'
 import datetime, json, re, sys
 path, pid, start, uname, uuid_re = sys.argv[1:6]
 try:
@@ -1605,7 +1611,7 @@ agent_grok_launch_cwd() {
   local dir cwd
   dir="$(grok_session_dir "$1")"
   { [ -n "$dir" ] && [ -f "$dir/summary.json" ]; } || return 1
-  cwd="$("$PY_BIN" -c '
+  cwd="$("$PY_BIN" -I -c '
 import json, sys
 info = json.load(open(sys.argv[1])).get("info")
 cwd = info.get("cwd") if isinstance(info, dict) else None
@@ -1623,7 +1629,7 @@ agent_grok_has_activity() {
   local dir
   dir="$(grok_session_dir "$1")"
   [ -n "$dir" ] || return 1
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import json, sys
 try:
     turn = json.load(open(sys.argv[1])).get("next_trace_turn")
@@ -1673,7 +1679,7 @@ agy_conversations_for_pid() {
 # A conversation it doesn't list, or a database that can't be read, leaves the
 # conversation in.
 agy_top_level_conversations() {
-  "$PY_BIN" - "$(agy_home)/conversation_summaries.db" "$@" <<'PY'
+  "$PY_BIN" -I - "$(agy_home)/conversation_summaries.db" "$@" <<'PY'
 import sqlite3, sys, urllib.parse
 path, ids = sys.argv[1], sys.argv[2:]
 children = set()
@@ -1695,7 +1701,7 @@ PY
 # becomes the pane's name, because agy leaves the pane's title alone, and list
 # would otherwise show the same host name for every agy pane.
 agy_conversation_title() {
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import sqlite3, sys, urllib.parse
 try:
     db = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True)
@@ -1749,7 +1755,7 @@ agent_antigravity_launch_cwd() {
   local db
   db="$(agy_home)/conversation_summaries.db"
   [ -f "$db" ] || return 1
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import json, sqlite3, sys, urllib.parse
 path, conversation = sys.argv[1:3]
 try:
@@ -1781,7 +1787,7 @@ agent_antigravity_has_activity() {
   local file
   file="$(agy_home)/conversations/$1.db"
   [ -f "$file" ] || return 1
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import sqlite3, sys, urllib.parse
 try:
     db = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True)
@@ -1859,7 +1865,7 @@ LOCK_STALE_SECONDS=60
 # way depends on the find. macOS's rounds up, and some Linux builds, such as
 # bfs, round down, so `-mmin +1` would fire anywhere from one to two minutes.
 age_seconds() {
-  "$PY_BIN" - "$1" <<'PY'
+  "$PY_BIN" -I - "$1" <<'PY'
 import os, sys, time
 try:
     print(int(time.time() - os.stat(sys.argv[1]).st_mtime))
@@ -1874,7 +1880,7 @@ PY
 # Ubuntu 26.04's mkdir, from uutils coreutils 0.10.0, lets two copies racing to
 # create one directory both report success.
 make_lock_dir() {
-  "$PY_BIN" -c 'import os, sys; os.mkdir(sys.argv[1])' "$1" 2>/dev/null
+  "$PY_BIN" -I -c 'import os, sys; os.mkdir(sys.argv[1])' "$1" 2>/dev/null
 }
 
 acquire_snapshot_lock() {
@@ -1947,7 +1953,7 @@ release_snapshot_lock() { cleanup_snapshot_lock; }
 # overwrite a same-second generation, which a burst of saves after a restore
 # produces.
 write_generation() {
-  "$PY_BIN" - "$1" "$SNAP_DIR" "$2" <<'PY'
+  "$PY_BIN" -I - "$1" "$SNAP_DIR" "$2" <<'PY'
 import datetime, errno, os, sys
 src, snapdir, name = sys.argv[1:4]
 ts = datetime.datetime.now(datetime.timezone.utc)
@@ -2085,7 +2091,7 @@ prune_generations() {
 # number of 1 or more, and nothing for a file that can't be parsed, which the
 # caller's own reader then reports.
 snapshot_version_of() {
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
@@ -2116,7 +2122,7 @@ refuse_newer_snapshot() {
 # one. A missing "version" counts as 1, so the first save after an upgrade
 # writes no generation just for adding the field.
 snapshots_match_except_status() {
-  "$PY_BIN" - "$1" "$2" <<'PY'
+  "$PY_BIN" -I - "$1" "$2" <<'PY'
 import json, sys
 
 def load(path):
@@ -2146,7 +2152,7 @@ PY
 # parenthesis in the Python can end the substitution early, and the script then
 # fails to parse at all. Keep every heredoc out of $(...) for the same reason.
 snapshot_repos() {
-  TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" "$PY_BIN" - "$1" <<'PY'
+  TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" "$PY_BIN" -I - "$1" <<'PY'
 import json, os, sys
 try:
     state = json.load(open(sys.argv[1]))
@@ -2414,7 +2420,7 @@ cmd_save() {
   #   generation of each change it saved, so the newer file isn't lost, and a
   #   save that refused would leave the timer saving nothing.
   TAP_LAYOUTS="$layouts" TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
-    "$PY_BIN" - "$staged" "$rowsfile" <<'PY'
+    "$PY_BIN" -I - "$staged" "$rowsfile" <<'PY'
 import json, os, re, sys, tempfile
 out, rowsfile = sys.argv[1:3]
 
@@ -2481,8 +2487,8 @@ PY
   cleanup_save_rowsfile
 
   local win_count pane_count
-  win_count="$("$PY_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(s["windows"]) for s in d["sessions"]))' "$staged")"
-  pane_count="$("$PY_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(w["panes"]) for s in d["sessions"] for w in s["windows"]))' "$staged")"
+  win_count="$("$PY_BIN" -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(s["windows"]) for s in d["sessions"]))' "$staged")"
+  pane_count="$("$PY_BIN" -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(w["panes"]) for s in d["sessions"] for w in s["windows"]))' "$staged")"
 
   if [ -f "$primary" ] && cmp -s "$staged" "$primary"; then
     rm -f "$staged"; release_snapshot_lock
@@ -2517,7 +2523,7 @@ PY
 # while working). Left on, the filter matches no session, and the pane sits in
 # an empty picker.
 title_for_resume() {
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import re, sys
 t = re.sub(r"^(\[[^\]]*\]\s*)+", "", sys.argv[1])
 print(re.sub(r"^[\u2733\u2800-\u28ff]\s*", "", t).strip())
@@ -2742,7 +2748,7 @@ restore_plan() {
   for entry in $AGENT_KINDS; do kinds="$kinds ${entry%%:*}"; done
   TAP_LIVE_PANES="$2" TAP_ONLY_SESSION="$3" TAP_CONFIG_DIRS="$4" TAP_CONFIG_DIRS_FILE="$CONFIG_DIRS_FILE" \
     TAP_AGENT_KINDS="$kinds" \
-    "$PY_BIN" - "$1" <<'PY'
+    "$PY_BIN" -I - "$1" <<'PY'
 import json, os, re, shlex, sys
 # Only the ids are used. live_agent_panes also reports the window each live
 # session sits in, but a window's missing panes are deliberately not rejoined to
@@ -3046,7 +3052,7 @@ cmd_list() {
   # The empty-array guard is for bash 3.2, where "${gens[@]}" on an empty array
   # is an unbound-variable error under `set -u`.
   TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
-    "$PY_BIN" - "$show_all" "$primary" ${gens[@]+"${gens[@]}"} <<'PY'
+    "$PY_BIN" -I - "$show_all" "$primary" ${gens[@]+"${gens[@]}"} <<'PY'
 import json, os, sys, time
 
 show_all = sys.argv[1] == "1"
@@ -3220,7 +3226,7 @@ PY
 # $HOME, the project's .claude/settings.json is the user's. Its plugin setting
 # is still applied at every position, because a later one takes precedence.
 claude_hook_sources() {
-  "$PY_BIN" - "$@" <<'PY'
+  "$PY_BIN" -I - "$@" <<'PY'
 import json, os, sys
 
 def strings(v):
@@ -3319,7 +3325,7 @@ claude_save_triggers() {
 # problem or warning, its code, its message. A finding of kind `snapshot`
 # marks where the snapshot check's own findings, in TAP_DOCTOR_SNAPSHOT, go.
 doctor_json() {
-  "$PY_BIN" - "$@" <<'PY'
+  "$PY_BIN" -I - "$@" <<'PY'
 import json, os, subprocess, sys
 
 env = os.environ
@@ -3990,7 +3996,7 @@ cmd_doctor() {
         TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_CONFIG_DIRS="$listed" \
         TAP_UNKNOWN_CONFIG="$unknown_config" TAP_DOCTOR_JSON="$as_json" \
         TAP_SNAP_DIR_EXISTS="$snap_dir_exists" \
-        "$PY_BIN" - "$SNAP_DIR" <<'PY'
+        "$PY_BIN" -I - "$SNAP_DIR" <<'PY'
 import glob, json, os, re, shlex, sys, time
 snap_dir = sys.argv[1]
 as_json = os.environ.get('TAP_DOCTOR_JSON') == '1'

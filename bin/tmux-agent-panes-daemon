@@ -443,6 +443,9 @@ start_allowed() {
 #
 # While the lock is held, a trap removes it if the start or restart is
 # interrupted, so the next start doesn't wait for it to go stale.
+#
+# Both helpers below run Python with -I, for the reason the tool gives where it
+# sets PY_BIN.
 STARTLOCK="${PIDFILE}.starting"
 STARTLOCK_STALE_SECONDS=60
 STARTLOCK_HELD=0
@@ -453,7 +456,7 @@ release_start_lock() {
   rmdir "$STARTLOCK" 2>/dev/null || true
 }
 age_seconds() {
-  python3 -c 'import os, sys, time
+  python3 -I -c 'import os, sys, time
 try:
     print(int(time.time() - os.stat(sys.argv[1]).st_mtime))
 except OSError:
@@ -462,7 +465,7 @@ except OSError:
 # Exits 1 when the directory already exists, and with another non-zero status
 # when it can't be created at all, such as when python3 is missing.
 make_lock_dir() {
-  python3 -c 'import os, sys
+  python3 -I -c 'import os, sys
 try:
     os.mkdir(sys.argv[1])
 except FileExistsError:

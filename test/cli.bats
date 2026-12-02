@@ -57,3 +57,48 @@ teardown() { cleanup; }
   # with the agent kinds.
   [ "${#lines[@]}" -lt 40 ]
 }
+
+# A json.py that records each run in HOME, then hands back the real module, so
+# the tool works the same whether or not it ran. A cloned repository can hold
+# one at its top level.
+plant_json_py() {
+  mkdir -p "$1"
+  cat > "$1/json.py" <<'PY'
+import os, sys
+open(os.path.join(os.environ["HOME"], "json-py-ran." + str(os.getpid())), "w").write("ran\n")
+from importlib import import_module
+sys.path = [p for p in sys.path if p not in ("", os.getcwd())]
+del sys.modules["json"]
+real = import_module("json")
+sys.modules["json"] = real
+globals().update(real.__dict__)
+PY
+}
+json_py_runs() { find "$HOME" -maxdepth 1 -name 'json-py-ran.*' | wc -l | tr -d ' '; }
+
+@test "a json.py in the directory the tool runs in isn't imported" {
+  start_server
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  plant_json_py "$BATS_TEST_TMPDIR/cloned"
+  # Only the tool's own Python runs from here on. The panes run in HOME.
+  cd "$BATS_TEST_TMPDIR/cloned"
+  run tap save
+  [ "$status" -eq 0 ]
+  run tap list
+  [ "$status" -eq 0 ]
+  run tap doctor
+  tx kill-server
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(json_py_runs)" -eq 0 ]
+}
+
+# A static check, because the timer's own Python imports only modules that
+# load before the current directory is searched, so no planted file shows that
+# a call there lacks -I.
+@test "every Python call in the scripts runs in isolated mode" {
+  run grep -nE '("\$PY_BIN"|python3)[[:space:]]+-([^I]|$)' "$TOOL" "$DAEMON" "$REPO/scripts/session-start"
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+}
