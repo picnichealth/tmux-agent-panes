@@ -1466,12 +1466,21 @@ agent_codex_live_sessions() {
   fi
   # A process holding more than one session's rollout is saved with no id,
   # but every one of those sessions is running, so none may be resumed.
+  local found=0
   while IFS= read -r candidate; do
     # A second read can find one session left, printed with its rollout
     # path after a unit separator, and that session is running too.
     candidate="${candidate%%"$us"*}"
-    [ -z "$candidate" ] || printf '%s\n' "$candidate"
+    [ -n "$candidate" ] || continue
+    printf '%s\n' "$candidate"
+    found=1
   done < <(codex_session_from_open_files "$1" || true)
+  # With neither, the id in the command line counts, as it does for the other
+  # kinds. save leaves it out when the lookup by name fails with 2, because it
+  # can be stale. Here a stale id can only stop a resume, which is the safe
+  # direction, and the id of a client that restore started with `codex resume`
+  # stops the next restore from resuming that session a second time.
+  [ "$found" -eq 1 ] || uuid_from_pid "$1" resume
 }
 
 agent_codex_launch_cwd() { codex_launch_cwd_for_session "$1"; }

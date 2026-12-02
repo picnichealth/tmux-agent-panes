@@ -189,6 +189,33 @@ two_codex_running() { [ "$(pgrep -f "$HOME/.stub/sleepers/codex" | wc -l | tr -d
   refute_contains "$(launches)" "codex resume"
 }
 
+# A client restore started with `codex resume <id>`, while no server pid file
+# lets save match it by name. save records no id for it, because the id in
+# its command line can be stale. restore counts that id as running all the
+# same, as it does for the other kinds: a stale id can only stop a resume.
+@test "restore doesn't resume a session a restored Codex client runs when the name lookup can't run" {
+  id="$(new_uuid)"; write_rollout "$id" "$HOME" >/dev/null
+  write_thread "$id" "Fix the tests" "$HOME"
+  mkdir -p "$(SNAPSHOT_DIR)"
+  python3 - "$(snapshot)" "$HOME" "$id" <<'PY'
+import json, sys
+path, home, sid = sys.argv[1:4]
+panes = [{"session_id": sid, "name": None, "cwd": home, "repo": "",
+          "title": "Fix the tests | project", "active": True, "tool": "codex", "status": None}]
+json.dump({"version": 1, "sessions": [{"name": "work", "windows": [
+    {"index": "1", "name": "cx", "layout": "", "panes": panes}]}]}, open(path, "w"))
+PY
+  codex_client_pane cx "Fix the tests | project" "resume $id"
+  wait_until 10 pane_runs work:cx codex
+  # No server has started, so there is no pid file to find it by.
+  [ ! -e "$HOME/.codex/app-server-daemon/daemon.pid" ]
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  refute_contains "$(launches)" "codex resume $id"
+}
+
 @test "doctor counts a live Codex client's session" {
   id="$(new_uuid)"; rollout="$(write_rollout "$id" "$HOME")"
   write_thread "$id" "Fix the tests" "$HOME"
