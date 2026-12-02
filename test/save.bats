@@ -538,3 +538,48 @@ SH
   [ "$status" -eq 0 ]
   assert_contains "$(snapshot_panes)" "claude $b"
 }
+
+# A wrapper script named claude, which runs the CLI as a child rather than
+# exec'ing it, with lines $1... as its body. On Linux a script's process is
+# named after the script, so the wrapper is the shallowest process named
+# claude in its pane. It has no registry entry, and its command line keeps the
+# --resume id it started with.
+claude_wrapper() {
+  mkdir -p "$HOME/wrap"
+  { echo '#!/bin/bash'; printf '%s\n' "$@"; } > "$HOME/wrap/claude"
+  chmod +x "$HOME/wrap/claude"
+}
+
+@test "a wrapper named claude that runs the CLI as a child is saved with the child's session" {
+  claude_wrapper "$(printf '%q' "$REPO/test/stubs/claude") \"\$@\""
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  tx new-window -d -t work -n wrapped -c "$HOME" "$HOME/wrap/claude --resume $a"
+  wait_until 10 claude_running "$a"
+  # What /clear or /resume does: the entry names another session than the
+  # command line.
+  set_registry_field "$a" sessionId "$b"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "claude $b"
+  refute_contains "$(snapshot_panes)" "claude $a"
+}
+
+@test "a wrapper named claude with two Claude children is saved by its own command line" {
+  [ "$(uname)" = Linux ] || skip "macOS names a script's process after its interpreter, so the wrapper isn't taken for Claude"
+  a="$(new_uuid)"; b="$(new_uuid)"; c="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"; write_transcript "$c" "$HOME"
+  stub="$(printf '%q' "$REPO/test/stubs/claude")"
+  claude_wrapper "$stub --resume $b &" "$stub --resume $c &" "wait"
+  tx new-window -d -t work -n wrapped -c "$HOME" "$HOME/wrap/claude --resume $a"
+  wait_until 10 claude_running "$b"
+  wait_until 10 claude_running "$c"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  # Either child could be the session the pane shows, so neither is taken.
+  assert_contains "$(snapshot_panes)" "claude $a"
+  refute_contains "$(snapshot_panes)" "$b"
+  refute_contains "$(snapshot_panes)" "$c"
+}
