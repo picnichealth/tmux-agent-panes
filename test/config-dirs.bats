@@ -178,8 +178,9 @@ json.dump({"version": 1, "sessions": [{"name": "work", "windows": [{
 PY
   # Started from HOME with CLAUDE_CONFIG_DIR=.claude, so it writes the default
   # registry, though the environment names a relative directory that save
-  # treats as private. It now runs session a, as after the /resume picker: its
-  # entry names a, and its command line names b.
+  # treats as private. It starts on session b, and its registry entry is then
+  # pointed at session a, as the /resume picker would point it. The stub keeps
+  # no session id on its command line, so nothing but the registry names a.
   tx new-window -d -t work -n other -c "$HOME" "CLAUDE_CONFIG_DIR=.claude claude --resume $b"
   wait_until 10 claude_running "$b"
   set_registry_field "$b" sessionId "$a"

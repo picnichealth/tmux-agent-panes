@@ -660,7 +660,9 @@ session_info_for_pid() {
 # directory the claude process started in, which isn't known here, so the
 # default registry is read for it. That registry holds the process's entry
 # when the path names the default directory, as `.claude` does from HOME. An
-# entry counts only when its pid and start time match the process's.
+# entry counts only when its pid and start time match a live process: the
+# pane's own, or for a `claude attach` client, the background session it
+# attached to.
 # Returns 4, with the line still printed, when more than one directory holds
 # the entry. That happens when two of them share one sessions folder through a
 # symlink, and then nothing here says which one the pane runs under.
