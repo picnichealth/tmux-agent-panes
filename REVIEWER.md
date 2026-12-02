@@ -50,7 +50,7 @@ When you report one of these, give the file and line and describe the kind of in
 
 ## Commits and pull requests
 
-- Flag a session link, a session-ID trailer, or other agent metadata in a commit message or the pull request description, beyond a `Co-Authored-By:` trailer. `AGENTS.md` asks for that, and the Private information section's exception for agent-session links doesn't cover it, because that exception is about privacy only.
+- Flag a session link, a session-ID trailer, or other agent metadata in a commit message, or in the pull request's title or description. `AGENTS.md` allows only a `Co-Authored-By:` trailer. The Private information section's exception for agent-session links is about privacy only, so it doesn't apply here. A plain sentence saying that an assistant helped, which `CONTRIBUTING.md` asks for, isn't agent metadata.
 
 ## Documentation
 

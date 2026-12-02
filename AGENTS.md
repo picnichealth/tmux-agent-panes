@@ -10,7 +10,7 @@ These rules are adapted from @benbuckman's writing guide, [`claude--voice.md`](h
 
 - **Write clearly, for a skilled engineer who isn't an expert in every field.** Optimize for clarity over brevity. Explain causal chains step by step: "A triggers B, which causes C."
 - **Prefer plain, direct prose over compressed or jargony prose.** Compression takes many forms: semicolons that wedge two sentences into one, abbreviations, coined compound adjectives, and parentheticals that hide a cause. Each saves a few characters and makes the reader decompress it.
-- **One idea per sentence. Spend sentences freely.** A sentence can carry two or three ideas. Common forms are an em-dash chain, a colon feeding a list of clauses, and a parenthetical with its own verb. Each one makes the reader hold everything in mind until the grammar resolves. Split it. Caveats get their own sentences. Test: if the reader must remember two things before reaching the verb, split the sentence.
+- **Put one idea in each sentence, and spend sentences freely.** Some sentences pack two or three ideas into one. Common forms are an em-dash chain, a colon feeding a list of clauses, and a parenthetical with its own verb. Each one makes the reader hold everything in mind until the grammar resolves. Split such a sentence. Caveats get their own sentences. Test: if the reader must remember two things before reaching the verb, split the sentence.
   > ❌ "Per-criterion confidence is a spectrum, so gate actions on the grade rather than on explicit-vs-implicit: high-confidence criteria can drive decisions; low-confidence (`inferred`) ones only produce a 'confirm?' comment."
   >
   > ✅ "Treat explicitness as a confidence grade, not a binary. High-confidence criteria can drive decisions. Low-confidence ones should only produce a comment that asks a human to confirm."
@@ -48,5 +48,5 @@ These rules are adapted from @benbuckman's writing guide, [`claude--voice.md`](h
 ## Markdown
 
 - **Link instead of naming.** A pull request number becomes a link to it, and a file path becomes a link to the file on `main`, or on the branch when the file exists only there.
-- **A short bold label that starts a bullet ends with a colon inside the bold:** `**Evidence:**`, not `**Evidence.**`. A bold sentence that starts a bullet, as in this file, ends with its own period.
+- **A short bold label that starts a bullet ends with a colon inside the bold:** `**Evidence:**`, not `**Evidence.**`. A bold sentence that starts a bullet ends with a period, or with a colon when an example or a list follows it.
 - **Don't hard-wrap Markdown.** GitHub wraps lines itself. Break only between paragraphs and list items.
