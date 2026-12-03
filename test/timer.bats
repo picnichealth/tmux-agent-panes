@@ -257,3 +257,65 @@ log_has() { daemon_log | grep -qF "$1"; }
   [ "$status" -eq 0 ]
   [ -z "$output" ]
 }
+
+@test "restart leaves a running timer alone when it couldn't start another" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  first="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
+  PATH="$(path_without timeout gtimeout)" TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" restart
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Neither 'timeout' nor 'gtimeout' is on PATH"
+  assert_contains "$output" "Leaving the running daemon alone (PID: $first)"
+  kill -0 "$first"
+  [ "$(timers_running)" -eq 1 ]
+}
+
+@test "with the opt-out marker, restart stops the timer and starts none" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  touch "$HOME/.claude/no-tmux-agent-panes"
+  run "$DAEMON" restart
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Daemon stopped"
+  assert_contains "$output" "disabled on this workspace"
+  wait_until 10 no_timer_running
+}
+
+@test "the opt-out marker stops a start, and a running timer's saves" {
+  touch "$HOME/.claude/no-tmux-agent-panes"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$DAEMON" start
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "disabled on this workspace"
+  [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
+
+  rm "$HOME/.claude/no-tmux-agent-panes"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 "$DAEMON" start >/dev/null
+  touch "$HOME/.claude/no-tmux-agent-panes"
+  wait_until 15 log_has "opted out ($HOME/.claude/no-tmux-agent-panes present) — skipping"
+}
+
+@test "status prints the running timer's interval, not the one in its own environment" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=7 "$DAEMON" start >/dev/null
+  run "$DAEMON" status
+  assert_contains "${lines[0]}" "interval 7s"
+}
+
+@test "restart makes the timer's state directory readable only by its owner" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" restart
+  [ "$status" -eq 0 ]
+  [ "$(mode_of "$HOME/.local/state/tmux-agent-panes")" = 700 ]
+}
+
+@test "the timer cuts its log back to the newest lines once it is twice as long" {
+  log="$BATS_TEST_TMPDIR/daemon.log"
+  run bash -c '
+    source "$1"
+    LOGFILE="$2" LOG_KEEP_LINES=3
+    seq 1 6 > "$LOGFILE"
+    trim_log
+    [ "$(wc -l < "$LOGFILE" | tr -d " ")" -eq 6 ] || echo "trimmed at 6"
+    seq 1 7 > "$LOGFILE"
+    trim_log
+    printf "%s " $(cat "$LOGFILE")
+    [ ! -e "$LOGFILE.trim" ] || echo "left $LOGFILE.trim"' _ "$DAEMON" "$log"
+  [ "$status" -eq 0 ]
+  [ "$output" = "5 6 7 " ]
+}
