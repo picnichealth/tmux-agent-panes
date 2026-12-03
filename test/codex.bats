@@ -35,6 +35,23 @@ launches() { cat "$HOME/stub-launches.log"; }
   assert_contains "$(launches)" ":: codex resume $id"
 }
 
+@test "a CODEX_HOME in the tool's own environment is carried into the launch line" {
+  export CODEX_HOME="$HOME/codex-elsewhere"
+  id="$(new_uuid)"; write_rollout "$id" "$HOME" >/dev/null
+  mkdir -p "$CODEX_HOME"
+  mv "$HOME/.codex/sessions" "$CODEX_HOME/sessions"
+  tx new-window -d -t work -n cx "CODEX_HOME=$CODEX_HOME codex resume $id"
+  wait_until 10 codex_running
+  tap save >/dev/null
+  assert_contains "$(snapshot_panes)" "codex $id"
+  tx kill-server
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  typed() { tx capture-pane -p -J -t work:1 | grep -q "env CODEX_HOME=$CODEX_HOME codex resume $id"; }
+  wait_until 10 typed
+}
+
 @test "two Codex panes saved with one session id resume it once" {
   id="$(new_uuid)"; write_rollout "$id" "$HOME" >/dev/null
   tx new-window -d -t work -n cx "codex resume $id"

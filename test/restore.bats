@@ -428,6 +428,118 @@ PY2
   [ "$(cd "$launched_in" && pwd -P)" = "$(cd "$d" && pwd -P)" ]
 }
 
+@test "a window name, a directory and a filter that end in ; are restored as written" {
+  # tmux ends a command at an argument that ends in `;`, and turns a final
+  # `\;` into `;`, so the test makes them with `\;`, as restore has to.
+  A="$(new_uuid)"; B="$(new_uuid)"
+  d="$HOME/semi;"; mkdir -p "$d"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$d"
+  w="$(tx new-window -d -P -F '#{window_id}' -t work -n 'build\;' -c "$HOME" "claude --resume $A")"
+  wait_until 10 claude_running "$A"
+  tx split-window -d -t "$w" -c "$d\\;" "claude --resume $B"
+  wait_until 10 claude_running "$B"
+  set_registry_field "$A" name "fix the build;"
+  set_registry_field "$A" sessionId ""
+  tap save >/dev/null
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "restored 1 window(s)"
+  [ "$(tx list-windows -t work -F '#{window_name}')" = 'build;' ]
+  wait_until 10 grep -qF -- ":: --resume fix the build;" "$HOME/stub-launches.log"
+  launched_in="$(sed -n "s/ :: --resume $B\$//p" "$HOME/stub-launches.log")"
+  [ "$(cd "$launched_in" && pwd -P)" = "$(cd "$d" && pwd -P)" ]
+}
+
+@test "a session whose name holds a backslash comes back as one session with every window" {
+  A="$(new_uuid)"; B="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  # tmux reports this name with its backslash doubled.
+  id="$(tx new-session -d -P -F '#{session_id}' -s 'a\b' -n one -c "$HOME" "claude --resume $A")"
+  wait_until 10 claude_running "$A"
+  tx new-window -d -t "$id:" -n two -c "$HOME" "claude --resume $B"
+  wait_until 10 claude_running "$B"
+  tap save >/dev/null
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "restored 2 window(s)"
+  [ "$(tx list-sessions | wc -l | tr -d ' ')" -eq 1 ]
+  [ "$(tx list-windows -a -F '#{window_name}' | tr '\n' ' ')" = "one two " ]
+  assert_contains "$(launches)" "--resume $A"
+  assert_contains "$(launches)" "--resume $B"
+}
+
+@test "the attach command restore prints quotes the session's name" {
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  tx new-session -d -s 'my $(work)' -c "$HOME" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  tap save >/dev/null
+  tx kill-server
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "attach with: tmux -L $SOCK attach -t my\\ \\\$\\(work\\)"
+}
+
+@test "restore marks itself as settling again before each window it builds" {
+  A="$(new_uuid)"; B="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  claude_window one "$A"
+  claude_window two "$B"
+  tap save >/dev/null
+  tx kill-server
+  # A tmux in front of the real one, which records how old the marker is at
+  # each new window, then makes it look old, as a long restore would.
+  mkdir -p "$BATS_TEST_TMPDIR/wrap"
+  cat > "$BATS_TEST_TMPDIR/wrap/tmux" <<EOF
+#!/bin/bash
+m="$(SNAPSHOT_DIR)/.state.restoring"
+case " \$* " in *" new-window "*)
+  python3 -c 'import os, sys, time; print(int(time.time() - os.path.getmtime(sys.argv[1])))' "\$m" >> "$HOME/marker-ages"
+  touch -t 202001010000 "\$m" ;;
+esac
+exec "$BATS_TEST_TMPDIR/path-tools/tmux" "\$@"
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/wrap/tmux"
+
+  PATH="$BATS_TEST_TMPDIR/wrap:$PATH" run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(wc -l < "$HOME/marker-ages" | tr -d ' ')" -eq 2 ]
+  while read -r age; do [ "$age" -lt 60 ]; done < "$HOME/marker-ages"
+}
+
+@test "a newline or a record separator in an edited snapshot can't add a pane that resumes a running session" {
+  sid="$(new_uuid)"; write_transcript "$sid" "$HOME"
+  claude_window live "$sid"
+  # The live pane, and a pane in another window whose title, and that
+  # window's name, each end a field early and name the live session.
+  python3 - "$(snapshot)" "$sid" "$HOME" <<'PY2'
+import json, os, sys
+path, sid, home = sys.argv[1:4]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+def pane(sid, title):
+    return {"session_id": sid, "name": None, "cwd": home, "repo": "", "title": title,
+            "active": True, "tool": "claude", "status": None}
+windows = [{"index": "1", "name": "live", "layout": "", "panes": [pane(sid, "live")]},
+           {"index": "2", "name": "w\nx\x1e1\x1ew\x1e\x1e1\x1e" + sid, "layout": "",
+            "panes": [pane(None, "t\x1e" + sid)]}]
+json.dump({"version": 1, "sessions": [{"name": "work", "windows": windows}]}, open(path, "w"))
+PY2
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "(1 session(s) already running)"
+  wait_until 10 grep -qF -- ":: --resume t $sid" "$HOME/stub-launches.log"
+  sleep 1
+  [ "$(grep -c -- "--resume $sid" "$HOME/stub-launches.log")" -eq 0 ]
+}
+
 @test "a pane whose directory is gone opens in its checkout" {
   make_checkout
   A="$(new_uuid)"; write_transcript "$A" "$CHECKOUT"
@@ -452,7 +564,7 @@ PY
   [ "$(cd "$launched_in" && pwd -P)" = "$(cd "$CHECKOUT" && pwd -P)" ]
 }
 
-@test "restore's messages show control characters in names and directories as escapes" {
+@test "restore's messages print no control character from a saved name or directory" {
   # A session id with no transcript, so restore warns, naming the pane, and a
   # directory that is gone, beside a checkout that isn't. The session's own
   # name is plain, because tmux 3.8 refuses one with a control character.
@@ -474,16 +586,17 @@ PY
   refute_contains "$output" $'\033'
 }
 
-@test "restore shows a control character in a session's name as an escape, in tmux's errors too" {
-  # tmux 3.8 refuses such a name, and earlier versions store it escaped, so
-  # restore can't find the session it made. Either way it fails, and says so.
+@test "restore writes each control character in a saved name as a space, as save does" {
+  # tmux 3.8 refuses a session name with a control character, so restore
+  # builds the session under the name save would have recorded.
   write_snapshot_with_escapes "$(new_uuid)"
   tx kill-server
 
   run tap restore
-  [ "$status" -ne 0 ]
-  assert_contains "$output" 'se\E]0;set-by-a-name\a'
+  [ "$status" -eq 0 ]
   refute_contains "$output" $'\033'
+  [ "$(tx list-sessions -F '#{session_name}')" = 'se ]0;set-by-a-name ' ]
+  [ "$(tx list-windows -a -F '#{window_name}')" = 'wi ]0;set-by-a-name ' ]
 }
 
 @test "restore reports a pane whose agent did not start" {

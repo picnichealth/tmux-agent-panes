@@ -45,10 +45,11 @@
 # prints the first 8 characters of each id, and the snapshot file holds the
 # whole id.
 #
-# A session that already has a live Claude is never resumed twice. restore
-# subtracts, by session id, every session already running in a tmux pane: all of
-# a window already up means the window is skipped, and some of it up means the
-# missing panes are built in a NEW window rather than beside the survivors —
+# A session that already has a live Claude in this tmux server is never resumed
+# twice. restore subtracts, by session id, every session already running in a
+# pane of the server: all of a window already up means the window is skipped,
+# and some of it up means the missing panes are built in a NEW window rather
+# than beside the survivors —
 # see README.md for why that is deliberate.
 #
 # Snapshots live in ~/.claude/tmux-snapshots — machine-local on purpose, NOT
@@ -1555,7 +1556,18 @@ agent_codex_unresolved_note() {
 # at a shell prompt, and Codex has no name-based picker to fall back to, so an
 # id we cannot use means a fresh codex instead.
 agent_codex_plan_launch() {
-  plan_launch_by_id "$2" "$3" codex codex resume "codex session" rollout codex_session_has_transcript
+  plan_launch_by_id "$2" "$3" codex "$(codex_command)" resume "codex session" rollout codex_session_has_transcript
+}
+
+# The command that starts Codex. A CODEX_HOME in this tool's own environment
+# decided which rollouts and state database were read, so the launch carries
+# it, as grok_command does for GROK_HOME.
+codex_command() {
+  if [ -n "${CODEX_HOME:-}" ] && [ "${CODEX_HOME%/}" != "${HOME%/}/.codex" ]; then
+    printf 'env CODEX_HOME=%s codex' "$(shell_quote "$CODEX_HOME")"
+  else
+    printf 'codex'
+  fi
 }
 
 # The Grok kind, for the Grok Build CLI. Grok keeps a registry of its running
@@ -2258,11 +2270,22 @@ PY
 }
 
 cmd_save() {
+  # save always records the whole server, so an argument such as --session
+  # would be ignored, and the save would replace the snapshot all the same.
+  [ $# -eq 0 ] || die "save takes no arguments — it records the whole tmux server, got '$(printable "$1")'"
   # Checked before it is used, because a value that isn't a number would read
   # as "still settling" on every save after a restore, and nothing would say so.
   case "$RESTORE_SETTLE_MINUTES" in
     '' | *[!0-9]*) die "TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES must be a whole number of minutes, got '$RESTORE_SETTLE_MINUTES'" ;;
   esac
+  # Checked before anything is written. prune_generations keeps this many, so
+  # 0, which can read as "no limit", would delete every generation, the one
+  # this save writes included.
+  case "$KEEP_GENERATIONS" in
+    '' | *[!0-9]*) die "TMUX_AGENT_PANES_KEEP_GENERATIONS must be a whole number of 1 or more, got '$(printable "$KEEP_GENERATIONS")'" ;;
+  esac
+  [ "$((10#$KEEP_GENERATIONS))" -ge 1 ] ||
+    die "TMUX_AGENT_PANES_KEEP_GENERATIONS must be a whole number of 1 or more, got '$KEEP_GENERATIONS'"
   mkdir -p "$SNAP_DIR"
   load_config_dirs
 
@@ -2638,12 +2661,25 @@ print(re.sub(r"^[\u2733\u2800-\u28ff]\s*", "", t).strip())
 ' "$1"
 }
 
+# Value $1 written so that tmux takes it as one argument. tmux ends a command
+# at an argument that ends in `;`, and starts the next command with the
+# argument after it. It also turns a final `\;` into `;`. So a final ; is
+# written as \;, which tmux turns back into ;. Every argument restore passes to
+# tmux that ends in text from the snapshot goes through this, and so does the
+# line send-keys types.
+tmux_arg() {
+  case "$1" in
+    *';') printf '%s\\;' "${1%;}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 # Value $1 written so that tmux takes it as is. tmux expands formats in the
 # values of -c, -s, -n and -T, and before 3.5 a #(command) in one runs the
 # command. A directory, a name or a title comes from the snapshot, and a
 # directory name can hold anything, so each # is doubled, which tmux expands
-# back to one #.
-tmux_literal() { printf '%s' "${1//\#/##}"; }
+# back to one #. A final ; is escaped too, as tmux_arg says.
+tmux_literal() { tmux_arg "${1//\#/##}"; }
 
 quote_resume_arg() {
   local q
@@ -2688,19 +2724,20 @@ live_agent_panes() {
   return 0
 }
 
-# restore_one_window <continue-busy> <session> <window-name> <layout> <saved-panes> <pane-row>...
+# restore_one_window <continue-busy> <session id> <window-name> <layout> <saved-panes> <pane-row>...
 # — build one window and launch its panes. <continue-busy> is 1 to give a pane
-# saved as busy CONTINUE_PROMPT, 0 otherwise. <saved-panes> is how many panes
-# the saved window had, which is more than the rows when some are already
-# running elsewhere. Prints the target on success.
+# saved as busy CONTINUE_PROMPT, 0 otherwise. <session id> is tmux's id for the
+# session, such as $3, which cmd_restore explains. <saved-panes> is how many
+# panes the saved window had, which is more than the rows when some are
+# already running elsewhere. Prints the window on success.
 #
 # It works in four steps: decide each pane's launch line, build every pane,
 # apply the layout, then type the launch lines and confirm them. Building every
 # pane before launching any means a window tmux has no room for is found while
 # its panes are still empty shells, and each agent starts at its final size.
 restore_one_window() {
-  local continue_busy="$1" sess="$2" wname="$3" layout="$4" saved_panes="$5"; shift 5
-  local target id sname cwd repo title tool status cfg label shown pid pickers=0 continued=0 attached=0
+  local continue_busy="$1" sess_id="$2" wname="$3" layout="$4" saved_panes="$5"; shift 5
+  local target where id sname cwd repo title tool status cfg label shown pid pickers=0 continued=0 attached=0
   local launches=() cwds=() titles=() tools=() panes=() unbuilt=()
 
   local row
@@ -2740,12 +2777,16 @@ restore_one_window() {
 
   # Build every pane. new-window and split-window get the pane's directory
   # with -c, so the shells start where their sessions belong. tmux's error
-  # names the session, so it is printed through printable.
-  if ! target="$(tmux_cmd new-window -P -F '#{session_name}:#{window_index}' -t "=$sess:" \
+  # names the session, so it is printed through printable. The window is
+  # targeted by its id from here on, and `where` names it in messages, as
+  # session:index.
+  if ! target="$(tmux_cmd new-window -P -F '#{window_id}	#{session_name}:#{window_index}' -t "$sess_id:" \
       -n "$(tmux_literal "${wname:-claude}")" -c "$(tmux_literal "${cwds[0]}")" 2>&1)"; then
     printf '%s\n' "$(printable "$target")" >&2
     return 1
   fi
+  where="${target#*$'\t'}"
+  target="${target%%$'\t'*}"
   panes+=("$(tmux_cmd list-panes -t "$target" -F '#{pane_id}' | head -1)")
   # Build at the size the window was saved at, which a saved layout starts
   # with ("cdd3,178x47,..."). A restore after the server died runs in a
@@ -2789,7 +2830,7 @@ restore_one_window() {
     if [ "${#unbuilt[@]}" -gt 0 ]; then
       tmux_cmd select-layout -t "$target" tiled 2>/dev/null || true
     elif [ -z "$layout" ] || [ "${#panes[@]}" != "$saved_panes" ] ||
-         ! tmux_cmd select-layout -t "$target" "$layout" 2>/dev/null; then
+         ! tmux_cmd select-layout -t "$target" "$(tmux_arg "$layout")" 2>/dev/null; then
       tmux_cmd select-layout -t "$target" even-horizontal 2>/dev/null || true
     fi
   fi
@@ -2798,7 +2839,7 @@ restore_one_window() {
 
   for i in "${!panes[@]}"; do
     tmux_cmd select-pane -t "${panes[$i]}" -T "$(tmux_literal "${titles[$i]}")"
-    tmux_cmd send-keys -t "${panes[$i]}" "${launches[$i]}" C-m
+    tmux_cmd send-keys -t "${panes[$i]}" "$(tmux_arg "${launches[$i]}")" C-m
   done
 
   # Confirm the launches instead of assuming them. send-keys is fire-and-forget
@@ -2826,7 +2867,7 @@ restore_one_window() {
   done
 
   if [ "${#unbuilt[@]}" -gt 0 ]; then
-    echo "  $target: tmux had no room for ${#unbuilt[@]} more pane(s); start each yourself:" >&2
+    echo "  $where: tmux had no room for ${#unbuilt[@]} more pane(s); start each yourself:" >&2
     for i in "${unbuilt[@]}"; do echo "      $i" >&2; done
   fi
   if [ "${#pending[@]}" -eq 0 ] && [ "${#unbuilt[@]}" -eq 0 ]; then
@@ -2834,11 +2875,11 @@ restore_one_window() {
     [ "$pickers" -eq 0 ] || note=" ($pickers via the /resume picker)"
     [ "$continued" -eq 0 ] || note="$note ($continued prompted to continue)"
     [ "$attached" -eq 0 ] || note="$note ($attached attached to a background session)"
-    echo "  $target: ${#panes[@]} pane(s)$note"
+    echo "  $where: ${#panes[@]} pane(s)$note"
     return 0
   fi
   if [ "${#pending[@]}" -gt 0 ]; then
-    echo "  $target: ${#live[@]} of ${#panes[@]} pane(s) came up; no agent in:" >&2
+    echo "  $where: ${#live[@]} of ${#panes[@]} pane(s) came up; no agent in:" >&2
     for i in "${pending[@]}"; do echo "      $(printable "${titles[$i]}")" >&2; done
   fi
   return 1
@@ -2879,6 +2920,15 @@ default_dir = os.path.join(os.path.expanduser("~"), ".claude")
 def shown(s):
     """s with each character that can't be printed written as a visible escape."""
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in s)
+
+
+def clean(field):
+    """field as a string, with a space for each character that ends a line or
+    a record, as save's clean() writes it. The shell splits this output into
+    windows at each newline, into fields at each \x1e and \x1f, so such a
+    character in an edited snapshot would add a window or a pane of its own,
+    which no check for running sessions saw."""
+    return re.sub("[\x00-\x1f\x7f\x85\u2028\u2029]", " ", str(field))
 
 
 def config_index(p):
@@ -2963,13 +3013,13 @@ for sess in d.get("sessions", []):
         # fields, which would shift cwd into the session-id slot.
         # A pane with no recorded tool is a claude one: every snapshot written
         # before codex panes existed is Claude-only.
-        rows = ["\x1f".join([(p.get(k) or "").replace("\x1f", " ")
+        rows = ["\x1f".join([clean(p.get(k) or "")
                              for k in ("session_id", "name", "cwd", "repo", "title")]
-                            + [(p.get("tool") or "claude").replace("\x1f", " "),
-                               (p.get("status") or "").replace("\x1f", " "),
+                            + [clean(p.get("tool") or "claude"), clean(p.get("status") or ""),
                                p["_config_index"]]) for p in keep]
-        lines.append("\x1e".join([sess["name"], win.get("index", ""), win.get("name", ""),
-                                  win.get("layout", ""), str(len(win.get("panes", []))), *rows]))
+        lines.append("\x1e".join([clean(sess["name"]), clean(win.get("index", "")),
+                                  clean(win.get("name", "")), clean(win.get("layout", "")),
+                                  str(len(win.get("panes", []))), *rows]))
 
 print(skipped, unlisted, unknown)
 for ln in lines:
@@ -3053,12 +3103,17 @@ cmd_restore() {
   fi
 
   # Mark the restore in flight so the saves the next few seconds will trigger —
-  # one per pane that comes up — do not record a half-rebuilt state.
+  # one per pane that comes up — do not record a half-rebuilt state. The mark
+  # is made again before each window below, because a restore of many windows
+  # can outlast the settle time that one mark gives.
   mkdir -p "$SNAP_DIR"
-  : > "$(restore_marker "$STATE_NAME")"
 
-  local line sess widx wname layout saved_panes created="" first_sess="" placeholders=""
-  local built=0 failed=0
+  # Each session is targeted by tmux's id for it, such as $3, not by its name.
+  # tmux reports a name with each backslash doubled, so the name save recorded
+  # isn't the one tmux matches, and new-session doubles it again. The ids of
+  # the sessions this restore found or made are kept beside their saved names.
+  local line sess sess_id widx wname layout saved_panes first_sess="" first_id="" placeholders="" made j
+  local built=0 failed=0 sess_names=() sess_ids=()
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     # Split the whole row at once. Piping the tail through `tr` into a
@@ -3070,22 +3125,30 @@ cmd_restore() {
     sess="${fields[0]}"; widx="${fields[1]}"; wname="${fields[2]}"; layout="${fields[3]}"
     saved_panes="${fields[4]}"
     local panes=("${fields[@]:5}")
+    : > "$(restore_marker "$STATE_NAME")"
 
-    if ! tmux_cmd has-session -t "=$sess" 2>/dev/null; then
-      # Detached, and remember the window tmux makes with it: an empty shell
-      # that would otherwise sit in front of the restored windows. tmux's
-      # error names the session, so it is printed through printable.
-      local placeholder
-      if ! placeholder="$(tmux_cmd new-session -d -P -F '#{window_id}' -s "$(tmux_literal "$sess")" 2>&1)"; then
-        printf '%s\n' "$(printable "$placeholder")" >&2
-        exit 1
+    sess_id=""
+    for ((j = 0; j < ${#sess_names[@]}; j++)); do
+      [ "${sess_names[$j]}" != "$sess" ] || { sess_id="${sess_ids[$j]}"; break; }
+    done
+    if [ -z "$sess_id" ]; then
+      sess_id="$(tmux_cmd display-message -p -t "=$sess:" '#{session_id}' 2>/dev/null || true)"
+      if [ -z "$sess_id" ]; then
+        # Detached, and remember the window tmux makes with it: an empty shell
+        # that would otherwise sit in front of the restored windows. tmux's
+        # error names the session, so it is printed through printable.
+        if ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$sess")" 2>&1)"; then
+          printf '%s\n' "$(printable "$made")" >&2
+          exit 1
+        fi
+        sess_id="${made%%$'\t'*}"
+        placeholders="${placeholders}${made#*$'\t'}"$'\n'
       fi
-      placeholders="${placeholders}${placeholder}"$'\n'
-      created="$created $sess"
+      sess_names+=("$sess"); sess_ids+=("$sess_id")
     fi
-    [ -n "$first_sess" ] || first_sess="$sess"
+    [ -n "$first_sess" ] || { first_sess="$sess"; first_id="$sess_id"; }
 
-    if restore_one_window "$continue_busy" "$sess" "$wname" "$layout" "$saved_panes" "${panes[@]}"; then
+    if restore_one_window "$continue_busy" "$sess_id" "$wname" "$layout" "$saved_panes" "${panes[@]}"; then
       built=$((built + 1))
     else
       failed=$((failed + 1))
@@ -3113,7 +3176,7 @@ cmd_restore() {
   # tmux_cmd's -u are therefore spelled out here. On attach, -u also has tmux
   # draw to the terminal in UTF-8 when the locale does not name it.
   local socket_flag=""
-  [ -z "$TMUX_SOCKET" ] || socket_flag=" -L $TMUX_SOCKET"
+  [ -z "$TMUX_SOCKET" ] || socket_flag=" -L $(shell_quote "$TMUX_SOCKET")"
   # An incomplete restore doesn't attach: the panes it couldn't build or start
   # are printed above, and tmux would cover them and replace this process's exit
   # status with its own. The same holds for a pane skipped because its config
@@ -3125,11 +3188,15 @@ cmd_restore() {
     # exec skips the EXIT trap, so the lock is released here.
     cleanup_restore_lock
     if [ -n "$TMUX_SOCKET" ]; then
-      exec tmux -u -L "$TMUX_SOCKET" attach -t "=$first_sess"
+      exec tmux -u -L "$TMUX_SOCKET" attach -t "$first_id"
     fi
-    exec tmux -u attach -t "=$first_sess"
+    exec tmux -u attach -t "$first_id"
   fi
-  echo "$summary — attach with: tmux${socket_flag} attach -t $(printable "$first_sess")"
+  # The name as tmux has it now, which can differ from the saved one, quoted
+  # for a shell to read back, because the line is printed for you to paste.
+  local attach_name
+  attach_name="$(tmux_cmd display-message -p -t "$first_id" '#{session_name}' 2>/dev/null || true)"
+  echo "$summary — attach with: tmux${socket_flag} attach -t $(shell_quote "${attach_name:-$first_sess}")"
   [ "$failed" -eq 0 ] || return 1
 }
 
@@ -3138,8 +3205,9 @@ cmd_list() {
   case "${1:-}" in
     --all) show_all=1 ;;
     "") ;;
-    *) die "unknown flag '$1' (list takes --all)" ;;
+    *) die "unknown flag '$(printable "$1")' (list takes --all)" ;;
   esac
+  [ $# -le 1 ] || die "list takes only --all, got '$(printable "$2")' too"
   [ -d "$SNAP_DIR" ] || { echo "no snapshots ($SNAP_DIR)"; return; }
   local primary="$SNAP_DIR/$STATE_NAME.json"
   [ -f "$primary" ] || { echo "no snapshot yet ($primary)"; return; }
@@ -3222,13 +3290,14 @@ def tree(sessions, common):
             # both would say the same thing twice. Show the name only once
             # someone has renamed the window to something meaningful.
             name = w.get("name") or ""
-            label = f":{idx}" if name in ("", f"{s['name']}_{idx}") else f":{idx}  {shown(name)}"
+            label = (f":{shown(str(idx))}" if name in ("", f"{s['name']}_{idx}")
+                     else f":{shown(str(idx))}  {shown(name)}")
             print(f"{'└─' if wlast else '├─'} {label}")
             pad = "   " if wlast else "│  "
             ps = w.get("panes", [])
             for pi, p in enumerate(ps):
                 plast = pi == len(ps) - 1
-                sid = (p.get("session_id") or "")[:8] or "—fresh—"
+                sid = shown(str(p.get("session_id") or "")[:8]) or "—fresh—"
                 # A pane whose session was never prompted has no transcript to
                 # resume, so restore opens the picker for it rather than the
                 # conversation. Worth seeing here, before you rely on it.
@@ -3237,7 +3306,7 @@ def tree(sessions, common):
                 # named, because which tool a pane will come back as is the one
                 # thing you cannot read off the name or the id.
                 if (p.get("tool") or "claude") != "claude":
-                    tag = f"  [{p['tool']}]" + tag
+                    tag = f"  [{shown(str(p['tool']))}]" + tag
                 # Panes saved as busy. restore --continue-busy prompts the busy
                 # panes of the current snapshot only, because it refuses --at,
                 # and skips one that resumes by name through the picker.
