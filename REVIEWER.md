@@ -10,14 +10,21 @@ Flag these:
 
 - **Private code and systems:** the name or path of a private repository, internal service, hostname, cluster, or development environment.
 - **Private work tracking:** a ticket ID, or a link to an issue tracker, chat, internal document, or dashboard.
-- **People:** a work email address, or a person's name outside a commit's authorship. Commits use GitHub `noreply` addresses.
+- **People:** a work email address, or a person's name outside a commit's authorship. New commits use GitHub `noreply` addresses. The older commits listed as accepted below are the exceptions.
 - **Customers and the business:** anything about patients, studies, sponsors, customers, or unreleased plans.
 - **Credentials:** tokens, keys, private notification topics, or anything that grants access.
 - **Real local data:** a real session ID, transcript, pane title, or snapshot in a fixture or an example. Use invented values.
 
 These are public, so don't flag them: the `picnichealth` GitHub organization and this repository's URLs, the copyright line in `LICENSE`, the contact in `CODE_OF_CONDUCT.md`, the Maintenance section of the README, and this repository's automated review comments, with their hidden markers and the labels the review adds.
 
-The maintainers have accepted these, so don't flag them either: the maintainer's own work address in the author field of commits GitHub created when merging, before 2026-11-18; the "Ben/Claude:" prefix on disposition lines in this repository's review comments, with the question codes beside it; and the attribution in `AGENTS.md`, which names the maintainer's GitHub account and his public writing guide, and mentions PicnicAI's internal style guide without linking to it.
+The maintainers have accepted these, so don't flag them either:
+
+- **The maintainer's work address:** in the author field of commits GitHub created when merging, before 2026-11-18.
+- **A contributor's former work address:** as the author and committer of four commits that force-pushes replaced on 2026-11-25. They were early pushes of the branches of [#17](https://github.com/picnichealth/tmux-agent-panes/pull/17) to [#20](https://github.com/picnichealth/tmux-agent-panes/pull/20), and those branches' Actions runs refer to them.
+- **The same contributor's personal address:** in the author field of the squash commits GitHub created when merging [#17](https://github.com/picnichealth/tmux-agent-panes/pull/17) to [#20](https://github.com/picnichealth/tmux-agent-panes/pull/20). It is the address on the contributor's public GitHub profile.
+- **The replaced commits on the first pull request's branch:** the commits that force-pushes replaced on the branch of [#1](https://github.com/picnichealth/tmux-agent-panes/pull/1) name an internal tool and the development environment. The maintainers reviewed them.
+- **Review comments:** the "Ben/Claude:" prefix on disposition lines in this repository's review comments, with the question codes beside it.
+- **The attribution in `AGENTS.md`:** it names the maintainer's GitHub account and his public writing guide, and mentions PicnicAI's internal style guide without linking to it.
 
 These are not private on their own, so don't flag them: generic file paths, such as a home directory or the layout of a checkout; the names of tools; and links to third-party services that only their owner can open, such as an agent-session link. A path, name, or link is still private when it shows something in the list above, such as an internal hostname, a private repository, or a work email.
 
