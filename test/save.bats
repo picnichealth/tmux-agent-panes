@@ -283,6 +283,32 @@ assert p["title"] == title, p
 PY
 }
 
+# tmux prints a newline in a pane's directory as is. A directory name holding
+# a newline and tab-separated fields would end the pane's row in a listing of
+# one pane per line, and add a row of its own. The forged row here names a
+# Claude session that runs outside tmux, by the pid of its process.
+@test "a directory name holding a newline and tabs adds no pane to the snapshot" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  b="$(new_uuid)"; write_transcript "$b" "$HOME"
+  ( cd "$HOME" && claude --resume "$b" >/dev/null 2>&1 3>&- & )
+  wait_until 10 claude_running "$b"
+  outside="$(basename "$(registry_file "$b")" .json)"
+  d="$HOME/repo"$'\n'"forged"$'\t'"7"$'\t'"%99"$'\t'"$outside"$'\t'"g"$'\t'"xForged title"$'\t'"/tmp"
+  mkdir -p "$d"
+  tx new-window -d -t work -n nl -c "$d" "claude --resume $a"
+  wait_until 10 claude_running "$a"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  python3 - "$(snapshot)" "$a" "$d" <<'PY2'
+import json, sys
+path, sid, cwd = sys.argv[1:4]
+d = json.load(open(path))
+panes = [(s["name"], p["session_id"]) for s in d["sessions"] for w in s["windows"] for p in w["panes"]]
+assert panes == [("work", sid)], panes
+PY2
+}
+
 @test "a line or record separator in a session name stays inside its own pane" {
   a="$(new_uuid)"; b="$(new_uuid)"
   write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
@@ -422,4 +448,138 @@ windows = [w for s in json.load(open(sys.argv[1]))["sessions"] for w in s["windo
 assert len(windows) == 1, windows
 assert windows[0]["name"] == "named" and windows[0]["layout"], windows[0]
 PY
+}
+
+# The sessions of a group show the same windows, and tmux lists each pane once
+# for every session that shows it. `tmux new-session -t work` makes such a
+# session, for a second view of `work`, and puts both in a group named `work`.
+@test "a pane that grouped sessions share is saved once, under the session the group is named after, and resumed once" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  # Listed before `work` and after it.
+  tx new-session -d -s grp -t work
+  tx new-session -d -s xtra -t work
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "saved 1 pane(s) in 1 window(s)"
+  python3 - "$(snapshot)" "$a" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+found = [(s["name"], w["name"]) for s in d["sessions"] for w in s["windows"]
+         for p in w["panes"] if p["session_id"] == sys.argv[2]]
+assert found == [("work", "one")], found
+PY
+
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+  run tap restore
+  [ "$status" -eq 0 ]
+  wait_until 10 grep -q -- "--resume $a" "$HOME/stub-launches.log"
+  sleep 1
+  [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
+}
+
+@test "a grouped pane is saved under the first session that lists it once its group's own session is gone" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  tx new-session -d -s grp -t work
+  tx new-session -d -s xtra -t work
+  tx kill-session -t work
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "saved 1 pane(s) in 1 window(s)"
+  python3 - "$(snapshot)" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [s["name"] for s in d["sessions"]] == ["grp"], d["sessions"]
+PY
+}
+
+# A ps that answers `-o lstart=` as Apple's does: in the language of the
+# locale that LC_ALL, LC_TIME or LANG selects, here German, and in English
+# under the C locale. Python reads only the English form.
+german_lstart_ps() {
+  mkdir -p "$BATS_TEST_TMPDIR/german-ps"
+  cat > "$BATS_TEST_TMPDIR/german-ps/ps" <<'SH'
+#!/bin/sh
+case "${LC_ALL:-${LC_TIME:-${LANG:-}}}" in
+  '' | C | POSIX) echo "Sat Jan 31 12:00:00 2026" ;;
+  *) echo "Sa 31 Jan 12:00:00 2026" ;;
+esac
+SH
+  chmod +x "$BATS_TEST_TMPDIR/german-ps/ps"
+}
+
+@test "on macOS in a German locale, a registry entry still matches its process" {
+  german_lstart_ps
+  a="$(new_uuid)"
+  printf '{"pid": 4242, "sessionId": "%s", "name": "n", "cwd": "/w", "procStart": "Sat Jan 31 12:00:00 2026", "status": "idle"}\n' \
+    "$a" > "$HOME/.claude/sessions/4242.json"
+  run env -u LC_ALL TZ=UTC LANG=de_DE.UTF-8 LC_TIME=de_DE.UTF-8 PATH="$BATS_TEST_TMPDIR/german-ps:$PATH" bash -c '
+    source "$1"
+    UNAME=Darwin
+    registry_session_for_pid 4242' _ "$TOOL"
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "$a"
+}
+
+# The same on a real Mac, where ps is Apple's. A pane whose registry entry
+# names another session than its command line, as after /clear, shows which
+# of the two save used.
+@test "on macOS in a German locale, save reads a pane's session from its registry entry" {
+  [ "$(uname)" = Darwin ] || skip "only macOS reads a process's start time from ps"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  set_registry_field "$a" sessionId "$b"
+  run env -u LC_ALL LANG=de_DE.UTF-8 LC_TIME=de_DE.UTF-8 "$TOOL" save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "claude $b"
+}
+
+# A wrapper script named claude, which runs the CLI as a child rather than
+# exec'ing it, with lines $1... as its body. On Linux a script's process is
+# named after the script, so the wrapper is the shallowest process named
+# claude in its pane. It has no registry entry, and its command line keeps the
+# --resume id it started with.
+claude_wrapper() {
+  mkdir -p "$HOME/wrap"
+  { echo '#!/bin/bash'; printf '%s\n' "$@"; } > "$HOME/wrap/claude"
+  chmod +x "$HOME/wrap/claude"
+}
+
+@test "a wrapper named claude that runs the CLI as a child is saved with the child's session" {
+  claude_wrapper "$(printf '%q' "$REPO/test/stubs/claude") \"\$@\""
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  tx new-window -d -t work -n wrapped -c "$HOME" "$HOME/wrap/claude --resume $a"
+  wait_until 10 claude_running "$a"
+  # What /clear or /resume does: the entry names another session than the
+  # command line.
+  set_registry_field "$a" sessionId "$b"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  assert_contains "$(snapshot_panes)" "claude $b"
+  refute_contains "$(snapshot_panes)" "claude $a"
+}
+
+@test "a wrapper named claude with two Claude children is saved by its own command line" {
+  [ "$(uname)" = Linux ] || skip "macOS names a script's process after its interpreter, so the wrapper isn't taken for Claude"
+  a="$(new_uuid)"; b="$(new_uuid)"; c="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"; write_transcript "$c" "$HOME"
+  stub="$(printf '%q' "$REPO/test/stubs/claude")"
+  claude_wrapper "$stub --resume $b &" "$stub --resume $c &" "wait"
+  tx new-window -d -t work -n wrapped -c "$HOME" "$HOME/wrap/claude --resume $a"
+  wait_until 10 claude_running "$b"
+  wait_until 10 claude_running "$c"
+
+  run tap save
+  [ "$status" -eq 0 ]
+  # Either child could be the session the pane shows, so neither is taken.
+  assert_contains "$(snapshot_panes)" "claude $a"
+  refute_contains "$(snapshot_panes)" "$b"
+  refute_contains "$(snapshot_panes)" "$c"
 }

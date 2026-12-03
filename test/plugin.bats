@@ -50,11 +50,16 @@ timer_script() {
 }
 timer_runs_from() { case "$(timer_script)" in *"$1/bin/tmux-agent-panes-daemon _run") return 0 ;; esac; return 1; }
 
-# A copy of the repository's scripts in another directory, standing in for an
-# older version of the plugin.
+# A copy of the repository's scripts in directory $1, standing in for another
+# install of the plugin. With $2, the copy's VERSION is $2, so it stands in for
+# another version.
 copy_plugin() {
   mkdir -p "$1"
   cp -R "$REPO/bin" "$REPO/scripts" "$1/"
+  if [ -n "${2:-}" ]; then
+    sed "s/^VERSION=\".*\"\$/VERSION=\"$2\"/" "$REPO/bin/tmux-agent-panes" > "$1/bin/tmux-agent-panes"
+    grep -qx "VERSION=\"$2\"" "$1/bin/tmux-agent-panes"
+  fi
 }
 
 @test "the manifests parse, and plugin.json and the marketplace's release tag have the script's version" {
@@ -140,9 +145,9 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   [ -z "$(test_timer_pids)" ]
 }
 
-@test "the hook leaves a timer from another copy running with TMUX_AGENT_PANES_NO_TIMER set" {
+@test "the hook leaves a timer from an older copy running with TMUX_AGENT_PANES_NO_TIMER set" {
   old="$BATS_TEST_TMPDIR/old version"
-  copy_plugin "$old"
+  copy_plugin "$old" 0.0.1
   "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   before="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
   run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_AGENT_PANES_NO_TIMER=1
@@ -206,9 +211,9 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
 }
 
-@test "the hook replaces a timer running from another copy, without waiting for it" {
+@test "the hook replaces a timer running from an older copy, without waiting for it" {
   old="$BATS_TEST_TMPDIR/old version"
-  copy_plugin "$old"
+  copy_plugin "$old" 0.0.1
   "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   timer_runs_from "$old"
   run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
@@ -220,12 +225,12 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
 }
 
-@test "the hook finds the timer under a non-default XDG_STATE_HOME, and replaces one from another copy" {
+@test "the hook finds the timer under a non-default XDG_STATE_HOME, and replaces one from an older copy" {
   # If the hook read the pidfile from the default place, it would see no timer
   # and run `start`, which leaves the other copy's timer running.
   export XDG_STATE_HOME="$HOME/xdg-state"
   old="$BATS_TEST_TMPDIR/old version"
-  copy_plugin "$old"
+  copy_plugin "$old" 0.0.1
   "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   timer_runs_from "$old"
   run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
@@ -234,6 +239,46 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   wait_until 20 no_hook_children
   [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
   [ ! -e "$HOME/.local/state/tmux-agent-panes" ]
+}
+
+# A session still loaded with a version before this one runs its own hook when
+# it is cleared or compacts. If that hook could replace this version's timer,
+# the older timer's saves would drop the panes that version doesn't know. Two
+# copies of one version, such as one for each config directory, would replace
+# each other's timer.
+@test "the hook leaves a timer from another copy of the same version running" {
+  other="$BATS_TEST_TMPDIR/same version"
+  copy_plugin "$other"
+  "$other/bin/tmux-agent-panes-daemon" start >/dev/null
+  before="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
+  [ "$HOOK_STATUS" -eq 0 ]
+  wait_until 20 no_hook_children
+  [ "$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")" = "$before" ]
+  timer_runs_from "$other"
+  [ "$(test_timer_pids | wc -l | tr -d ' ')" -eq 1 ]
+}
+
+@test "the hook leaves a timer from a newer copy running" {
+  newer="$BATS_TEST_TMPDIR/newer version"
+  copy_plugin "$newer" 999.0.0
+  "$newer/bin/tmux-agent-panes-daemon" start >/dev/null
+  before="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
+  wait_until 20 no_hook_children
+  [ "$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")" = "$before" ]
+  timer_runs_from "$newer"
+}
+
+@test "the hook leaves a timer running when its copy's version isn't one it can compare" {
+  other="$BATS_TEST_TMPDIR/unknown version"
+  copy_plugin "$other" dev
+  "$other/bin/tmux-agent-panes-daemon" start >/dev/null
+  before="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
+  run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
+  wait_until 20 no_hook_children
+  [ "$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")" = "$before" ]
+  timer_runs_from "$other"
 }
 
 @test "the hook replaces a timer whose directory has been deleted" {
@@ -275,9 +320,9 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   [ -n "$output" ]
 }
 
-@test "hooks at once replace a timer from another copy once, not once each" {
+@test "hooks at once replace a timer from an older copy once, not once each" {
   old="$BATS_TEST_TMPDIR/old version"
-  copy_plugin "$old"
+  copy_plugin "$old" 0.0.1
   "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   for i in 1 2 3 4; do
     ( TMUX="$TEST_TMUX" CLAUDE_PLUGIN_ROOT="$REPO" "$HOOK" 3>&- ) &

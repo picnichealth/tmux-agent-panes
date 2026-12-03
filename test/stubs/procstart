@@ -5,6 +5,7 @@ On Linux the registry holds field 22 of /proc/<pid>/stat, the start time in
 clock ticks. On macOS it holds the start time in UTC, ctime style, which
 tmux-agent-panes compares with `ps -o lstart=` (local time) to within 2s.
 """
+import os
 import platform
 import subprocess
 import sys
@@ -12,8 +13,11 @@ import time
 
 pid = sys.argv[1]
 if platform.system() == "Darwin":
+    # Under the C locale, as tmux-agent-panes runs it, because ps writes the
+    # date in the locale's language, and strptime below reads only English.
     lstart = subprocess.run(["ps", "-p", pid, "-o", "lstart="],
-                            capture_output=True, text=True).stdout
+                            capture_output=True, text=True,
+                            env={**os.environ, "LC_ALL": "C"}).stdout
     local = time.strptime(" ".join(lstart.split()), "%a %b %d %H:%M:%S %Y")
     print(time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(time.mktime(local))))
 else:

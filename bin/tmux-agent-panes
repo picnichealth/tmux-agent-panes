@@ -219,6 +219,24 @@ printable() {
   esac
 }
 
+# Value $1 quoted for a shell to read back, as in the line restore types into a
+# pane, or a command printed for you to paste. printf %q alone isn't enough.
+# For a value holding a byte that bash counts as unprintable, %q writes the
+# $'…' form, and leaves each ! in it bare. Bash 4.0 and older, which includes
+# macOS's /bin/bash, don't know that form when they look for a ! to expand
+# from history. To them, the ' in a \' ends the quoted part, so a later !# is
+# expanded. It puts a copy of the line into the line, which ends the quoted
+# value early, and the rest of the value runs as shell code. So each ! in that
+# form is written as \041, which $'…' turns back into a !.
+shell_quote() {
+  local q
+  q="$(printf '%q' "$1")"
+  case "$q" in
+    "\$'"*) q="${q//!/\\041}" ;;
+  esac
+  printf '%s' "$q"
+}
+
 # NOTHING here may define a shell function named `tmux`, which is why the
 # wrapper below is `tmux_cmd`.
 #
@@ -248,6 +266,18 @@ tmux_cmd() {
   fi
 }
 
+# The current directory of pane $1, by its pane id, or nothing when the pane
+# has closed. Read for one pane at a time, never in a listing of every pane.
+# tmux prints a newline in a directory's name as is, so in a listing of one
+# pane per line, a directory named with a newline and tabs ends its pane's row
+# and adds a row of its own. That row would name any session, title and
+# process it liked, and save would record the agent it found there, even one
+# running outside tmux. A directory is someone else's content when it comes
+# from a cloned repository or an unpacked archive.
+pane_path_of() {
+  tmux_cmd display-message -p -t "$1" '#{pane_current_path}' 2>/dev/null || true
+}
+
 # Every subcommand shells out to python3 for JSON work. Without this check the
 # first call is swallowed by a `|| true` and the failure surfaces much later as
 # a bare "python3: command not found", after the tool has already walked every
@@ -270,7 +300,13 @@ require_tmux() {
 # processes per pane on save, so going through the shim each time would cost
 # more than the work. A `python3` that is not a shim resolves to itself, so
 # this costs one extra spawn and changes nothing.
-PY_BIN="$(python3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
+#
+# Every call runs Python with -I, its isolated mode. Without it, Python puts
+# the directory the tool runs in first on its module path. A file there named
+# after a standard module, such as a json.py at the top of a cloned
+# repository, would then run in place of that module. -I also ignores the
+# PYTHON* environment variables. test/cli.bats checks that every call has it.
+PY_BIN="$(python3 -I -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
 { [ -n "$PY_BIN" ] && [ -x "$PY_BIN" ]; } || PY_BIN="python3"
 
 # A restore is "settling" for this long after it starts building panes. The
@@ -322,9 +358,14 @@ comm_of() {
 # parentheses, which can hold spaces, such as Claude Code's "claude bg-spare",
 # so the fields are counted from after the last `)`, where the start time is
 # the 20th.
+#
+# On macOS it is `ps -o lstart=`, run under the C locale. Apple's ps writes the
+# date in the language of the locale, and the Python that compares it reads
+# only the English form, so in a German locale, for example, every registry
+# entry would be rejected.
 proc_start_of() {
   if [ "$UNAME" = "Darwin" ]; then
-    ps -p "$1" -o lstart= 2>/dev/null || true
+    LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null || true
   else
     local stat
     stat="$(cat /proc/"$1"/stat 2>/dev/null)" || return 0
@@ -548,7 +589,8 @@ cmdline_of() {
 # The SHALLOWEST match wins, which is why every name is matched in one BFS
 # rather than in a pass for each. A claude pane's tree can contain a codex process —
 # a Claude skill that runs `codex exec` puts one there — and a pass that looked
-# for codex first would resume that pane as Codex.
+# for codex first would resume that pane as Codex. A claude found this way is
+# then passed to claude_session_process, which can pick a claude below it.
 agent_pid_for_pane() {
   local frontier="$1" next pid name entry
   while [ -n "$frontier" ]; do
@@ -557,6 +599,7 @@ agent_pid_for_pane() {
       name="$(comm_of "$pid")"
       for entry in $AGENT_KINDS; do
         if [ "$name" = "${entry#*:}" ]; then
+          [ "${entry%%:*}" != claude ] || pid="$(claude_session_process "$pid")"
           printf '%s\t%s\n' "$pid" "${entry%%:*}"; return 0
         fi
       done
@@ -567,13 +610,70 @@ agent_pid_for_pane() {
   return 1
 }
 
+# The claude process that holds the session of a pane whose shallowest claude
+# is $1. That is $1, unless $1 has no registry file and isn't a `claude
+# attach` client, and exactly one claude below it has a registry file.
+#
+# A wrapper script named claude, which runs the CLI as its child rather than
+# exec'ing it, is the case this covers. On Linux the wrapper's process is
+# named after the script, so it is the shallowest claude. It has no registry
+# entry, and its command line keeps the --resume id it started with, which
+# goes stale after /clear or /resume. Restoring that id brings back the
+# conversation before the move. The child's registry entry has the session it
+# runs now.
+#
+# Only a file's presence is checked here, so this costs no Python, and the
+# caller then reads the entry. A claude with no registry file is also one that
+# started a second ago. The search doesn't go below a claude that has a file,
+# because the processes below it belong to its session. When two claude
+# processes below $1 have a file, either could be the pane's session, and
+# resuming the wrong conversation is worse than the command line's id, so $1
+# is kept.
+claude_session_process() {
+  local frontier next pid found="" count=0
+  if claude_has_registry_file "$1" || [ -n "$(attach_job_of_pid "$1")" ]; then
+    printf '%s\n' "$1"
+    return 0
+  fi
+  frontier="$(pgrep -P "$1" 2>/dev/null || true)"
+  while [ -n "$frontier" ]; do
+    next=""
+    for pid in $frontier; do
+      if [ "$(comm_of "$pid")" = claude ] && claude_has_registry_file "$pid"; then
+        found="$pid" count=$((count + 1))
+        continue
+      fi
+      next="$next $(pgrep -P "$pid" 2>/dev/null || true)"
+    done
+    frontier="$next"
+  done
+  if [ "$count" -eq 1 ]; then
+    printf '%s\n' "$found"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# True when a registry holds a file for claude process $1: the default
+# registry, a listed config directory's, or the one in the directory its
+# environment names.
+claude_has_registry_file() {
+  local dir i
+  [ ! -f "$REGISTRY_DIR/$1.json" ] || return 0
+  for ((i = 0; i < ${#EXTRA_DIRS[@]}; i++)); do
+    [ ! -f "${EXTRA_DIRS[$i]}/sessions/$1.json" ] || return 0
+  done
+  dir="$(claude_env_config_dir "$1" 2>/dev/null)" || true
+  [ -n "$dir" ] && [ -f "$dir/sessions/$1.json" ]
+}
+
 # Print a registry entry's "sessionId<US>name<US>cwd<US>status" line, then
 # the background job it parked its conversation in (or an empty line), or
 # fail when the entry does not describe the live process <pid> started at
 # <start>. Its own function because a here-document inside a command
 # substitution is parsed unreliably by bash 3.2, the macOS system bash.
 registry_entry_info() {
-  "$PY_BIN" - "$1" "$2" "$3" "$UNAME" <<'PY'
+  "$PY_BIN" -I - "$1" "$2" "$3" "$UNAME" <<'PY'
 import json, re, sys
 f, pid, start, uname = sys.argv[1:5]
 try:
@@ -744,7 +844,7 @@ attach_job_of_pid() {
 # fallback match for an entry that carries no jobId.
 bg_pids_for_job() {
   [ -d "$REGISTRY_DIR" ] || return 0
-  "$PY_BIN" - "$REGISTRY_DIR" "$1" <<'PY'
+  "$PY_BIN" -I - "$REGISTRY_DIR" "$1" <<'PY'
 import json, os, sys
 d, job = sys.argv[1:3]
 found = []
@@ -773,7 +873,7 @@ PY
 # the background. A function rather than inline in live_bg_job_for_session's
 # process substitution, for the bash 3.2 reason at snapshot_repos.
 bg_entries_for_session() {
-  "$PY_BIN" - "$REGISTRY_DIR" "$1" <<'PY'
+  "$PY_BIN" -I - "$REGISTRY_DIR" "$1" <<'PY'
 import json, os, re, sys
 d, sid = sys.argv[1:3]
 for name in os.listdir(d):
@@ -862,10 +962,10 @@ codex_session_for_pid() {
 codex_session_by_name() {
   local title="$1" cwd="$2" resumed="${3:-}" codex_home="${CODEX_HOME:-$HOME/.codex}" server id path
   [ -n "$title" ] && [ -n "$cwd" ] || return 2
-  server="$("$PY_BIN" -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' \
+  server="$("$PY_BIN" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' \
     "$codex_home/app-server-daemon/daemon.pid" 2>/dev/null)" || return 2
   [ "$(comm_of "$server")" = "codex" ] || return 2
-  id="$(open_paths_of "$server" | "$PY_BIN" -c '
+  id="$(open_paths_of "$server" | "$PY_BIN" -I -c '
 import glob, os, re, sqlite3, sys, urllib.parse
 
 home, title, cwd, resumed = sys.argv[1:5]
@@ -933,7 +1033,7 @@ codex_session_from_open_files() {
     base="$(basename "$path" .jsonl)"
     uuid="$(printf '%s' "$base" | grep -oE "${UUID_RE}\$" || true)"
     [ -n "$uuid" ] || continue
-    owner="$(head -n 1 "$path" 2>/dev/null | "$PY_BIN" -c '
+    owner="$(head -n 1 "$path" 2>/dev/null | "$PY_BIN" -I -c '
 import json, sys
 try:
     print(json.loads(sys.stdin.readline()).get("payload", {}).get("session_id") or "")
@@ -1064,7 +1164,7 @@ codex_launch_cwd_for_session() {
   local f cwd
   f="$(codex_rollout_for_session "$1")"
   [ -n "$f" ] || return 1
-  cwd="$(head -n 1 "$f" 2>/dev/null | "$PY_BIN" -c '
+  cwd="$(head -n 1 "$f" 2>/dev/null | "$PY_BIN" -I -c '
 import json, sys
 try:
     print(json.loads(sys.stdin.readline()).get("payload", {}).get("cwd") or "")
@@ -1117,7 +1217,7 @@ launch_cwd_for_session() {
   # `set -o pipefail` the SIGPIPE that follows becomes the pipeline's status —
   # which would report a read failure on exactly the long transcripts the bound
   # exists for. The scan is over at most 200 lines either way.
-  cwd="$(head -n 200 "$f" 2>/dev/null | "$PY_BIN" -c '
+  cwd="$(head -n 200 "$f" 2>/dev/null | "$PY_BIN" -I -c '
 import json, sys
 found = ""
 for line in sys.stdin:
@@ -1234,7 +1334,8 @@ GEN_GLOB='.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-
 #       Every argument but the first comes from the snapshot, which anyone
 #       can edit. Put an id on LAUNCH only after usable_session_id, a name
 #       only through quote_resume_arg and never one that starts with a dash,
-#       and nothing else from the snapshot.
+#       and nothing else from the snapshot. Quote any other value on LAUNCH
+#       with shell_quote, not printf %q.
 #
 # To add a kind, add its entry and its functions, a stub and tests under
 # test/, and its internals to the list in README.md.
@@ -1287,7 +1388,7 @@ plan_launch_by_id() {
     id=""
   fi
   if [ -n "$id" ]; then
-    LAUNCH="$command $resume $(printf '%q' "$id")"
+    LAUNCH="$command $resume $(shell_quote "$id")"
   else
     LAUNCH="$command"
   fi
@@ -1355,7 +1456,7 @@ agent_claude_plan_launch() {
         prefix="${EXTRA_CMDS[$cfg]}"
         # `env` rather than an assignment in front of the command, because
         # bash, zsh and fish all run it the same way.
-        [ -n "$prefix" ] || prefix="env CLAUDE_CONFIG_DIR=$(printf '%q' "$cdir") claude"
+        [ -n "$prefix" ] || prefix="env CLAUDE_CONFIG_DIR=$(shell_quote "$cdir") claude"
       fi ;;
   esac
   [ -z "$id" ] || job="$(in_claude_dir "$cdir" live_bg_job_for_session "$id")"
@@ -1376,11 +1477,11 @@ agent_claude_plan_launch() {
     LAUNCH="$prefix attach $job"
     LAUNCH_NOTE="attached"
   elif [ -n "$id" ]; then
-    LAUNCH="$prefix --resume $(printf '%q' "$id")"
+    LAUNCH="$prefix --resume $(shell_quote "$id")"
     # Only an exact resume gets the prompt. A by-name resume opens the
     # picker, and a prompt there would go to whichever session you pick.
     if [ "$continue_busy" -eq 1 ] && [ "$status" = "busy" ]; then
-      LAUNCH="$LAUNCH $(printf '%q' "$CONTINUE_PROMPT")"
+      LAUNCH="$LAUNCH $(shell_quote "$CONTINUE_PROMPT")"
       LAUNCH_NOTE="continued"
     fi
   else
@@ -1425,12 +1526,21 @@ agent_codex_live_sessions() {
   fi
   # A process holding more than one session's rollout is saved with no id,
   # but every one of those sessions is running, so none may be resumed.
+  local found=0
   while IFS= read -r candidate; do
     # A second read can find one session left, printed with its rollout
     # path after a unit separator, and that session is running too.
     candidate="${candidate%%"$us"*}"
-    [ -z "$candidate" ] || printf '%s\n' "$candidate"
+    [ -n "$candidate" ] || continue
+    printf '%s\n' "$candidate"
+    found=1
   done < <(codex_session_from_open_files "$1" || true)
+  # With neither, the id in the command line counts, as it does for the other
+  # kinds. save leaves it out when the lookup by name fails with 2, because it
+  # can be stale. Here a stale id can only stop a resume, which is the safe
+  # direction, and the id of a client that restore started with `codex resume`
+  # stops the next restore from resuming that session a second time.
+  [ "$found" -eq 1 ] || uuid_from_pid "$1" resume
 }
 
 agent_codex_launch_cwd() { codex_launch_cwd_for_session "$1"; }
@@ -1486,7 +1596,7 @@ grok_sessions_for_pid() {
   [ -f "$file" ] || return 1
   start="$(proc_start_of "$1")"
   [ -n "$start" ] || return 1
-  "$PY_BIN" - "$file" "$1" "$start" "$UNAME" "$UUID_RE" <<'PY'
+  "$PY_BIN" -I - "$file" "$1" "$start" "$UNAME" "$UUID_RE" <<'PY'
 import datetime, json, re, sys
 path, pid, start, uname, uuid_re = sys.argv[1:6]
 try:
@@ -1545,7 +1655,7 @@ PY
 # need not have the variable.
 grok_command() {
   if [ -n "${GROK_HOME:-}" ] && [ "${GROK_HOME%/}" != "${HOME%/}/.grok" ]; then
-    printf 'env GROK_HOME=%q grok' "$GROK_HOME"
+    printf 'env GROK_HOME=%s grok' "$(shell_quote "$GROK_HOME")"
   else
     printf 'grok'
   fi
@@ -1587,7 +1697,7 @@ agent_grok_launch_cwd() {
   local dir cwd
   dir="$(grok_session_dir "$1")"
   { [ -n "$dir" ] && [ -f "$dir/summary.json" ]; } || return 1
-  cwd="$("$PY_BIN" -c '
+  cwd="$("$PY_BIN" -I -c '
 import json, sys
 info = json.load(open(sys.argv[1])).get("info")
 cwd = info.get("cwd") if isinstance(info, dict) else None
@@ -1605,7 +1715,7 @@ agent_grok_has_activity() {
   local dir
   dir="$(grok_session_dir "$1")"
   [ -n "$dir" ] || return 1
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import json, sys
 try:
     turn = json.load(open(sys.argv[1])).get("next_trace_turn")
@@ -1655,7 +1765,7 @@ agy_conversations_for_pid() {
 # A conversation it doesn't list, or a database that can't be read, leaves the
 # conversation in.
 agy_top_level_conversations() {
-  "$PY_BIN" - "$(agy_home)/conversation_summaries.db" "$@" <<'PY'
+  "$PY_BIN" -I - "$(agy_home)/conversation_summaries.db" "$@" <<'PY'
 import sqlite3, sys, urllib.parse
 path, ids = sys.argv[1], sys.argv[2:]
 children = set()
@@ -1677,7 +1787,7 @@ PY
 # becomes the pane's name, because agy leaves the pane's title alone, and list
 # would otherwise show the same host name for every agy pane.
 agy_conversation_title() {
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import sqlite3, sys, urllib.parse
 try:
     db = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True)
@@ -1731,7 +1841,7 @@ agent_antigravity_launch_cwd() {
   local db
   db="$(agy_home)/conversation_summaries.db"
   [ -f "$db" ] || return 1
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import json, sqlite3, sys, urllib.parse
 path, conversation = sys.argv[1:3]
 try:
@@ -1763,7 +1873,7 @@ agent_antigravity_has_activity() {
   local file
   file="$(agy_home)/conversations/$1.db"
   [ -f "$file" ] || return 1
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import sqlite3, sys, urllib.parse
 try:
     db = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True)
@@ -1841,7 +1951,7 @@ LOCK_STALE_SECONDS=60
 # way depends on the find. macOS's rounds up, and some Linux builds, such as
 # bfs, round down, so `-mmin +1` would fire anywhere from one to two minutes.
 age_seconds() {
-  "$PY_BIN" - "$1" <<'PY'
+  "$PY_BIN" -I - "$1" <<'PY'
 import os, sys, time
 try:
     print(int(time.time() - os.stat(sys.argv[1]).st_mtime))
@@ -1856,7 +1966,7 @@ PY
 # Ubuntu 26.04's mkdir, from uutils coreutils 0.10.0, lets two copies racing to
 # create one directory both report success.
 make_lock_dir() {
-  "$PY_BIN" -c 'import os, sys; os.mkdir(sys.argv[1])' "$1" 2>/dev/null
+  "$PY_BIN" -I -c 'import os, sys; os.mkdir(sys.argv[1])' "$1" 2>/dev/null
 }
 
 acquire_snapshot_lock() {
@@ -1929,7 +2039,7 @@ release_snapshot_lock() { cleanup_snapshot_lock; }
 # overwrite a same-second generation, which a burst of saves after a restore
 # produces.
 write_generation() {
-  "$PY_BIN" - "$1" "$SNAP_DIR" "$2" <<'PY'
+  "$PY_BIN" -I - "$1" "$SNAP_DIR" "$2" <<'PY'
 import datetime, errno, os, sys
 src, snapdir, name = sys.argv[1:4]
 ts = datetime.datetime.now(datetime.timezone.utc)
@@ -2067,7 +2177,7 @@ prune_generations() {
 # number of 1 or more, and nothing for a file that can't be parsed, which the
 # caller's own reader then reports.
 snapshot_version_of() {
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
@@ -2098,7 +2208,7 @@ refuse_newer_snapshot() {
 # one. A missing "version" counts as 1, so the first save after an upgrade
 # writes no generation just for adding the field.
 snapshots_match_except_status() {
-  "$PY_BIN" - "$1" "$2" <<'PY'
+  "$PY_BIN" -I - "$1" "$2" <<'PY'
 import json, sys
 
 def load(path):
@@ -2128,7 +2238,7 @@ PY
 # parenthesis in the Python can end the substitution early, and the script then
 # fails to parse at all. Keep every heredoc out of $(...) for the same reason.
 snapshot_repos() {
-  TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" "$PY_BIN" - "$1" <<'PY'
+  TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" "$PY_BIN" -I - "$1" <<'PY'
 import json, os, sys
 try:
     state = json.load(open(sys.argv[1]))
@@ -2183,17 +2293,33 @@ cmd_save() {
   # between the probe above and this call would otherwise be reported as a
   # server holding no agent panes.
   #
-  # The directory comes last, because tmux prints it with any tab in it, and
-  # the `read` below gives the last field the rest of the line. A window name
-  # keeps its tabs too, so it is read from the layouts below instead. tmux
-  # escapes a session name and refuses a title with a control character.
+  # The pane's directory isn't in this listing. pane_path_of reads it for each
+  # agent pane, and says why. A window name keeps its tabs, so it is read from
+  # the layouts below instead. tmux escapes a session name and refuses a title
+  # with a control character, so the title can come last, where `read` gives
+  # it the rest of the line.
   #
   # The title can be empty, and `read` treats two tabs in a row as one, which
-  # would move the directory into the title. So the title comes with an `x` in
-  # front of it, which the loop strips.
+  # would move a field after it. So the title comes with an `x` in front of
+  # it, which the loop strips. The session's group, empty for a session in no
+  # group, comes with a `g` in front for the same reason.
   local panes_raw
-  panes_raw="$(tmux_cmd list-panes -a -F '#{session_name}	#{window_index}	#{pane_id}	#{pane_pid}	x#{pane_title}	#{pane_current_path}' 2>/dev/null)" ||
+  panes_raw="$(tmux_cmd list-panes -a -F '#{session_name}	#{window_index}	#{pane_id}	#{pane_pid}	g#{session_group}	x#{pane_title}' 2>/dev/null)" ||
     die "could not read panes from the tmux server — leaving the snapshot untouched"
+
+  # tmux lists a pane once for each session that shows its window: each
+  # session of a group, such as one `tmux new-session -t work` makes for a
+  # second view of `work`, and each session a window is linked into. A pane
+  # recorded under two sessions is restored twice, and the second copy opens
+  # the /resume picker on a session the first copy resumed. So the loop keeps
+  # each pane once. It keeps the pane under the session its group is named
+  # after, which is the session the others were made from, when that session
+  # lists it. Otherwise it keeps the pane under the first session that lists
+  # it. Strings rather than arrays, because bash 3.2 has no associative ones.
+  local owned=" " seen=" " sess widx pane_id pane_pid group
+  while IFS=$'\t' read -r sess widx pane_id pane_pid group _; do
+    [ "$sess" != "${group#g}" ] || owned+="$pane_id "
+  done <<<"$panes_raw"
 
   # What the previous snapshot recorded, as "<session id><tab><checkout>" lines.
   # A session launched inside a worktree that has since been deleted has no
@@ -2216,13 +2342,19 @@ cmd_save() {
   prev_repos="$(snapshot_repos "$SNAP_DIR/$STATE_NAME.json" 2>/dev/null || true)"
 
   local rows="" total=0 unresolved=0 unidentified=0 substantive=0 isolated=0 ambiguous=0
-  local sess widx pane_id pane_pid pane_path pane_title agent cpid tool uuid sname scwd sstatus cfg info info_rc active lcwd lcwd_rc live_cwd srepo
-  while IFS=$'\t' read -r sess widx pane_id pane_pid pane_title pane_path; do
+  local pane_path pane_title agent cpid tool uuid sname scwd sstatus cfg info info_rc active lcwd lcwd_rc live_cwd srepo
+  while IFS=$'\t' read -r sess widx pane_id pane_pid group pane_title; do
     [ -n "$pane_pid" ] || continue
+    case "$seen" in *" $pane_id "*) continue ;; esac
+    if [ "$sess" != "${group#g}" ]; then
+      case "$owned" in *" $pane_id "*) continue ;; esac
+    fi
+    seen+="$pane_id "
     pane_title="${pane_title#x}"
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
     [ -n "$agent" ] || continue
     IFS=$'\t' read -r cpid tool <<<"$agent"
+    pane_path="$(pane_path_of "$pane_id")"
     uuid="" sname="" scwd="" sstatus="" cfg="" info="" info_rc=0
     info="$("agent_${tool}_session_for_pid" "$cpid" "$pane_title" "$pane_path")" || info_rc=$?
     # Only the Claude kind returns 3 and 4 today, for a pane on a config
@@ -2361,13 +2493,13 @@ cmd_save() {
   local rowsfile="$SAVE_ROWSFILE"
   printf '%s' "$rows" > "$rowsfile"
 
-  # Layouts are fetched per window rather than per pane, so the walk above stays
-  # one tmux call. Its failure is fatal for the same reason the walk's is: an
-  # empty result reads as every window having no layout, and every window would
-  # then be written with an empty one, costing the geometry of a restore.
+  # Layouts are fetched for every window in one call, rather than for each
+  # pane. Its failure is fatal for the same reason the walk's is: an empty
+  # result reads as every window having no layout, and every window would then
+  # be written with an empty one, costing the geometry of a restore.
   local layouts
-  # The window's name comes last, for the reason the pane walk puts the
-  # directory last.
+  # The window's name comes last, because tmux prints it with any tab in it,
+  # and the Python below splits each line into four fields at most.
   layouts="$(tmux_cmd list-windows -a -F '#{session_name}	#{window_index}	#{window_layout}	#{window_name}' 2>/dev/null)" ||
     die "could not read window layouts from the tmux server — leaving the snapshot untouched"
 
@@ -2396,7 +2528,7 @@ cmd_save() {
   #   generation of each change it saved, so the newer file isn't lost, and a
   #   save that refused would leave the timer saving nothing.
   TAP_LAYOUTS="$layouts" TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
-    "$PY_BIN" - "$staged" "$rowsfile" <<'PY'
+    "$PY_BIN" -I - "$staged" "$rowsfile" <<'PY'
 import json, os, re, sys, tempfile
 out, rowsfile = sys.argv[1:3]
 
@@ -2463,8 +2595,8 @@ PY
   cleanup_save_rowsfile
 
   local win_count pane_count
-  win_count="$("$PY_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(s["windows"]) for s in d["sessions"]))' "$staged")"
-  pane_count="$("$PY_BIN" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(w["panes"]) for s in d["sessions"] for w in s["windows"]))' "$staged")"
+  win_count="$("$PY_BIN" -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(s["windows"]) for s in d["sessions"]))' "$staged")"
+  pane_count="$("$PY_BIN" -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(w["panes"]) for s in d["sessions"] for w in s["windows"]))' "$staged")"
 
   if [ -f "$primary" ] && cmp -s "$staged" "$primary"; then
     rm -f "$staged"; release_snapshot_lock
@@ -2499,7 +2631,7 @@ PY
 # while working). Left on, the filter matches no session, and the pane sits in
 # an empty picker.
 title_for_resume() {
-  "$PY_BIN" -c '
+  "$PY_BIN" -I -c '
 import re, sys
 t = re.sub(r"^(\[[^\]]*\]\s*)+", "", sys.argv[1])
 print(re.sub(r"^[\u2733\u2800-\u28ff]\s*", "", t).strip())
@@ -2515,7 +2647,7 @@ tmux_literal() { printf '%s' "${1//\#/##}"; }
 
 quote_resume_arg() {
   local q
-  q="$(printf '%q' "$1")"
+  q="$(shell_quote "$1")"
   # Two patterns rather than [=~]*: inside a bracket expression `[=` opens a
   # POSIX equivalence class, so `[=~]` is ambiguous.
   case "$q" in
@@ -2536,22 +2668,23 @@ quote_resume_arg() {
 # Prints nothing when no tmux server is running, which is the normal case for a
 # recovery after a reboot: nothing is live, so nothing is skipped.
 live_agent_panes() {
-  local pane_pid win pane_title pane_path agent cpid tool sid
+  local pane_id pane_pid win pane_title pane_path agent cpid tool sid
   # A session on a config directory that save skips is running all the same,
   # so its directory's registry is read too. See claude_session_for_pid.
   local READ_UNLISTED_CONFIG_DIRS=1
-  # The directory comes last, and the title carries an `x` in front, for the
-  # reasons cmd_save's pane walk gives.
-  while IFS=$'\t' read -r pane_pid win pane_title pane_path; do
+  # The title comes last and carries an `x` in front, and the directory is
+  # read for each agent pane, for the reasons cmd_save's pane walk gives.
+  while IFS=$'\t' read -r pane_id pane_pid win pane_title; do
     [ -n "$pane_pid" ] || continue
     pane_title="${pane_title#x}"
     agent="$(agent_pid_for_pane "$pane_pid" || true)"
     [ -n "$agent" ] || continue
     IFS=$'\t' read -r cpid tool <<<"$agent"
+    pane_path="$(pane_path_of "$pane_id")"
     while IFS= read -r sid; do
       [ -z "$sid" ] || printf '%s\t%s\n' "$sid" "$win"
     done < <("agent_${tool}_live_sessions" "$cpid" "$pane_title" "$pane_path" || true)
-  done < <(tmux_cmd list-panes -a -F '#{pane_pid}	#{session_name}:#{window_index}	x#{pane_title}	#{pane_current_path}' 2>/dev/null || true)
+  done < <(tmux_cmd list-panes -a -F '#{pane_id}	#{pane_pid}	#{session_name}:#{window_index}	x#{pane_title}' 2>/dev/null || true)
   return 0
 }
 
@@ -2642,7 +2775,7 @@ restore_one_window() {
     panes+=("$pid")
   done
   for ((; i < ${#launches[@]}; i++)); do
-    unbuilt+=("$(printable "${titles[$i]}"): cd $(printf '%q' "${cwds[$i]}") && ${launches[$i]}")
+    unbuilt+=("$(printable "${titles[$i]}"): cd $(shell_quote "${cwds[$i]}") && ${launches[$i]}")
   done
 
   # The saved layout only fits when every saved pane was built. tmux applies
@@ -2724,7 +2857,7 @@ restore_plan() {
   for entry in $AGENT_KINDS; do kinds="$kinds ${entry%%:*}"; done
   TAP_LIVE_PANES="$2" TAP_ONLY_SESSION="$3" TAP_CONFIG_DIRS="$4" TAP_CONFIG_DIRS_FILE="$CONFIG_DIRS_FILE" \
     TAP_AGENT_KINDS="$kinds" \
-    "$PY_BIN" - "$1" <<'PY'
+    "$PY_BIN" -I - "$1" <<'PY'
 import json, os, re, shlex, sys
 # Only the ids are used. live_agent_panes also reports the window each live
 # session sits in, but a window's missing panes are deliberately not rejoined to
@@ -3028,7 +3161,7 @@ cmd_list() {
   # The empty-array guard is for bash 3.2, where "${gens[@]}" on an empty array
   # is an unbound-variable error under `set -u`.
   TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
-    "$PY_BIN" - "$show_all" "$primary" ${gens[@]+"${gens[@]}"} <<'PY'
+    "$PY_BIN" -I - "$show_all" "$primary" ${gens[@]+"${gens[@]}"} <<'PY'
 import json, os, sys, time
 
 show_all = sys.argv[1] == "1"
@@ -3202,7 +3335,7 @@ PY
 # $HOME, the project's .claude/settings.json is the user's. Its plugin setting
 # is still applied at every position, because a later one takes precedence.
 claude_hook_sources() {
-  "$PY_BIN" - "$@" <<'PY'
+  "$PY_BIN" -I - "$@" <<'PY'
 import json, os, sys
 
 def strings(v):
@@ -3301,7 +3434,7 @@ claude_save_triggers() {
 # problem or warning, its code, its message. A finding of kind `snapshot`
 # marks where the snapshot check's own findings, in TAP_DOCTOR_SNAPSHOT, go.
 doctor_json() {
-  "$PY_BIN" - "$@" <<'PY'
+  "$PY_BIN" -I - "$@" <<'PY'
 import json, os, subprocess, sys
 
 env = os.environ
@@ -3588,7 +3721,7 @@ cmd_doctor() {
   for ((cfg_i = 0; cfg_i < ${#EXTRA_DIRS[@]}; cfg_i++)); do
     cfg_dir="${EXTRA_DIRS[$cfg_i]}"
     cfg_launch="${EXTRA_CMDS[$cfg_i]}"
-    [ -n "$cfg_launch" ] || cfg_launch="env CLAUDE_CONFIG_DIR=$(printf '%q' "$cfg_dir") claude"
+    [ -n "$cfg_launch" ] || cfg_launch="env CLAUDE_CONFIG_DIR=$(shell_quote "$cfg_dir") claude"
     if [ ! -d "$cfg_dir" ]; then
       say_warn config_dir_missing "config directory $(printable "${cfg_dir/#$HOME/$tilde}") is listed in ${CONFIG_DIRS_FILE/#$HOME/$tilde}, but it doesn't exist"
       continue
@@ -3781,7 +3914,7 @@ cmd_doctor() {
   # need not be on PATH. It sits beside this script. Quoted as the shell reads
   # it back, so a path with a space or a quote still pastes as one word.
   local daemon_cmd
-  daemon_cmd="$(printf '%q' "$(dirname "$self")/tmux-agent-panes-daemon")"
+  daemon_cmd="$(shell_quote "$(dirname "$self")/tmux-agent-panes-daemon")"
   if [ -n "$daemon_pid" ] && [ -n "$ns_self" ] && [ -n "$ns_daemon" ] && [ "$ns_self" != "$ns_daemon" ]; then
     timer_reachable=no
     say_warn timer_other_container "timer running (pid $daemon_pid) in ANOTHER container — it cannot reach this container's tmux server, so nothing is being snapshotted on a timer"
@@ -3849,7 +3982,7 @@ cmd_doctor() {
     # for every Claude that was running.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
-    local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 unidentified_other="" rf pid info sid name cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
+    local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 unidentified_other="" rf pid info sid name cxpane_id cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
     local clpane clagent clpid cltool clrc rdir cdir
     # The default registry, then the registry of each listed config directory.
     # The guard on the array is for bash 3.2, as in cmd_list.
@@ -3878,13 +4011,15 @@ cmd_doctor() {
     # snapshot. As in save, only the shallowest agent in a pane counts, so a
     # `codex exec` run inside a Claude session isn't taken for a session of its
     # own. Claude panes attached to a background session are found here too.
-    # The title carries an `x` in front, for the reason cmd_save's pane walk gives.
-    while IFS=$'\t' read -r cxpane cxtitle cxpath; do
+    # The title comes last and carries an `x` in front, and the directory is
+    # read for each agent pane, for the reasons cmd_save's pane walk gives.
+    while IFS=$'\t' read -r cxpane_id cxpane cxtitle; do
       [ -n "$cxpane" ] || continue
       cxtitle="${cxtitle#x}"
       cxagent="$(agent_pid_for_pane "$cxpane" || true)"
       [ -n "$cxagent" ] || continue
       IFS=$'\t' read -r cxpid cxtool <<<"$cxagent"
+      cxpath="$(pane_path_of "$cxpane_id")"
       if [ "$cxtool" = "claude" ]; then
         # A /fork's `claude attach` client has no registry entry of its own, so
         # the loop over the registry never reaches it. Its background session's
@@ -3924,7 +4059,7 @@ cmd_doctor() {
       fi
       sid="${cxinfo%%$'\x1f'*}"
       live_in_tmux="${live_in_tmux}${sid}	codex"$'\n'
-    done < <(tmux_cmd list-panes -a -F '#{pane_pid}	x#{pane_title}	#{pane_current_path}' 2>/dev/null || true)
+    done < <(tmux_cmd list-panes -a -F '#{pane_id}	#{pane_pid}	x#{pane_title}' 2>/dev/null || true)
 
     # A Claude process whose registry entry gives no session id, or that no
     # entry describes, which save and restore identify by the session id in its
@@ -3972,7 +4107,7 @@ cmd_doctor() {
         TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_CONFIG_DIRS="$listed" \
         TAP_UNKNOWN_CONFIG="$unknown_config" TAP_DOCTOR_JSON="$as_json" \
         TAP_SNAP_DIR_EXISTS="$snap_dir_exists" \
-        "$PY_BIN" - "$SNAP_DIR" <<'PY'
+        "$PY_BIN" -I - "$SNAP_DIR" <<'PY'
 import glob, json, os, re, shlex, sys, time
 snap_dir = sys.argv[1]
 as_json = os.environ.get('TAP_DOCTOR_JSON') == '1'

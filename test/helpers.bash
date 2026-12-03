@@ -29,6 +29,12 @@ isolate() {
   # developer's settings nor one added to the tool later changes what a test sees.
   local var
   for var in $(compgen -v | grep -E '^TMUX_AGENT_PANES_'); do unset "$var"; done
+  # git's own variables, such as GIT_DIR, which git exports to a hook it runs,
+  # so a pre-push hook that runs the suite has them. With GIT_DIR naming a
+  # linked worktree's git directory, a test's `git init` re-initializes that
+  # repository rather than making a new one, and writes core.bare = true into
+  # the main checkout's config.
+  for var in $(compgen -v | grep -E '^GIT_'); do unset "$var"; done
   # The plugin hook's root, and where doctor finds Claude Code's plugin record.
   unset CODEX_HOME GROK_HOME CLAUDE_CONFIG_DIR CLAUDE_PLUGIN_ROOT CLAUDE_CODE_PLUGIN_CACHE_DIR
   # The config directory the fixture helpers below write to, which a test sets

@@ -327,6 +327,51 @@ PY2
   [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 1 ]
 }
 
+# A title that a program in the pane can set, with a quote and a `!#`. Under
+# the C locale, printf %q writes it in the $'…' form, because of the é. Bash
+# 4.0 and older, macOS's /bin/bash among them, take the ' in that form's \' as
+# the end of the quoting when they expand history. A bare `!#` after it then
+# puts the line typed so far into the line, and the touch runs.
+BANG_TITLE="é'!#&touch pwned&#"
+
+@test "restore types a title with no bare !, which bash 4.0 and older would expand" {
+  run env LC_ALL=C LANG= bash -c '
+    source "$1"
+    agent_claude_plan_launch 0 pane "" "" "$2" "" ""
+    printf "%s\n" "$LAUNCH"' _ "$TOOL" "$BANG_TITLE"
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "!"
+  # A shell reads the line back as the title.
+  eval "set -- $output"
+  [ "$#" -eq 3 ]
+  [ "$3" = "$BANG_TITLE" ]
+}
+
+# Only a pane whose shell is bash 4.0 or older runs the touch, as in the macOS
+# run under the system's bash 3.2. Everywhere, the search has to reach claude
+# as the title was written.
+@test "a title with a quote and a ! is searched as written under the C locale, and runs nothing" {
+  save_pair
+  python3 - "$(snapshot)" "$A" "$BANG_TITLE" <<'PY2'
+import json, sys
+path, sid, title = sys.argv[1:4]
+d = json.load(open(path))
+for s in d["sessions"]:
+    for w in s["windows"]:
+        for p in w["panes"]:
+            if p.get("session_id") == sid:
+                p["session_id"], p["name"], p["title"] = "", "", title
+json.dump(d, open(path, "w"))
+PY2
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+  run env LC_ALL=C LANG= "$TOOL" restore
+  [ "$status" -eq 0 ]
+  wait_until 10 grep -qF -- ":: --resume $BANG_TITLE" "$HOME/stub-launches.log"
+  sleep 1
+  [ -z "$(find "$HOME" -name pwned)" ]
+}
+
 @test "a pane title that starts with a dash starts a fresh claude, not an option" {
   untitled_pane_restore "--dangerously-skip-permissions"
   [ "$status" -eq 0 ]

@@ -95,3 +95,29 @@ teardown() { cleanup; }
   [ "$(readlink "$(type -P tmux)")" = "$beside/tmux" ]
   tmux -V
 }
+
+@test "isolate clears git's variables, so a test's git init can't reach the developer's repository" {
+  # A repository with a linked worktree. git exports GIT_DIR, naming the
+  # worktree's git directory, to a hook it runs there, such as a pre-push hook
+  # that runs this suite. A git init with it set re-initializes that repository
+  # rather than making a new one, and writes core.bare = true into the main
+  # checkout's config.
+  main="$BATS_TEST_TMPDIR/developer-repo"
+  (
+    for var in $(compgen -v | grep -E '^GIT_'); do unset "$var"; done
+    export HOME="$BATS_TEST_TMPDIR/git-home" GIT_CONFIG_NOSYSTEM=1
+    mkdir -p "$HOME"
+    git init -q "$main"
+    git -C "$main" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false \
+      commit -q --allow-empty -m init
+    git -C "$main" worktree add -q "$BATS_TEST_TMPDIR/developer-worktree" -b worktree
+  )
+  export GIT_DIR="$main/.git/worktrees/developer-worktree"
+
+  isolate
+
+  [ -z "$(compgen -v | grep -E '^GIT_' || true)" ]
+  make_checkout
+  [ -d "$CHECKOUT/.git" ]
+  [ "$(git --git-dir="$main/.git" config core.bare)" = false ]
+}
