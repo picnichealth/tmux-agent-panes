@@ -4,6 +4,9 @@
 
 load helpers
 
+# For `run !`, which checks that a command fails.
+bats_require_minimum_version 1.5.0
+
 setup() {
   isolate; start_server
   WORK="$HOME/.claude-work"
@@ -205,7 +208,7 @@ PY
   run tap save
   [ "$status" -eq 0 ]
   [ "$(saved_config_dir "$b")" = none ]
-  ! grep -q config_dir "$(snapshot)"
+  run ! grep -q config_dir "$(snapshot)"
   [ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$(snapshot)")" = 1 ]
 }
 
@@ -663,6 +666,7 @@ EOF
   # variable in doctor's own shell says nothing.
   tx set-environment -g -u CLAUDE_CONFIG_DIR
   CLAUDE_CONFIG_DIR="$WORK" run tap doctor
+  assert_contains "$output" "tmux-agent-panes doctor"
   refute_contains "$output" "where panes start"
 
   # With no server, restore starts one from the shell that runs it.

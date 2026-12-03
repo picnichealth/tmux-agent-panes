@@ -35,7 +35,7 @@ teardown() { cleanup; }
   TMUX_AGENT_PANES_SYNC_INTERVAL=0 run "$DAEMON" start
   [ "$status" -eq 2 ]
   run "$DAEMON" status
-  refute_contains "$output" "Daemon is running"
+  assert_contains "$output" "Daemon is not running"
 }
 
 @test "stop works even with a bad interval set" {
@@ -43,12 +43,18 @@ teardown() { cleanup; }
   TMUX_AGENT_PANES_SYNC_INTERVAL=nonsense run "$DAEMON" stop
   [ "$status" -eq 0 ]
   run "$DAEMON" status
-  refute_contains "$output" "Daemon is running"
+  assert_contains "$output" "Daemon is not running"
 }
 
 @test "a timer that cannot see a tmux server says so once" {
-  TMUX_AGENT_PANES_SOCKET=no-such-server TMUX_AGENT_PANES_SYNC_INTERVAL=1 "$DAEMON" start >/dev/null
-  sleep 4
+  # A tmux in front of the real one counts the timer's calls, one a cycle, so
+  # the test can wait for three cycles rather than for a fixed time.
+  mkdir -p "$HOME/counting-tmux"
+  printf '#!/bin/sh\nprintf x >> "%s/tmux-calls"\nexec "%s" "$@"\n' "$HOME" "$(type -P tmux)" > "$HOME/counting-tmux/tmux"
+  chmod +x "$HOME/counting-tmux/tmux"
+  PATH="$HOME/counting-tmux:$PATH" TMUX_AGENT_PANES_SOCKET=no-such-server TMUX_AGENT_PANES_SYNC_INTERVAL=1 \
+    "$DAEMON" start >/dev/null
+  wait_until 30 bash -c "[ \"\$(wc -c < '$HOME/tmux-calls' 2>/dev/null || echo 0)\" -ge 3 ]"
   "$DAEMON" stop >/dev/null
   [ "$(daemon_log | grep -c 'no tmux server visible from this container')" -eq 1 ]
 }

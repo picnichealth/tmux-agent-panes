@@ -270,3 +270,30 @@ $TOOL|"\$PY_BIN" -I -c|"\$TIMEOUT_BIN" 10 "\$PY_BIN" -c
 $REPO/scripts/session-start|cd "\$HOME" 2>/dev/null|python3 "\$HOME/start.py" && cd "\$HOME" 2>/dev/null
 EOF
 }
+
+# REVIEWER.md asks for the two to match, and nothing else compares them.
+@test "CONTRIBUTING.md's shellcheck command is the one the workflow runs" {
+  workflow="$(sed -n 's/^ *run: \(shellcheck .*\)$/\1/p' "$REPO/.github/workflows/shellcheck.yml")"
+  [ -n "$workflow" ]
+  grep -qF -- "\`$workflow\`" "$REPO/CONTRIBUTING.md"
+}
+
+# bats checks a failing command only where set -e stops at it. Under bash 3.2,
+# which CI's second macOS run uses, a failing [[ ]] doesn't stop it, and under
+# any bash a command with ! in front doesn't. Either is checked only as a
+# test's last line.
+@test "no test asserts with [[ ]] or a leading ! before its last line" {
+  run python3 - "$REPO"/test/*.bats <<'PY'
+import sys
+for path in sys.argv[1:]:
+    lines = open(path).read().split("\n")
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if (s.startswith("[[ ") or s.startswith("! ")) and "||" not in s:
+            following = next((l.strip() for l in lines[i + 1:] if l.strip()), "")
+            if following != "}":
+                print(f"{path}:{i + 1}: {s}")
+PY
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}

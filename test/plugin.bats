@@ -106,7 +106,7 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   run_hook env -u TMUX CLAUDE_PLUGIN_ROOT="$REPO"
   [ "$HOOK_STATUS" -eq 0 ]
   [ -z "$HOOK_OUT" ]
-  sleep 2
+  wait_until 20 no_hook_children
   [ ! -e "$(snapshot)" ]
   [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
 }
@@ -118,7 +118,7 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
   [ "$HOOK_STATUS" -eq 0 ]
   [ -z "$HOOK_OUT" ]
-  sleep 2
+  wait_until 20 no_hook_children
   [ ! -e "$(snapshot)" ]
   [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
 }
@@ -153,7 +153,6 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_AGENT_PANES_NO_TIMER=1
   [ "$HOOK_STATUS" -eq 0 ]
   wait_until 20 no_hook_children
-  sleep 2
   [ "$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")" = "$before" ]
   timer_runs_from "$old"
 }
@@ -298,7 +297,7 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   run env TMUX="$TEST_TMUX" CLAUDE_PLUGIN_ROOT="$REPO" "$HOOK" --help
   [ "$status" -eq 0 ]
   assert_contains "$output" "SessionStart hook"
-  sleep 2
+  wait_until 20 no_hook_children
   [ ! -e "$(snapshot)" ]
 }
 

@@ -324,6 +324,7 @@ PY
   tap save >/dev/null 2>&1 || true
 
   run tap doctor
+  assert_contains "$output" "tmux-agent-panes doctor"
   refute_contains "$output" "ffffffff"
 }
 
@@ -624,7 +625,7 @@ handoff_on_path() {
   [ "$(jget timer.pid)" = null ]
   [ "$(jget timer.script)" = null ]
   [ "$(jget timer.socket)" = null ]
-  [[ "$(jget timer.count)" =~ ^[0-9]+$ ]]
+  [[ "$(jget timer.count)" =~ ^[0-9]+$ ]] || return 1
   [ "$(jget hooks)" = '{"claude": [], "codex": false, "grok": false, "antigravity": false}' ]
   [ "$(jget snapshot)" = '{"exists": false, "format": null, "age_seconds": null, "generations": 0, "sessions": 0, "windows": 0, "panes": 0}' ]
   [ "$(jget live_sessions)" = '{"total": 0, "missing_from_snapshot": null}' ]
@@ -645,7 +646,7 @@ handoff_on_path() {
   [ "$JSON_STATUS" -eq 0 ]
   [ "$(jget snapshot.exists)" = true ]
   [ "$(jget snapshot.format)" = 1 ]
-  [[ "$(jget snapshot.age_seconds)" =~ ^[0-9]+$ ]]
+  [[ "$(jget snapshot.age_seconds)" =~ ^[0-9]+$ ]] || return 1
   [ "$(jget snapshot.age_seconds)" -lt 600 ]
   [ "$(jget snapshot.generations)" -ge 1 ]
   [ "$(jget snapshot.sessions)" = 1 ]
@@ -1087,7 +1088,7 @@ age_by() {
   assert_contains "$output" "leftover lock directories older than 60s: 1"
   # The age it shows, which a slow run can carry past 99 seconds.
   re='state\.lock \(age ([0-9]+)s\)'
-  [[ "$output" =~ $re ]]
+  [[ "$output" =~ $re ]] || return 1
   [ "${BASH_REMATCH[1]}" -gt 60 ]
   refute_contains "$output" "other.lock (age"
 }

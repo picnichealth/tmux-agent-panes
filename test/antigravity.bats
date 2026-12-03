@@ -355,5 +355,6 @@ PY
 @test "doctor says nothing about Antigravity on a machine without it" {
   mkdir -p "$(SNAPSHOT_DIR)"
   run tap doctor
+  assert_contains "$output" "tmux-agent-panes doctor"
   refute_contains "$output" "Antigravity"
 }
