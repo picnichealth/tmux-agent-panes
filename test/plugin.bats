@@ -62,7 +62,7 @@ copy_plugin() {
   fi
 }
 
-@test "the manifests parse, and plugin.json and the marketplace's release tag have the script's version" {
+@test "the manifests parse, and plugin.json, the marketplace's release tag and the README's clone have the script's version" {
   for f in .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json; do
     python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$REPO/$f"
   done
@@ -79,6 +79,8 @@ s = m["plugins"][0]["source"]
 print(m["name"], [p["name"] for p in m["plugins"]], s["source"], s["url"])
 print(s["ref"])' "$REPO/.claude-plugin/marketplace.json"
   [ "${lines[0]}" = "picnicai ['tmux-agent-panes'] url https://github.com/picnichealth/tmux-agent-panes.git" ]
+  # The README's clone follows the marketplace's tag.
+  grep -qF -- "git clone --branch ${lines[1]} https://" "$REPO/README.md"
   case "$script" in
     *-*) [[ "${lines[1]}" == v[0-9]* ]] && [[ "${lines[1]}" != *-* ]] ;;
     *) [ "${lines[1]}" = "v$script" ] ;;
