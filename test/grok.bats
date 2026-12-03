@@ -373,9 +373,9 @@ PY
   save_grok_pane
   run tap doctor
   assert_contains "$output" "all 1 live session(s) appear in a snapshot"
-  assert_contains "$output" "WARN  Grok SessionStart save trigger not installed (~/.grok/hooks)"
+  assert_contains "$output" "--    Grok SessionStart save trigger not installed (~/.grok/hooks)"
   doctor_json
-  assert_problem grok_hook_missing
+  assert_warning grok_hook_missing
   [ "$(jget hooks.grok)" = false ]
 }
 
@@ -401,9 +401,21 @@ PY
   [ "$(jget hooks.grok)" = true ]
 }
 
+@test "doctor doesn't take a mention of the tool outside Grok's SessionStart hooks as a trigger" {
+  mkdir -p "$HOME/.grok/hooks" "$(SNAPSHOT_DIR)"
+  printf '# %s save\n[projects."%s/src/tmux-agent-panes"]\ntrusted = true\n\n[[hooks.Stop]]\ncommand = "%s save"\n' \
+    "$TOOL" "$HOME" "$TOOL" > "$HOME/.grok/config.toml"
+  printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.grok/hooks/other.json"
+
+  run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "--    Grok SessionStart save trigger not installed"
+}
+
 @test "doctor finds a Grok save trigger in Grok's config file" {
-  # doctor matches the tool's name in the file, so the shape of this hook is
-  # only an example.
+  # doctor reads the hooks under [[hooks.SessionStart]], so a mention of the
+  # tool elsewhere in the file isn't a trigger.
   mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
   printf '[[hooks.SessionStart]]\ncommand = "%s save"\n' "$TOOL" > "$HOME/.grok/config.toml"
 

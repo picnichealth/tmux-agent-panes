@@ -103,6 +103,8 @@ Codex reads hooks from `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), in t
 }
 ```
 
+Codex runs a hook only after you trust it. To trust the new hook, open `/hooks` in Codex. Until then Codex skips it, and `doctor` can't tell, because it only reads the hook files.
+
 Codex runs hooks in its shared background server, not in your pane, so a hook sees the environment of the client that started that server. If that client was outside tmux, `$TMUX` is empty and the hook does nothing, and the timer records the session instead.
 
 ### Save when a Grok session starts
@@ -188,7 +190,7 @@ Before upgrading, stop a 0.1.0 timer with 0.1.0's own `tmux-agent-panes-daemon s
 
 ## How it works
 
-**One snapshot describes the whole state:** every tmux session that holds agent panes, its windows, and the panes in them. `save` replaces it and `restore` puts it back, so the two are inverses, and a window you closed is absent from the next snapshot. `restore` behaves the same in tmux or out. Outside tmux it attaches afterwards, once every pane has come up. Inside it doesn't, because tmux refuses a nested attach, so you end up with one extra pane, the one you ran it from.
+**One snapshot describes the whole state:** every tmux session that holds agent panes, its windows, and the panes in them. That is the state of one tmux server, the one `TMUX_AGENT_PANES_SOCKET` names, or else the server of the pane the command runs in, or else the default one. With agent panes on two servers, a save of either one replaces the snapshot of the other. On Linux, `doctor` says so when a live session missing from the snapshot runs in another server. `save` replaces it and `restore` puts it back, so the two are inverses, and a window you closed is absent from the next snapshot. `restore` behaves the same in tmux or out. Outside tmux it attaches afterwards, once every pane has come up. Inside it doesn't, because tmux refuses a nested attach, so you end up with one extra pane, the one you ran it from.
 
 Narrow a restore with `--session <name>` for one session, or `--at <timestamp>` for an older generation.
 
@@ -249,7 +251,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 
 ```json
 {"schema": 1, "version": "0.3.0", "ok": false,
- "problems": [{"code": "leftover_locks", "message": "1 leftover lock dir(s), older than 60s — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
+ "problems": [{"code": "leftover_locks", "message": "leftover lock directories older than 60s: 1 — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
  "warnings": [{"code": "no_save_hook", "message": "no SessionStart hook found — a save then depends on the timer, or on you running `save` yourself"}],
  "opted_out": false,
  "tmux": {"server_running": true},
@@ -267,9 +269,9 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 - **`tmux.server_running`** is whether doctor reaches a tmux server: the one `TMUX_AGENT_PANES_SOCKET` names, else the one `TMUX` names, else the default one.
 - **`timer`:**
   - `running` is whether the timer in the pidfile is running, wherever it runs. `pid` and `script` are its process id and the script it runs, and `socket` is the path of the tmux socket it recorded watching. Each is null when it doesn't apply.
-  - `count` is how many timers are running in this PID namespace, from any copy of the tool and for any user. More than 1 usually means a timer that another copy started is still running beside this one.
+  - `count` is how many timers are running in this PID namespace, from any copy of the tool and for any user, or null when doctor couldn't list processes. More than 1 usually means a timer that another copy started is still running beside this one. Plain `doctor` says so too.
   - `reachable` is false when the timer can't reach the tmux server it should: it runs in another container, or it watches another server than doctor's. It is true when doctor checked and the timer reaches it, and null when the timer isn't running or doctor couldn't check. doctor compares the two servers only when it runs inside a tmux pane. With `TMUX_AGENT_PANES_SOCKET` unset, a timer that watches another server that has panes is not a problem, because that server may be the one you mean, so `ok` can be true while `reachable` is false.
-- **`hooks.claude`** lists Claude Code's save triggers: `"plugin"`, `"settings"` for a hook in a settings file, or both, which saves twice. **`hooks.codex`**, **`hooks.grok`** and **`hooks.antigravity`** are whether a save trigger runs for that CLI's sessions, and are false on a machine without the CLI. For Grok that is its own trigger or, failing that, the hook in Claude Code's settings, which `grok_hook_via_claude` reports.
+- **`hooks.claude`** lists Claude Code's save triggers: `"plugin"`, `"settings"` for a `SessionStart` hook in a settings file, or both, which saves twice. It is empty when `disableAllHooks` turns hooks off. **`hooks.codex`**, **`hooks.grok`** and **`hooks.antigravity`** are whether a save trigger runs for that CLI's sessions, and are false on a machine without the CLI. For Grok that is its own trigger or, failing that, the hook in Claude Code's settings, which `grok_hook_via_claude` reports.
 - **`snapshot`** is null when the snapshot check itself failed. Otherwise `exists` is whether `state.json` exists. `format` is its format version, and `age_seconds` is the time since it was saved. Both are null when it doesn't exist, and `format` is null when it can't be read. `generations`, `sessions`, `windows` and `panes` are counts.
 - **`live_sessions`** is null when no tmux server is running, or when the snapshot check failed. `total` is the agent sessions identified in tmux panes, and `missing_from_snapshot` is how many of them no snapshot holds, or null before the snapshot directory exists.
 - **`locks.leftover`** is the number of lock directories that a save left behind, or null when doctor couldn't list them. A lock counts only once it is older than 60 seconds, the age at which the next save reclaims it, because a younger one belongs to a save in progress.
@@ -293,9 +295,6 @@ The problem codes:
 | `config_dir_missing` | a listed config directory doesn't exist |
 | `config_dir_settings_unreadable` | a listed config directory's `settings.json` isn't valid JSON |
 | `config_dirs_share_sessions` | on macOS, two config directories share one sessions folder, so save skips their panes |
-| `codex_hook_missing` | Codex is installed without the save hook |
-| `grok_hook_missing` | Grok is installed with no save trigger, of its own or in Claude Code's settings |
-| `antigravity_hook_missing` | Antigravity is installed without the save hook |
 | `timer_other_container` | the timer runs in another container, where it can't reach tmux |
 | `timer_script_deleted` | the timer runs from a script that no longer exists |
 | `timer_other_server` | the timer watches another tmux server |
@@ -322,9 +321,14 @@ The warning codes:
 | `plugin_disabled` | the plugin is installed but disabled in settings |
 | `plugin_other_project` | the plugin is installed only for another project |
 | `no_save_hook` | no Claude Code save trigger is installed |
+| `hooks_disabled` | `disableAllHooks` in a Claude Code settings file turns off the save hook in settings files and the plugin's |
+| `save_hook_matcher_narrow` | a Claude Code save hook's matcher leaves out `clear` or `compact`, so no save runs on those session starts |
 | `config_dirs_line_unneeded` | a line of the config directories list names the default directory or repeats another, so it is ignored |
 | `config_dir_no_save_hook` | a listed config directory has no save hook or plugin, so its panes are saved only by the timer |
 | `config_dirs_share_sessions_told_apart` | on Linux, two config directories share one sessions folder, and a pane's environment tells which one it runs under |
+| `codex_hook_missing` | Codex is installed without the save hook |
+| `grok_hook_missing` | Grok is installed with no save trigger, of its own or in Claude Code's settings |
+| `antigravity_hook_missing` | Antigravity is installed without the save hook |
 | `grok_hook_via_claude` | Grok has no save trigger of its own, and runs the one in Claude Code's settings unless its Claude compatibility is off |
 | `timer_not_running` | the timer isn't running |
 | `opted_out` | the opt-out marker exists |
@@ -332,6 +336,7 @@ The warning codes:
 | `snapshot_missing` | the snapshot directory has no snapshot |
 | `legacy_snapshots` | per-window snapshots from an old version are left over |
 | `sessions_outside_tmux` | live Claude sessions run outside tmux, where nothing saves them |
+| `sessions_not_in_snapshot_opted_out` | a live session in a tmux pane is in no snapshot while the opt-out marker exists, which turns saving off on purpose |
 | `lock_scan_failed` | doctor couldn't list the snapshot directory's lock directories, so whether a save left one behind is unknown |
 
 ## Testing
@@ -373,7 +378,7 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS twice: under H
 
 **After you upgrade Claude Code or Codex, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check. The check sets `TMUX_AGENT_PANES_NO_TIMER` in its server, so the Claude Code plugin's hook, if you installed it, saves to the check's snapshots and leaves your timer alone. The check starts no other agent.
 
-Twelve tests are Linux-only: eleven because what they check reads `/proc`, and one because macOS's `ps` joins a command line's arguments with spaces.
+Fourteen tests are Linux-only: twelve because what they check reads `/proc`, one because macOS's `ps` joins a command line's arguments with spaces, and one because macOS names a script's process after its interpreter. One test runs only on macOS.
 
 ## Maintenance
 

@@ -13,7 +13,7 @@ teardown() { cleanup; }
 
   run tap doctor
   assert_contains "$output" "save hook installed in ~/.claude/settings.json"
-  assert_contains "$output" "Codex save trigger installed in ~/.codex/hooks.json"
+  assert_contains "$output" "Codex save trigger found in ~/.codex/hooks.json"
 }
 
 @test "doctor warns when the Codex save hook is missing" {
@@ -22,10 +22,111 @@ teardown() { cleanup; }
   assert_contains "$output" "Codex SessionStart save trigger not installed"
 }
 
-@test "doctor reports a running timer" {
+@test "doctor counts only SessionStart hooks as save triggers, and a missing Codex one isn't a problem" {
+  install_plugin_records
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+d = json.load(open(path))
+d["hooks"] = {"Stop": [{"hooks": [{"type": "command", "command": tool + " save"}]}]}
+json.dump(d, open(path, "w"))
+PY
+  mkdir -p "$HOME/.codex"
+  printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.codex/hooks.json"
+
+  run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Claude Code plugin installed"
+  refute_contains "$output" "save hook installed"
+  refute_contains "$output" "both the plugin and a save hook"
+  assert_contains "$output" "--    Codex SessionStart save trigger not installed"
+}
+
+@test "doctor finds a Codex save trigger in config.toml, or in a script that a SessionStart hook names" {
+  mkdir -p "$HOME/.codex/hooks"
+  printf '#!/bin/sh\n%s save\n' "$TOOL" > "$HOME/.codex/hooks/save-panes.sh"
+  run tap doctor
+  assert_contains "$output" "Codex SessionStart save trigger not installed"
+
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"sh ~/.codex/hooks/save-panes.sh"}]}]}}\n' \
+    > "$HOME/.codex/hooks.json"
+  run tap doctor
+  assert_contains "$output" "Codex save trigger found in ~/.codex/hooks/save-panes.sh — Codex runs it once you trust it"
+
+  rm "$HOME/.codex/hooks.json"
+  printf '[[hooks.SessionStart]]\n\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = "%s save"\n' \
+    "$TOOL" > "$HOME/.codex/config.toml"
+  run tap doctor
+  assert_contains "$output" "Codex save trigger found in ~/.codex/config.toml"
+}
+
+@test "doctor reports hooks that disableAllHooks turns off, as the last settings file leaves it" {
+  install_plugin_records
+  python3 - "$HOME/.claude/settings.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["disableAllHooks"] = True
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  doctor_json
+  assert_warning hooks_disabled
+  refute_contains " $(jcodes warnings) " " no_save_hook "
+  [ "$(jget hooks.claude)" = '[]' ]
+  run tap doctor
+  assert_contains "$output" "disableAllHooks is true in ~/.claude/settings.json, so the plugin's save hook doesn't run"
+  refute_contains "$output" "it saves when a session starts"
+
+  # A project's own settings come after the user's.
+  mkdir -p "$BATS_TEST_TMPDIR/project/.claude"
+  printf '{"disableAllHooks": false}\n' > "$BATS_TEST_TMPDIR/project/.claude/settings.json"
+  cd "$BATS_TEST_TMPDIR/project"
+  run tap doctor
+  assert_contains "$output" "it saves when a session starts"
+  refute_contains "$output" "disableAllHooks"
+}
+
+# A settings file holding only a save hook on SessionStart, with matcher $1.
+save_hook_with_matcher() {
+  python3 - "$HOME/.claude/settings.json" "$TOOL" "$1" <<'PY'
+import json, sys
+path, tool, matcher = sys.argv[1:4]
+json.dump({"hooks": {"SessionStart": [{"matcher": matcher, "hooks": [
+    {"type": "command", "command": tool + " save"}]}]}}, open(path, "w"))
+PY
+}
+
+@test "doctor says when the save hook's matcher leaves out clear or compact" {
+  for matcher in startup '^(startup|clear)$' 'startup, clear'; do
+    save_hook_with_matcher "$matcher"
+    doctor_json
+    [ "$JSON_STATUS" -eq 0 ]
+    [ "$(jget hooks.claude)" = '["settings"]' ]
+    assert_warning save_hook_matcher_narrow
+  done
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "has the matcher 'startup, clear', which leaves out compact"
+  for matcher in "" "*" "startup|clear|compact" "resume,clear , compact" ".*"; do
+    save_hook_with_matcher "$matcher"
+    doctor_json
+    [ "$(jget hooks.claude)" = '["settings"]' ]
+    refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+  done
+  # Two hooks that cover every start between them.
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+hook = [{"type": "command", "command": tool + " save"}]
+json.dump({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": hook},
+                                      {"matcher": "clear|compact", "hooks": hook}]}}, open(path, "w"))
+PY
+  doctor_json
+  refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+}
+
+@test "doctor reports a running timer, and the script it runs from" {
   TMUX_AGENT_PANES_SYNC_INTERVAL=5 "$DAEMON" start >/dev/null
   run tap doctor
-  assert_contains "$output" "timer running"
+  assert_contains "$output" "timer running (pid $(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")) from $DAEMON"
 }
 
 # TMUX as a pane of the test's server sees it, so doctor runs as if in one.
@@ -238,7 +339,7 @@ PY
     "$(SNAPSHOT_DIR)/state.lock"
 
   run tap doctor
-  assert_contains "$output" "leftover lock dir(s)"
+  assert_contains "$output" "leftover lock directories older than 60s: 1"
   age="$(printf '%s\n' "$output" | sed -n 's/.*state\.lock (age \([0-9]*\)s).*/\1/p')"
   # Separate lines: in a bats test, only the last command of an && chain can
   # fail the test.
@@ -670,10 +771,10 @@ PY
   assert_warning timer_not_running
 }
 
-@test "doctor --json reports a missing Codex hook as a problem" {
+@test "doctor --json reports a missing Codex hook as a warning" {
   mkdir -p "$HOME/.codex"
   doctor_json
-  assert_problem codex_hook_missing
+  assert_warning codex_hook_missing
   [ "$(jget hooks.codex)" = false ]
 }
 
@@ -790,6 +891,72 @@ ROWS
   [ "$(jget timer.count)" = 2 ]
 }
 
+@test "plain doctor says when more than one timer runs" {
+  # The stand-in ps from the test above, listing two timers.
+  real_ps="$(command -v ps)"
+  mkdir -p "$HOME/psbin"
+  printf '  101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run\n  201     1 bash /opt/b/bin/tmux-agent-panes-daemon _run\n' \
+    > "$HOME/ps-fixture"
+  printf '#!/bin/sh\nif [ "$*" = "-A -ww -o pid= -o ppid= -o args=" ]; then cat "%s"; exit 0; fi\nexec "%s" "$@"\n' \
+    "$HOME/ps-fixture" "$real_ps" > "$HOME/psbin/ps"
+  chmod +x "$HOME/psbin/ps"
+  PATH="$HOME/psbin:$PATH" run tap doctor
+  assert_contains "$output" "2 timers are running, counting every copy of the tool and every user"
+  PATH="$HOME/psbin:$PATH" doctor_json
+  [ "$(jget timer.count)" = 2 ]
+}
+
+@test "with the opt-out marker, a live session missing from the snapshot is a warning" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  claude_window two "$b"
+  touch "$HOME/.claude/no-tmux-agent-panes"
+  run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "1 of 2 live session(s) are in no snapshot, as expected while the opt-out marker"
+  doctor_json
+  assert_warning sessions_not_in_snapshot_opted_out
+  refute_contains " $(jcodes problems) " " sessions_not_in_snapshot "
+}
+
+@test "doctor says when a live session missing from the snapshot runs in another tmux server (Linux)" {
+  [ "$(uname)" = Linux ] || skip "the check reads /proc, which macOS doesn't have"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  tmux -L tap-other new-session -d -s other -c "$HOME" "claude --resume $b"
+  wait_until 10 claude_running "$b"
+  run tap doctor
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "1 of them run in another tmux server than this one"
+  refute_contains "$output" "the hook and the timer are both not firing"
+}
+
+@test "doctor --json prints JSON for a snapshot whose format is NaN, Infinity or true, and no counts for one it can't read" {
+  mkdir -p "$(SNAPSHOT_DIR)"
+  for v in NaN Infinity 1e400 true; do
+    printf '{"version": %s, "sessions": []}\n' "$v" > "$(snapshot)"
+    doctor_json
+    python3 -c '
+import json, sys
+def refuse(constant):
+    raise ValueError(constant)
+json.loads(sys.argv[1], parse_constant=refuse)' "$JSON"
+    [ "$(jget snapshot.format)" = null ]
+    assert_problem snapshot_newer_format
+  done
+  printf '{"version": 1, "sessions": [{"windows": [{"panes": [{}, {}]}]}, "oops"]}\n' > "$(snapshot)"
+  doctor_json
+  assert_problem snapshot_unreadable
+  [ "$(jget snapshot.sessions)" = null ]
+  [ "$(jget snapshot.windows)" = null ]
+  [ "$(jget snapshot.panes)" = null ]
+}
+
 @test "doctor --json reports an opt-out" {
   touch "$HOME/.claude/no-tmux-agent-panes"
   doctor_json
@@ -904,7 +1071,7 @@ age_by() {
   [ "$(jget locks.leftover)" = 0 ]
   run tap doctor
   [ "$status" -eq 0 ]
-  refute_contains "$output" "leftover lock dir(s)"
+  refute_contains "$output" "leftover lock directories older"
   assert_contains "$output" "held by a save in progress"
 }
 
@@ -917,7 +1084,7 @@ age_by() {
   [ "$(jget locks.leftover)" = 1 ]
   run tap doctor
   [ "$status" -ne 0 ]
-  assert_contains "$output" "1 leftover lock dir(s)"
+  assert_contains "$output" "leftover lock directories older than 60s: 1"
   # The age it shows, which a slow run can carry past 99 seconds.
   re='state\.lock \(age ([0-9]+)s\)'
   [[ "$output" =~ $re ]]
@@ -937,7 +1104,7 @@ age_by() {
   [ "$(jget locks.leftover)" = 1 ]
   TMUX_AGENT_PANES_DIR="$dir" run tap doctor
   [ "$status" -ne 0 ]
-  assert_contains "$output" "1 leftover lock dir(s)"
+  assert_contains "$output" "leftover lock directories older than 60s: 1"
 }
 
 @test "doctor --json counts leftover locks, as a problem" {

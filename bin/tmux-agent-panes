@@ -13,23 +13,24 @@
 #               --at <yyyymmdd-HHMMSS>  restore a timestamped generation
 #               --continue-busy         prompt the sessions saved mid-task to continue
 # doctor opts:  --json                  print one JSON object instead, for scripts
-#                                       and monitoring; see the README
+#                                       and monitoring. The README describes it.
 #   problem codes, which make doctor exit non-zero: python3_missing tmux_missing
 #     pgrep_missing path_shadowed path_handoff_version settings_unreadable
 #     plugin_not_installed duplicate_save_hooks config_dirs_line_invalid
 #     claude_config_dir_inherited config_dir_missing config_dir_settings_unreadable
-#     config_dirs_share_sessions codex_hook_missing grok_hook_missing
-#     antigravity_hook_missing timer_other_container timer_script_deleted
+#     config_dirs_share_sessions timer_other_container timer_script_deleted
 #     timer_other_server timer_no_timeout_command timer_bad_interval
 #     snapshot_unreadable snapshot_newer_format sessions_not_in_snapshot
 #     codex_pane_unidentified attach_pane_unidentified claude_pane_unknown_config
 #     grok_pane_unidentified antigravity_pane_unidentified
 #     snapshot_unlisted_config_dir snapshot_check_failed leftover_locks
 #   warning codes: not_on_path path_identical_copy plugin_disabled
-#     plugin_other_project no_save_hook config_dirs_line_unneeded
-#     config_dir_no_save_hook config_dirs_share_sessions_told_apart
-#     grok_hook_via_claude timer_not_running opted_out no_snapshot_dir
-#     snapshot_missing legacy_snapshots sessions_outside_tmux lock_scan_failed
+#     plugin_other_project no_save_hook hooks_disabled save_hook_matcher_narrow
+#     config_dirs_line_unneeded config_dir_no_save_hook
+#     config_dirs_share_sessions_told_apart codex_hook_missing grok_hook_missing
+#     antigravity_hook_missing grok_hook_via_claude timer_not_running opted_out
+#     no_snapshot_dir snapshot_missing legacy_snapshots sessions_outside_tmux
+#     sessions_not_in_snapshot_opted_out lock_scan_failed
 #
 # ONE snapshot describes the whole state: every tmux session that holds agent
 # panes, its windows, and the panes in them. save replaces it, restore puts it
@@ -388,6 +389,15 @@ pid_in_tmux() {
   dump="$(tr '\0' '\n' < "$envfile" 2>/dev/null || true)"
   case $'\n'"$dump" in *$'\n'TMUX=*) return 0 ;; esac
   return 1
+}
+
+# The socket of the tmux server a process runs in, from the TMUX in its own
+# environment, or nothing where that can't be read, as on macOS.
+tmux_socket_of_pid() {
+  local envfile="/proc/$1/environ" value
+  { [ "$UNAME" != "Darwin" ] && [ -r "$envfile" ]; } || return 0
+  value="$(tr '\0' '\n' < "$envfile" 2>/dev/null | sed -n 's/^TMUX=//p' | sed -n 1p || true)"
+  printf '%s\n' "${value%%,*}"
 }
 
 # The extra Claude config directories, read from CONFIG_DIRS_FILE by
@@ -3388,7 +3398,12 @@ PY
 
 # What doctor needs to know about Claude Code's save triggers, one
 # tab-separated line each:
-#   hook <file>                 a settings file whose hooks run tmux-agent-panes
+#   hook <file>                 a settings file whose SessionStart hooks run
+#                               tmux-agent-panes
+#   narrow <file> <matchers> <left out>  a file whose save hooks' matchers
+#                               all leave out clear or compact, or both, which
+#                               <left out> names
+#   disable <file> <true|false> a settings file that sets disableAllHooks
 #   enabled <file> <true|false> a settings file that turns the plugin on or off
 #   installed <id> <version> <scope> <here>  the plugin, from Claude Code's
 #                               install record. <here> is yes for an install for
@@ -3396,16 +3411,17 @@ PY
 #                               directories in $1, and no otherwise.
 #   unreadable <file>           a settings file that isn't valid JSON
 # $1 is Claude Code's install record, $2 the project directories, one per
-# line, and the rest are the settings files. Only the `hooks` key is searched
-# for a hook, because the plugin's `enabledPlugins` and
-# `extraKnownMarketplaces` entries name this tool too.
+# line, and the rest are the settings files. Only the SessionStart entries
+# under the `hooks` key are searched for a hook. A hook on another event, such
+# as Stop, doesn't save when a session starts, and the plugin's
+# `enabledPlugins` and `extraKnownMarketplaces` entries name this tool too.
 # A file that several of the names reach reports its hooks and a parse error
 # once, at its first position: run from $HOME, or from a checkout whose root is
 # $HOME, the project's .claude/settings.json is the user's. Its plugin setting
 # is still applied at every position, because a later one takes precedence.
 claude_hook_sources() {
   "$PY_BIN" -I - "$@" <<'PY'
-import json, os, sys
+import json, os, re, sys
 
 def strings(v):
     if isinstance(v, str):
@@ -3419,6 +3435,24 @@ def strings(v):
 
 def ours(key):
     return isinstance(key, str) and key.split("@", 1)[0] == "tmux-agent-panes"
+
+# The session starts a SessionStart matcher leaves out, of the two after which
+# a session runs on in the same pane: clear and compact. Claude Code's hooks
+# page gives the rules. No matcher, "" and "*" match every start. A matcher of
+# only letters, digits, _, -, spaces, commas and | is a list of exact names.
+# Any other matcher is a regular expression, matched anywhere in the name. One
+# that Python can't compile is taken as matching, because doctor can't tell.
+def left_out(m):
+    if m is None or m in ("", "*") or not isinstance(m, str):
+        return []
+    if re.fullmatch(r"[A-Za-z0-9_\- ,|]*", m):
+        names = {n.strip() for n in re.split(r"[|,]", m)}
+        return [n for n in ("clear", "compact") if n not in names]
+    try:
+        r = re.compile(m)
+    except re.error:
+        return []
+    return [n for n in ("clear", "compact") if not r.search(n)]
 
 installed, projects, files = sys.argv[1], sys.argv[2], sys.argv[3:]
 here = {os.path.realpath(p) for p in projects.splitlines() if p}
@@ -3436,8 +3470,25 @@ for f in files:
         continue
     if not isinstance(d, dict):
         continue
-    if first and any("tmux-agent-panes" in s for s in strings(d.get("hooks"))):
+    hooks = d.get("hooks")
+    groups = hooks.get("SessionStart") if isinstance(hooks, dict) else None
+    ours_groups = [g for g in groups if isinstance(g, dict)
+                   and any("tmux-agent-panes" in s for s in strings(g.get("hooks")))] if isinstance(groups, list) else []
+    if first and ours_groups:
         print(f"hook\t{f}")
+        # A start is left out only when every save hook in the file leaves it
+        # out, so one hook on startup and another on clear and compact cover
+        # every start between them.
+        missed = [n for n in ("clear", "compact")
+                  if all(n in left_out(g.get("matcher")) for g in ours_groups)]
+        if missed:
+            matchers = "', '".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(g.get("matcher")))
+                                   for g in ours_groups)
+            print(f"narrow\t{f}\t{matchers}\t{' and '.join(missed)}")
+    # Claude Code applies the value left after settings precedence, so a
+    # later file's value is reported too, as for the plugin's setting below.
+    if isinstance(d.get("disableAllHooks"), bool):
+        print(f"disable\t{f}\t{str(d['disableAllHooks']).lower()}")
     plugins = d.get("enabledPlugins")
     if isinstance(plugins, dict):
         for k, v in plugins.items():
@@ -3481,10 +3532,12 @@ plugin_counts() {
 # arguments are claude_hook_sources's. A later settings file overrides an
 # earlier one, as in cmd_doctor.
 claude_save_triggers() {
-  local line hook=0 installed="" here=no enabled="" tab=$'\t'
+  local line hook=0 installed="" here=no enabled="" off="" tab=$'\t'
   while IFS= read -r line; do
     case "$line" in
       "hook$tab"*) hook=1 ;;
+      "disable$tab"*"${tab}true") off=true ;;
+      "disable$tab"*"${tab}false") off=false ;;
       "enabled$tab"*"${tab}true") enabled=true ;;
       "enabled$tab"*"${tab}false") enabled=false ;;
       "installed$tab"*"${tab}yes") installed=1; here=yes ;;
@@ -3492,8 +3545,92 @@ claude_save_triggers() {
       "unreadable$tab$3") echo unreadable ;;
     esac
   done < <(claude_hook_sources "$@")
+  # disableAllHooks turns off the hooks in settings files and the plugin's.
+  [ "$off" != true ] || return 0
   [ "$hook" -eq 0 ] || echo hook
   ! plugin_counts "$installed" "$here" "$enabled" || echo plugin
+}
+
+# The first of files $2… that holds a SessionStart hook naming tmux-agent-panes,
+# for a CLI other than Claude Code, or nothing. $1 says how to read them:
+#   hooks-json   a hooks file in Claude Code's shape, {"hooks": {"SessionStart":
+#                [...]}}, as Codex and Grok read
+#   agy-json     Antigravity's hooks file, {"<name>": {"SessionStart": [...]}}
+#   toml         a config.toml with hooks under [[hooks.SessionStart]], as
+#                Codex and Grok read. It is read line by line, because Python
+#                reads TOML only from 3.11 on.
+#   scripts      the files under directory $2 that a SessionStart command in
+#                files $3… names, Codex's hooks/ directory. A script there
+#                names this tool, and the hook names the script.
+# A mention of the tool anywhere else in a file, such as in a comment, a Stop
+# hook or a project path, isn't a trigger.
+save_trigger_in() {
+  "$PY_BIN" -I - "$@" <<'PY'
+import json, os, re, sys
+how, files = sys.argv[1], sys.argv[2:]
+
+def strings(v):
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, dict):
+        for x in v.values():
+            yield from strings(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from strings(x)
+
+def json_entries(path):
+    """What file path holds under SessionStart, as a list of strings."""
+    try:
+        d = json.load(open(path))
+    except Exception:
+        return []
+    if not isinstance(d, dict):
+        return []
+    if how == "agy-json":
+        return [s for v in d.values() if isinstance(v, dict) for s in strings(v.get("SessionStart"))]
+    hooks = d.get("hooks")
+    return list(strings(hooks.get("SessionStart"))) if isinstance(hooks, dict) else []
+
+def toml_entries(path):
+    """The lines of file path inside a [hooks.SessionStart…] table."""
+    found, table = [], ""
+    try:
+        lines = open(path, errors="replace").read().split("\n")
+    except OSError:
+        return []
+    for line in (l.strip() for l in lines):
+        if not line or line.startswith("#"):
+            continue
+        header = re.fullmatch(r"\[\[?([^\]]*)\]\]?(\s*#.*)?", line)
+        if header:
+            table = re.sub(r"[\s\"']", "", header.group(1))
+            continue
+        if table == "hooks.SessionStart" or table.startswith("hooks.SessionStart."):
+            found.append(line)
+    return found
+
+def entries(path):
+    return toml_entries(path) if how == "toml" else json_entries(path)
+
+if how == "scripts":
+    commands = [s for f in files[1:] for s in (toml_entries(f) if f.endswith(".toml") else json_entries(f))]
+    for root, _, names in os.walk(files[0], followlinks=True):
+        for name in sorted(names):
+            path = os.path.join(root, name)
+            try:
+                named = "tmux-agent-panes" in open(path, errors="replace").read()
+            except OSError:
+                continue
+            if named and any(name in c for c in commands):
+                print(path)
+                sys.exit(0)
+    sys.exit(0)
+for f in files:
+    if any("tmux-agent-panes" in e for e in entries(f)):
+        print(f)
+        sys.exit(0)
+PY
 }
 
 # The JSON that `doctor --json` prints, built from what cmd_doctor collected.
@@ -3504,7 +3641,7 @@ claude_save_triggers() {
 # marks where the snapshot check's own findings, in TAP_DOCTOR_SNAPSHOT, go.
 doctor_json() {
   "$PY_BIN" -I - "$@" <<'PY'
-import json, os, subprocess, sys
+import json, os, sys
 
 env = os.environ
 
@@ -3531,28 +3668,6 @@ for i in range(0, len(args) - 2, 3):
         continue
     (problems if kind == "problem" else warnings).append({"code": code, "message": text(message)})
 
-# Every timer this process can see, matched by the command line the timer's
-# own timer_script_of matches. A timer's forked subshells carry its command
-# line until they exec, so a match whose parent also matches is one of those.
-def timer_count():
-    try:
-        out = subprocess.run(["ps", "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "args="],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
-    except Exception:
-        return None
-    timers = {}
-    for line in out.decode("utf-8", "replace").split("\n"):
-        parts = line.split(None, 2)
-        if len(parts) != 3:
-            continue
-        pid, ppid, cmd = parts
-        if not (cmd.startswith("bash ") and cmd.endswith(" _run")):
-            continue
-        script = cmd[len("bash "):-len(" _run")]
-        if script == "tmux-agent-panes-daemon" or script.endswith("/tmux-agent-panes-daemon"):
-            timers[pid] = ppid
-    return sum(1 for ppid in timers.values() if ppid not in timers)
-
 running = env.get("TAP_DOCTOR_TIMER_PID", "") != ""
 server_running = flag("TAP_DOCTOR_SERVER_RUNNING")
 claude_hooks = [s for s, on in (("plugin", flag("TAP_DOCTOR_HOOK_PLUGIN")),
@@ -3570,7 +3685,7 @@ print(json.dumps({
     "tmux": {"server_running": server_running},
     "timer": {
         "running": running,
-        "count": timer_count(),
+        "count": opt_int("TAP_DOCTOR_TIMER_COUNT"),
         "reachable": {"yes": True, "no": False}.get(env.get("TAP_DOCTOR_TIMER_REACHABLE", "")),
         "pid": opt_int("TAP_DOCTOR_TIMER_PID"),
         "script": opt_text("TAP_DOCTOR_TIMER_SCRIPT"),
@@ -3584,8 +3699,32 @@ print(json.dumps({
     "live_sessions": snap.get("live_sessions") if server_running else None,
     # Null when doctor couldn't list the lock directories.
     "locks": {"leftover": opt_int("TAP_DOCTOR_LOCKS")},
-}))
+}, allow_nan=False))
 PY
+}
+
+# How many timers this process can see, or nothing when ps fails. A timer is
+# matched by the command line the timer's own timer_script_of matches. A
+# timer's forked subshells carry its command line until they exec, so a match
+# whose parent also matches is one of those.
+timer_count() {
+  local rows
+  rows="$(ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null)" || return 0
+  printf '%s\n' "$rows" | "$PY_BIN" -I -c '
+import sys
+timers = {}
+for line in sys.stdin.buffer.read().decode("utf-8", "replace").split("\n"):
+    parts = line.split(None, 2)
+    if len(parts) != 3:
+        continue
+    pid, ppid, cmd = parts
+    if not (cmd.startswith("bash ") and cmd.endswith(" _run")):
+        continue
+    script = cmd[len("bash "):-len(" _run")]
+    if script == "tmux-agent-panes-daemon" or script.endswith("/tmux-agent-panes-daemon"):
+        timers[pid] = ppid
+print(sum(1 for ppid in timers.values() if ppid not in timers))
+' || true
 }
 
 cmd_doctor() {
@@ -3722,6 +3861,11 @@ cmd_doctor() {
   # of the git checkout it is in. A hook in some other project's settings only
   # fires there, and is not looked for.
   local hook_found=0 kind a b c d plugin_installed="" plugin_here="" plugin_enabled="" plugin_enabled_in=""
+  # The settings files whose SessionStart hooks save, the ones of those whose
+  # matcher leaves out a session start, and disableAllHooks as the last file
+  # that sets it leaves it. They are reported once every file is read, because
+  # a later file can turn every hook off.
+  local hook_files="" narrow_hooks="" hooks_off="" hooks_off_in="" settings_hook=0
   local proj_root projects settings_files=("$HOME/.claude/settings.json")
   proj_root="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
   projects="$PWD"
@@ -3732,7 +3876,9 @@ cmd_doctor() {
   settings_files+=("$PWD/.claude/settings.json" "$PWD/.claude/settings.local.json")
   while IFS=$'\t' read -r kind a b c d; do
     case "$kind" in
-      hook) hook_found=1; say_ok "save hook installed in ${a/#$HOME/$tilde}" ;;
+      hook) hook_files+="$a"$'\n' ;;
+      narrow) narrow_hooks+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
+      disable) hooks_off="$b"; hooks_off_in="$a" ;;
       unreadable) say_warn settings_unreadable "${a/#$HOME/$tilde} is not valid JSON — its hooks and plugin settings can't be checked, and Claude Code may not apply them" ;;
       # Later files take precedence, as they do in Claude Code: local over
       # project over user.
@@ -3740,8 +3886,25 @@ cmd_doctor() {
       installed) plugin_installed="$a${b:+ $b}${c:+, $c scope}"; plugin_here="$d" ;;
     esac
   done < <(claude_hook_sources "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$HOME/.claude/plugins}/installed_plugins.json" "$projects" "${settings_files[@]}")
-  local plugin_on=0
-  if plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled"; then
+  # Claude Code's settings reference says disableAllHooks, outside managed
+  # settings, turns off the hooks in user, project and local settings and the
+  # plugins' hooks.
+  [ -z "$hook_files" ] || settings_hook=1
+  if [ "$hooks_off" != true ]; then
+    while IFS= read -r a; do
+      [ -n "$a" ] || continue
+      hook_found=1
+      say_ok "save hook installed in ${a/#$HOME/$tilde}"
+    done <<<"$hook_files"
+    while IFS=$'\t' read -r a b c; do
+      [ -n "$a" ] || continue
+      say_info save_hook_matcher_narrow "the save hook in ${a/#$HOME/$tilde} has the matcher '$(printable "$b")', which leaves out $c — no save runs on those session starts until the timer's next one"
+    done <<<"$narrow_hooks"
+  fi
+  local plugin_on=0 plugin_off=0
+  if plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled" && [ "$hooks_off" = true ]; then
+    plugin_off=1
+  elif plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled"; then
     plugin_on=1
     say_ok "Claude Code plugin installed ($plugin_installed) — it saves when a session starts, and starts the timer"
   elif [ -n "$plugin_installed" ] && [ "$plugin_enabled" = false ]; then
@@ -3754,8 +3917,19 @@ cmd_doctor() {
   if [ "$plugin_on" -eq 1 ] && [ "$hook_found" -eq 1 ]; then
     say_warn duplicate_save_hooks "both the plugin and a save hook in a settings file are installed — every session start saves twice; remove the hook from the settings file"
   fi
-  [ "$hook_found" -eq 1 ] || [ "$plugin_on" -eq 1 ] ||
+  if [ "$hooks_off" = true ]; then
+    local what="no save hook would run"
+    if [ "$plugin_off" -eq 1 ] && [ -n "$hook_files" ]; then
+      what="neither the plugin's save hook nor the one in a settings file runs"
+    elif [ "$plugin_off" -eq 1 ]; then
+      what="the plugin's save hook doesn't run"
+    elif [ -n "$hook_files" ]; then
+      what="the save hook in a settings file doesn't run"
+    fi
+    say_info hooks_disabled "disableAllHooks is true in ${hooks_off_in/#$HOME/$tilde}, so $what — a save then depends on the timer, or on you running \`save\` yourself"
+  elif [ "$hook_found" -eq 0 ] && [ "$plugin_on" -eq 0 ]; then
     say_info no_save_hook "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
+  fi
 
   # The extra config directories. A session on one of them runs the save hook
   # only when that directory has the hook or the plugin, because each directory
@@ -3821,21 +3995,25 @@ cmd_doctor() {
     done
   done
 
-  # Codex has a save trigger of its own, a SessionStart entry in its hooks.json.
-  # That entry can run `save` directly or call a script that does, so the
-  # scripts under hooks/ are searched too, following symlinks. Only asked about
-  # on a machine that has Codex at all.
+  # Codex has a save trigger of its own, a SessionStart entry in its hooks.json
+  # or under [hooks] in its config.toml. That entry can run `save` directly or
+  # call a script that does, so a script under hooks/ that the entry names is
+  # searched too, following symlinks. Codex runs a hook only once you trust it,
+  # which doctor can't see, so the trigger is reported as found, not as
+  # installed. Only asked about on a machine that has Codex at all.
+  #
+  # A missing trigger for Codex, Grok or Antigravity is a warning, as one for
+  # Claude Code is: the timer records the panes all the same.
   local codex_home="${CODEX_HOME:-$HOME/.codex}" codex_hook=""
   if [ -d "$codex_home" ]; then
-    if grep -q 'tmux-agent-panes' "$codex_home/hooks.json" 2>/dev/null; then
-      codex_hook="$codex_home/hooks.json"
-    elif [ -d "$codex_home/hooks" ]; then
-      codex_hook="$(grep -R -l 'tmux-agent-panes' "$codex_home/hooks" 2>/dev/null | head -1 || true)"
-    fi
+    codex_hook="$(save_trigger_in hooks-json "$codex_home/hooks.json" || true)"
+    [ -n "$codex_hook" ] || codex_hook="$(save_trigger_in toml "$codex_home/config.toml" || true)"
+    [ -n "$codex_hook" ] || [ ! -d "$codex_home/hooks" ] ||
+      codex_hook="$(save_trigger_in scripts "$codex_home/hooks" "$codex_home/hooks.json" "$codex_home/config.toml" || true)"
     if [ -n "$codex_hook" ]; then
-      say_ok "Codex save trigger installed in ${codex_hook/#$HOME/$tilde}"
+      say_ok "Codex save trigger found in ${codex_hook/#$HOME/$tilde} — Codex runs it once you trust it, under /hooks"
     else
-      say_warn codex_hook_missing "Codex SessionStart save trigger not installed (${codex_home/#$HOME/$tilde}/hooks.json) — a codex pane is then snapshotted only by the timer"
+      say_info codex_hook_missing "Codex SessionStart save trigger not installed (${codex_home/#$HOME/$tilde}/hooks.json) — a codex pane is then snapshotted only by the timer"
     fi
   fi
 
@@ -3849,15 +4027,16 @@ cmd_doctor() {
   local grok_dir grok_hook="" hook_grok=0 hook_agy=0
   grok_dir="$(grok_home)"
   if [ -d "$grok_dir" ]; then
-    grok_hook="$(grep -l 'tmux-agent-panes' "$grok_dir"/hooks/*.json "$grok_dir/config.toml" 2>/dev/null | head -1 || true)"
+    grok_hook="$(save_trigger_in hooks-json "$grok_dir"/hooks/*.json || true)"
+    [ -n "$grok_hook" ] || grok_hook="$(save_trigger_in toml "$grok_dir/config.toml" || true)"
     if [ -n "$grok_hook" ]; then
       hook_grok=1
       say_ok "Grok save trigger installed in ${grok_hook/#$HOME/$tilde}"
-    elif [ "$hook_found" -eq 1 ]; then
+    elif [ "$settings_hook" -eq 1 ]; then
       hook_grok=1
       say_info grok_hook_via_claude "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings unless its Claude compatibility is off"
     else
-      say_warn grok_hook_missing "Grok SessionStart save trigger not installed (${grok_dir/#$HOME/$tilde}/hooks) — a grok pane is then snapshotted only by the timer"
+      say_info grok_hook_missing "Grok SessionStart save trigger not installed (${grok_dir/#$HOME/$tilde}/hooks) — a grok pane is then snapshotted only by the timer"
     fi
   fi
 
@@ -3866,11 +4045,11 @@ cmd_doctor() {
   # has Antigravity at all.
   local agy_hooks="$HOME/.gemini/config/hooks.json"
   if [ -d "$(agy_home)" ]; then
-    if grep -q 'tmux-agent-panes' "$agy_hooks" 2>/dev/null; then
+    if [ -n "$(save_trigger_in agy-json "$agy_hooks" || true)" ]; then
       hook_agy=1
       say_ok "Antigravity save trigger installed in ${agy_hooks/#$HOME/$tilde}"
     else
-      say_warn antigravity_hook_missing "Antigravity SessionStart save trigger not installed (${agy_hooks/#$HOME/$tilde}) — an agy pane is then snapshotted only by the timer"
+      say_info antigravity_hook_missing "Antigravity SessionStart save trigger not installed (${agy_hooks/#$HOME/$tilde}) — an agy pane is then snapshotted only by the timer"
     fi
   fi
 
@@ -4009,7 +4188,7 @@ cmd_doctor() {
     # that server may be the one you mean. It still doesn't snapshot this one.
     if [ "$timer_server_differs" -eq 1 ]; then timer_reachable=no
     elif [ "$timer_server_checked" -eq 1 ]; then timer_reachable=yes; fi
-    say_ok "timer running (pid $daemon_pid) — a closed pane is recorded within its interval"
+    say_ok "timer running (pid $daemon_pid) from ${daemon_script/#$HOME/$tilde} — a closed pane is recorded within its interval"
   elif [ "$plugin_on" -eq 1 ] && [ ! -e "$HOME/.claude/no-tmux-agent-panes" ]; then
     # The plugin's hook starts the timer, and sends what `start` prints to
     # /dev/null, so a timer that can't start has no symptom but this. The
@@ -4026,6 +4205,17 @@ cmd_doctor() {
   else
     say_info timer_not_running "timer not running — start it with tmux-agent-panes-daemon start, or a pane you close stays in the snapshot until a session starts"
   fi
+
+  # Every timer in this PID namespace, from any copy and for any user. A second
+  # one is usually a timer that another copy, or another XDG_STATE_HOME,
+  # started, and it saves beside the one in the pidfile.
+  local timers
+  timers="$(timer_count)"
+  case "$timers" in
+    '' | *[!0-9]*) ;;
+    *) [ "$timers" -le 1 ] ||
+      say_info "" "$timers timers are running, counting every copy of the tool and every user — a second one is usually from another copy, or another XDG_STATE_HOME, and saves beside this one" ;;
+  esac
 
   [ ! -e "$HOME/.claude/no-tmux-agent-panes" ] ||
     say_info opted_out "opt-out marker present (~/.claude/no-tmux-agent-panes) — the hook and the timer are both disabled on purpose"
@@ -4051,6 +4241,10 @@ cmd_doctor() {
     # for every Claude that was running.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
+    # The socket of the tmux server doctor checks. A live session whose own
+    # TMUX names another server is on a server that save doesn't record.
+    local doctor_socket live_elsewhere="" pid_socket
+    doctor_socket="$(tmux_cmd list-panes -a -F '#{socket_path}' 2>/dev/null | sed -n 1p || true)"
     local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 unidentified_other="" rf pid info sid name cxpane_id cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
     local clpane clagent clpid cltool clrc rdir cdir
     # The default registry, then the registry of each listed config directory.
@@ -4068,6 +4262,10 @@ cmd_doctor() {
         name="${info#*$'\x1f'}"; name="${name%%$'\x1f'*}"
         if pid_in_tmux "$pid"; then
           live_in_tmux="${live_in_tmux}${sid}	${name:-(unnamed)}"$'\n'
+          pid_socket="$(tmux_socket_of_pid "$pid")"
+          if [ -n "$pid_socket" ] && [ -n "$doctor_socket" ] && [ "$pid_socket" != "$doctor_socket" ]; then
+            live_elsewhere="${live_elsewhere}${sid}"$'\n'
+          fi
         else
           live_outside="${live_outside}${sid}	${name:-(unnamed)}"$'\n'
         fi
@@ -4172,7 +4370,8 @@ cmd_doctor() {
     snapshot_check() {
       TAP_LIVE_IN_TMUX="$live_in_tmux" TAP_LIVE_OUTSIDE="$live_outside" \
         TAP_UNIDENTIFIED_CODEX="$unidentified_codex" TAP_UNIDENTIFIED_ATTACH="$unidentified_attach" \
-        TAP_UNIDENTIFIED_OTHER="$unidentified_other" \
+        TAP_UNIDENTIFIED_OTHER="$unidentified_other" TAP_LIVE_ELSEWHERE="$live_elsewhere" \
+        TAP_OPTED_OUT="$([ -e "$HOME/.claude/no-tmux-agent-panes" ] && echo 1 || echo 0)" \
         TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_CONFIG_DIRS="$listed" \
         TAP_UNKNOWN_CONFIG="$unknown_config" TAP_DOCTOR_JSON="$as_json" \
         TAP_SNAP_DIR_EXISTS="$snap_dir_exists" \
@@ -4181,6 +4380,7 @@ import glob, json, os, re, shlex, sys, time
 snap_dir = sys.argv[1]
 as_json = os.environ.get('TAP_DOCTOR_JSON') == '1'
 have_dir = os.environ.get('TAP_SNAP_DIR_EXISTS') == '1'
+opted_out = os.environ.get('TAP_OPTED_OUT') == '1'
 
 # One finding: its line as plain doctor prints it, and the lines under it.
 # With --json, a finding with a kind is collected instead, its message being
@@ -4317,12 +4517,25 @@ elif live and not missing:
 elif missing:
     # --json gives only the id prefixes. A name is free text, and the JSON is
     # made to be collected by scripts.
-    say(f"  WARN  {len(missing)} of {len(live)} live session(s) are in NO snapshot:",
-        'problem', 'sessions_not_in_snapshot',
-        [f"          {sid[:8]}" + ("" if as_json else
-                                    f"  {''.join(c if c.isprintable() else repr(c)[1:-1] for c in name)}")
-         for sid, name in list(missing.items())[:6]] +
-        ["        run `save` — or the hook and the timer are both not firing"])
+    listed_missing = [f"          {sid[:8]}" + ("" if as_json else
+                                              f"  {''.join(c if c.isprintable() else repr(c)[1:-1] for c in name)}")
+                      for sid, name in list(missing.items())[:6]]
+    on_other_server = set(os.environ.get('TAP_LIVE_ELSEWHERE', '').split('\n'))
+    elsewhere = [sid for sid in missing if sid in on_other_server]
+    if elsewhere:
+        hint = (f"        {len(elsewhere)} of them run in another tmux server than this one — tmux-agent-panes "
+                "saves one server, and a save of either server replaces the snapshot of the other")
+    else:
+        hint = "        run `save` — or the hook and the timer are both not firing"
+    # The marker turns the hook and the timer off on purpose, so a session
+    # missing from the snapshot is expected, and not a problem.
+    if opted_out:
+        say(f"  --    {len(missing)} of {len(live)} live session(s) are in no snapshot, as expected while the "
+            f"opt-out marker (~/.claude/no-tmux-agent-panes) is present:",
+            'warning', 'sessions_not_in_snapshot_opted_out', listed_missing)
+    else:
+        say(f"  WARN  {len(missing)} of {len(live)} live session(s) are in NO snapshot:",
+            'problem', 'sessions_not_in_snapshot', listed_missing + [hint])
 if unidentified:
     say(f"  WARN  {unidentified} live Codex pane(s) have no session id, so a restore would open a fresh codex there",
         'problem', 'codex_pane_unidentified',
@@ -4350,27 +4563,34 @@ if unlisted:
 if as_json:
     state = primaries[0] if primaries else None
     readable = state is not None and not unreadable
+    # A format is a whole number. JSON has no NaN or Infinity, which a
+    # snapshot's "version" can hold for Python's reader, and true isn't one.
+    fmt = formats[0] if readable and formats else None
+    if not isinstance(fmt, int) or isinstance(fmt, bool):
+        fmt = None
+    # A snapshot that couldn't be read gives no counts, rather than the counts
+    # of the part read before the error.
     print(json.dumps({
         "findings": findings,
         "snapshot": {
             "exists": state is not None,
-            "format": formats[0] if readable and formats else None,
+            "format": fmt,
             "age_seconds": int(time.time() - os.path.getmtime(state)) if state else None,
             "generations": gens,
-            "sessions": sess_count,
-            "windows": win_count,
-            "panes": pane_count,
+            "sessions": sess_count if not unreadable else None,
+            "windows": win_count if not unreadable else None,
+            "panes": pane_count if not unreadable else None,
         },
         "live_sessions": {
             "total": len(live),
             "missing_from_snapshot": len(missing) if have_dir else None,
         },
-    }))
+    }, allow_nan=False))
 
 # An unreadable snapshot counts too. It is printed as a WARN above, and without
 # this the run could report "no problems found" directly below that line.
-sys.exit(3 if (missing or unreadable or newer or unidentified or unidentified_attach
-               or unknown_config or unidentified_other or unlisted) else 0)
+sys.exit(3 if ((missing and not opted_out) or unreadable or newer or unidentified
+               or unidentified_attach or unknown_config or unidentified_other or unlisted) else 0)
 PY
     }
     if [ "$as_json" -eq 1 ]; then
@@ -4426,13 +4646,13 @@ PY
         if [ "$locks" -eq 0 ]; then
           say_ok "no leftover lock directories"
         else
-          say_warn leftover_locks "$locks leftover lock dir(s), older than ${LOCK_STALE_SECONDS}s — a save died holding one, and the next save reclaims it"
+          say_warn leftover_locks "leftover lock directories older than ${LOCK_STALE_SECONDS}s: $locks — a save died holding one, and the next save reclaims it"
           while IFS= read -r lk; do
             [ -z "$lk" ] || say_more "$lk"
           done <<<"$stale"
         fi
         [ "$fresh" -eq 0 ] ||
-          say_info "" "$fresh lock dir(s) younger than ${LOCK_STALE_SECONDS}s, held by a save in progress"
+          say_info "" "lock directories younger than ${LOCK_STALE_SECONDS}s, held by a save in progress: $fresh"
       fi
     fi
   fi
@@ -4455,7 +4675,7 @@ PY
       TAP_DOCTOR_TIMER_SOCKET="$timer_socket" TAP_DOCTOR_TIMER_REACHABLE="$timer_reachable" \
       TAP_DOCTOR_HOOK_PLUGIN="$plugin_on" TAP_DOCTOR_HOOK_SETTINGS="$hook_found" \
       TAP_DOCTOR_HOOK_CODEX="$hook_codex" TAP_DOCTOR_HOOK_GROK="$hook_grok" \
-      TAP_DOCTOR_HOOK_ANTIGRAVITY="$hook_agy" TAP_DOCTOR_LOCKS="$locks" \
+      TAP_DOCTOR_HOOK_ANTIGRAVITY="$hook_agy" TAP_DOCTOR_LOCKS="$locks" TAP_DOCTOR_TIMER_COUNT="$timers" \
       doctor_json ${found[@]+"${found[@]}"} || return 1
     [ "$problems" -eq 0 ] || return 1
     return 0
