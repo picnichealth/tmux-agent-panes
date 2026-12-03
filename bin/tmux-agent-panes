@@ -2296,6 +2296,9 @@ cmd_save() {
   esac
   [ "$((10#$KEEP_GENERATIONS))" -ge 1 ] ||
     die "TMUX_AGENT_PANES_KEEP_GENERATIONS must be a whole number of 1 or more, got '$KEEP_GENERATIONS'"
+  # Without its leading zeros, because the array slice in prune_generations
+  # reads 08 as an octal number and fails.
+  KEEP_GENERATIONS="$((10#$KEEP_GENERATIONS))"
   mkdir -p "$SNAP_DIR"
   load_config_dirs
 
@@ -2675,8 +2678,8 @@ print(re.sub(r"^[\u2733\u2800-\u28ff]\s*", "", t).strip())
 # at an argument that ends in `;`, and starts the next command with the
 # argument after it. It also turns a final `\;` into `;`. So a final ; is
 # written as \;, which tmux turns back into ;. Every argument restore passes to
-# tmux that ends in text from the snapshot goes through this, and so does the
-# line send-keys types.
+# tmux that ends in text from the snapshot goes through this, and so do the
+# line send-keys types and the target of the attach command restore prints.
 tmux_arg() {
   case "$1" in
     *';') printf '%s\\;' "${1%;}" ;;
@@ -3203,10 +3206,11 @@ cmd_restore() {
     exec tmux -u attach -t "$first_id"
   fi
   # The name as tmux has it now, which can differ from the saved one, quoted
-  # for a shell to read back, because the line is printed for you to paste.
+  # for a shell to read back, because the line is printed for you to paste. A
+  # final ; is escaped for tmux first, as tmux_arg says.
   local attach_name
   attach_name="$(tmux_cmd display-message -p -t "$first_id" '#{session_name}' 2>/dev/null || true)"
-  echo "$summary — attach with: tmux${socket_flag} attach -t $(shell_quote "${attach_name:-$first_sess}")"
+  echo "$summary — attach with: tmux${socket_flag} attach -t $(shell_quote "$(tmux_arg "${attach_name:-$first_sess}")")"
   [ "$failed" -eq 0 ] || return 1
 }
 
@@ -3401,8 +3405,8 @@ PY
 #   hook <file>                 a settings file whose SessionStart hooks run
 #                               tmux-agent-panes
 #   narrow <file> <matchers> <left out>  a file whose save hooks' matchers
-#                               all leave out clear or compact, or both, which
-#                               <left out> names
+#                               leave out clear or compact, or both, which
+#                               <left out> names, when every other file's do too
 #   disable <file> <true|false> a settings file that sets disableAllHooks
 #   enabled <file> <true|false> a settings file that turns the plugin on or off
 #   installed <id> <version> <scope> <here>  the plugin, from Claude Code's
@@ -3457,6 +3461,7 @@ def left_out(m):
 installed, projects, files = sys.argv[1], sys.argv[2], sys.argv[3:]
 here = {os.path.realpath(p) for p in projects.splitlines() if p}
 seen = set()
+saving = []  # each settings file with a save hook, and its save hooks
 for f in files:
     first = os.path.realpath(f) not in seen
     seen.add(os.path.realpath(f))
@@ -3476,15 +3481,7 @@ for f in files:
                    and any("tmux-agent-panes" in s for s in strings(g.get("hooks")))] if isinstance(groups, list) else []
     if first and ours_groups:
         print(f"hook\t{f}")
-        # A start is left out only when every save hook in the file leaves it
-        # out, so one hook on startup and another on clear and compact cover
-        # every start between them.
-        missed = [n for n in ("clear", "compact")
-                  if all(n in left_out(g.get("matcher")) for g in ours_groups)]
-        if missed:
-            matchers = "', '".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(g.get("matcher")))
-                                   for g in ours_groups)
-            print(f"narrow\t{f}\t{matchers}\t{' and '.join(missed)}")
+        saving.append((f, ours_groups))
     # Claude Code applies the value left after settings precedence, so a
     # later file's value is reported too, as for the plugin's setting below.
     if isinstance(d.get("disableAllHooks"), bool):
@@ -3494,6 +3491,15 @@ for f in files:
         for k, v in plugins.items():
             if ours(k) and isinstance(v, bool):
                 print(f"enabled\t{f}\t{str(v).lower()}")
+# A start is left out only when every save hook in every settings file leaves
+# it out, so one hook on startup and another on clear and compact cover every
+# start between them, in one file or in two.
+every = [g for _, saves in saving for g in saves]
+missed = [n for n in ("clear", "compact")
+          if every and all(n in left_out(g.get("matcher")) for g in every)]
+for f, saves in saving if missed else []:
+    matchers = "', '".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(g.get("matcher"))) for g in saves)
+    print(f"narrow\t{f}\t{matchers}\t{' and '.join(missed)}")
 try:
     records = json.load(open(installed)).get("plugins") or {}
 except Exception:
@@ -3896,10 +3902,6 @@ cmd_doctor() {
       hook_found=1
       say_ok "save hook installed in ${a/#$HOME/$tilde}"
     done <<<"$hook_files"
-    while IFS=$'\t' read -r a b c; do
-      [ -n "$a" ] || continue
-      say_info save_hook_matcher_narrow "the save hook in ${a/#$HOME/$tilde} has the matcher '$(printable "$b")', which leaves out $c — no save runs on those session starts until the timer's next one"
-    done <<<"$narrow_hooks"
   fi
   local plugin_on=0 plugin_off=0
   if plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled" && [ "$hooks_off" = true ]; then
@@ -3916,6 +3918,13 @@ cmd_doctor() {
   fi
   if [ "$plugin_on" -eq 1 ] && [ "$hook_found" -eq 1 ]; then
     say_warn duplicate_save_hooks "both the plugin and a save hook in a settings file are installed — every session start saves twice; remove the hook from the settings file"
+  fi
+  # The plugin's hook has no matcher, so with the plugin on, every start saves.
+  if [ "$hooks_off" != true ] && [ "$plugin_on" -eq 0 ]; then
+    while IFS=$'\t' read -r a b c; do
+      [ -n "$a" ] || continue
+      say_info save_hook_matcher_narrow "the save hook in ${a/#$HOME/$tilde} has the matcher '$(printable "$b")', which leaves out $c — no save runs on those session starts until the timer's next one"
+    done <<<"$narrow_hooks"
   fi
   if [ "$hooks_off" = true ]; then
     local what="no save hook would run"

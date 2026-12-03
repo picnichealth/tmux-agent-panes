@@ -193,6 +193,17 @@ PY
   done
 }
 
+@test "a generation count with a leading zero is read as a decimal number" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window gen "$a"
+  for i in $(seq 1 10); do
+    tx select-pane -t work:gen -T "title-$i"
+    TMUX_AGENT_PANES_KEEP_GENERATIONS=08 run tap save
+    [ "$status" -eq 0 ]
+  done
+  [ "$(generation_count)" -eq 8 ]
+}
+
 @test "save takes no arguments, and list takes only --all" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window args "$a"

@@ -123,6 +123,39 @@ PY
   refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
 }
 
+@test "doctor judges the save hooks of every settings file together, and none with the plugin on" {
+  # A user hook on startup and clear, and a project hook on compact, cover
+  # every start between them.
+  save_hook_with_matcher 'startup|clear'
+  mkdir -p "$BATS_TEST_TMPDIR/project/.claude"
+  python3 - "$BATS_TEST_TMPDIR/project/.claude/settings.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+json.dump({"hooks": {"SessionStart": [{"matcher": "compact", "hooks": [
+    {"type": "command", "command": tool + " save"}]}]}}, open(path, "w"))
+PY
+  cd "$BATS_TEST_TMPDIR/project"
+  doctor_json
+  refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+  rm "$BATS_TEST_TMPDIR/project/.claude/settings.json"
+  doctor_json
+  assert_warning save_hook_matcher_narrow
+
+  # The plugin's hook has no matcher, so every start saves.
+  install_plugin_records
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+d = json.load(open(path))
+d["hooks"] = {"SessionStart": [{"matcher": "startup", "hooks": [
+    {"type": "command", "command": tool + " save"}]}]}
+json.dump(d, open(path, "w"))
+PY
+  doctor_json
+  assert_problem duplicate_save_hooks
+  refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+}
+
 @test "doctor reports a running timer, and the script it runs from" {
   TMUX_AGENT_PANES_SYNC_INTERVAL=5 "$DAEMON" start >/dev/null
   run tap doctor

@@ -300,6 +300,9 @@ log_has() { daemon_log | grep -qF "$1"; }
 
 @test "status prints the running timer's interval, not the one in its own environment" {
   TMUX_AGENT_PANES_SYNC_INTERVAL=7 "$DAEMON" start >/dev/null
+  # The timer records its interval once it has started up, which can be after
+  # `start` returns.
+  wait_until 10 grep -qx 7 "$HOME/.local/state/tmux-agent-panes/daemon.server"
   run "$DAEMON" status
   assert_contains "${lines[0]}" "interval 7s"
 }

@@ -273,8 +273,13 @@ EOF
 
 # REVIEWER.md asks for the two to match, and nothing else compares them.
 @test "CONTRIBUTING.md's shellcheck command is the one the workflow runs" {
-  workflow="$(sed -n 's/^ *run: \(shellcheck .*\)$/\1/p' "$REPO/.github/workflows/shellcheck.yml")"
+  # The workflow also runs `shellcheck --version`, which is left out. grep -F
+  # takes each line of its pattern as a pattern of its own, so a second line
+  # would let either one match.
+  workflow="$(sed -n 's/^ *run: \(shellcheck .*\)$/\1/p' "$REPO/.github/workflows/shellcheck.yml" |
+    grep -v -- ' --version$')"
   [ -n "$workflow" ]
+  [ "$(printf '%s\n' "$workflow" | wc -l | tr -d ' ')" -eq 1 ]
   grep -qF -- "\`$workflow\`" "$REPO/CONTRIBUTING.md"
 }
 

@@ -486,6 +486,26 @@ PY2
   assert_contains "$output" "attach with: tmux -L $SOCK attach -t my\\ \\\$\\(work\\)"
 }
 
+@test "the attach command restore prints reaches a session whose name ends in ;" {
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  tx new-session -d -s 'w\;' -c "$HOME" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  tap save >/dev/null
+  tx kill-server
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  # A session named w, which a target of `w` would reach instead.
+  tx new-session -d -s w
+  line="$(printf '%s\n' "$output" | sed -n 's/.* — attach with: //p')"
+  [ -n "$line" ]
+  # The printed line, asking which session its target reaches.
+  ask=" list-panes -F '#{session_name}' -t "
+  run bash -c "${line/ attach -t /$ask}"
+  [ "$status" -eq 0 ]
+  [ "$output" = 'w;' ]
+}
+
 @test "restore marks itself as settling again before each window it builds" {
   A="$(new_uuid)"; B="$(new_uuid)"
   write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
