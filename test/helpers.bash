@@ -614,16 +614,23 @@ cwd_of() {
 
 # A snapshot holding an escape sequence in every name and directory list
 # prints. save can no longer store one, but an older snapshot can hold it.
+# $1 is the pane's session id. With `every` as $2, the window's index, the
+# pane's tool and the start of its session id hold one too. Only list reads
+# such a snapshot, because restore skips a pane whose tool is no agent kind.
 write_snapshot_with_escapes() {
   mkdir -p "$(SNAPSHOT_DIR)"
-  python3 - "$(snapshot)" "$HOME" "${1:-}" <<'PY'
+  python3 - "$(snapshot)" "$HOME" "${1:-}" "${2:-}" <<'PY'
 import json, sys
-path, home, sid = sys.argv[1:4]
+path, home, sid, every = sys.argv[1:5]
 e = "\x1b]0;set-by-a-name\x07"
 panes = [{"session_id": sid or None, "name": "na" + e, "cwd": home + "/di" + e, "repo": "",
           "title": "ti" + e, "active": True, "tool": "claude", "status": None}]
+index = "1"
+if every:
+    index = "1" + e
+    panes[0].update({"session_id": e + "x", "tool": "to" + e})
 json.dump({"version": 1, "sessions": [{"name": "se" + e, "windows": [
-    {"index": "1", "name": "wi" + e, "layout": "", "panes": panes}]}]}, open(path, "w"))
+    {"index": index, "name": "wi" + e, "layout": "", "panes": panes}]}]}, open(path, "w"))
 PY
 }
 

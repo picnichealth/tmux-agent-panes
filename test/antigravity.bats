@@ -307,9 +307,9 @@ PY
   save_agy_pane
   run tap doctor
   assert_contains "$output" "all 1 live session(s) appear in a snapshot"
-  assert_contains "$output" "WARN  Antigravity SessionStart save trigger not installed (~/.gemini/config/hooks.json)"
+  assert_contains "$output" "--    Antigravity SessionStart save trigger not installed (~/.gemini/config/hooks.json)"
   doctor_json
-  assert_problem antigravity_hook_missing
+  assert_warning antigravity_hook_missing
   [ "$(jget hooks.antigravity)" = false ]
 }
 
@@ -342,8 +342,19 @@ PY
   [ "$(jget hooks.antigravity)" = true ]
 }
 
+@test "doctor doesn't take a hook on another Antigravity event as a save trigger" {
+  mkdir -p "$(agy_dir)" "$HOME/.gemini/config" "$(SNAPSHOT_DIR)"
+  printf '{"tmux-agent-panes":{"Stop":[{"type":"command","command":"%s save"}]}}\n' \
+    "$TOOL" > "$HOME/.gemini/config/hooks.json"
+
+  run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "--    Antigravity SessionStart save trigger not installed"
+}
+
 @test "doctor says nothing about Antigravity on a machine without it" {
   mkdir -p "$(SNAPSHOT_DIR)"
   run tap doctor
+  assert_contains "$output" "tmux-agent-panes doctor"
   refute_contains "$output" "Antigravity"
 }

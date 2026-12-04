@@ -20,10 +20,11 @@ teardown() { cleanup; }
 
   isolate
 
-  [[ "$PWD" == "$BATS_TEST_TMPDIR"/* ]]
+  [[ "$PWD" == "$BATS_TEST_TMPDIR"/* ]] || return 1
   [ "$PWD" != "$checkout" ]
   [ -z "$(type -P tmux-agent-panes)" ]
   run tap doctor
+  assert_contains "$output" "tmux-agent-panes doctor"
   refute_contains "$output" "Claude Code plugin"
   refute_contains "$output" "PATH resolves tmux-agent-panes"
 }
@@ -90,6 +91,7 @@ teardown() { cleanup; }
   # one beside tmux is hidden.
   [ "$(type -P tmux-agent-panes)" != "$beside/tmux-agent-panes" ]
   run tap doctor
+  assert_contains "$output" "tmux-agent-panes doctor"
   refute_contains "$output" "$beside"
   # The tests still run the tmux that was found there.
   [ "$(readlink "$(type -P tmux)")" = "$beside/tmux" ]

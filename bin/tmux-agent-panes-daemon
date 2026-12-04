@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# tmux-agent-panes-daemon — re-snapshot every live Claude and Codex window on a timer.
+# tmux-agent-panes-daemon — re-snapshot every agent pane in tmux on a timer.
 #
 #   tmux-agent-panes-daemon start|stop|status|restart [--if-other-copy]
 #
@@ -11,8 +11,9 @@
 #
 # Why a timer, when a save already runs on SessionStart:
 #
-# `save` only fires when a Claude session STARTS (or is cleared/resumed/forked)
-# in a tmux pane. Nothing fires when a pane goes AWAY. So closing a pane leaves
+# A save hook only fires when an agent session STARTS in a tmux pane, which for
+# Claude Code includes /clear, a resume and a fork. Nothing fires when a pane
+# goes AWAY. So closing a pane leaves
 # the snapshot describing a window that no longer exists, and it stays that way
 # until you happen to start another session there — which might be hours, or
 # never. Reboot inside that window and `restore` puts back the pane you
@@ -67,7 +68,8 @@ LOGFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.log"
 # the first line, the TMUX_AGENT_PANES_SOCKET it started with on the second, and
 # the path of the socket its tmux calls reach on the third. A timer keeps the
 # environment it started with, so doctor reads this file rather than its own
-# environment, where TMUX_TMPDIR or TMUX can differ.
+# environment, where TMUX_TMPDIR or TMUX can differ. The fourth line is the
+# timer's interval, which `status` prints.
 SERVERFILE="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.server"
 OPTOUT_MARKER="${HOME}/.claude/no-tmux-agent-panes"
 
@@ -302,7 +304,7 @@ run_daemon() {
   else
     sock_path="${TMUX%%,*}"
   fi
-  printf '%s\n%s\n%s\n' "$$" "${TMUX_AGENT_PANES_SOCKET:-}" "$sock_path" > "$SERVERFILE" 2>/dev/null || true
+  printf '%s\n%s\n%s\n%s\n' "$$" "${TMUX_AGENT_PANES_SOCKET:-}" "$sock_path" "$INTERVAL" > "$SERVERFILE" 2>/dev/null || true
 
   cleanup() {
     trap - TERM INT EXIT
@@ -370,6 +372,17 @@ restart_daemon() {
     esac
   done
   validate_interval
+  # Every reason start_allowed gives not to start is checked before anything
+  # stops, so a restart that couldn't start a timer leaves the running one
+  # alone. The opt-out marker is the exception: with it, the timer is stopped
+  # and none is started, as `start` would decline. The umask is set first,
+  # as start_allowed sets it, because the lock below creates the state
+  # directory.
+  umask 077
+  if [ ! -e "$OPTOUT_MARKER" ] && ! start_allowed; then
+    ! is_running || echo "Leaving the running daemon alone (PID: $(cat "$PIDFILE" 2>/dev/null))."
+    return 0
+  fi
   acquire_start_lock || {
     [ "$?" -eq 2 ] || echo "Another start has held $STARTLOCK for too long — not restarting." >&2
     return 1
@@ -637,9 +650,21 @@ stop_daemon() {
   return 1
 }
 
+# The interval of the running timer $1, as it recorded it in SERVERFILE, or
+# "unknown" for a timer that recorded none, such as one from an older copy.
+# The interval in this shell's environment can be another one.
+running_interval() {
+  local recorded
+  if [ "$(sed -n 1p "$SERVERFILE" 2>/dev/null)" = "$1" ]; then
+    recorded="$(sed -n 4p "$SERVERFILE" 2>/dev/null)"
+    case "$recorded" in '' | *[!0-9]*) ;; *) echo "${recorded}s"; return 0 ;; esac
+  fi
+  echo unknown
+}
+
 status_daemon() {
   if is_running_here; then
-    echo "Daemon is running (PID: $(cat "$PIDFILE")), interval ${INTERVAL}s"
+    echo "Daemon is running (PID: $(cat "$PIDFILE")), interval $(running_interval "$(cat "$PIDFILE")")"
   elif is_running; then
     # Keep the pidfile: the daemon it names is alive, and a `start` from here
     # needs it to find and stop that daemon.

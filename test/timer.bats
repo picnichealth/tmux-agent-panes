@@ -35,7 +35,7 @@ teardown() { cleanup; }
   TMUX_AGENT_PANES_SYNC_INTERVAL=0 run "$DAEMON" start
   [ "$status" -eq 2 ]
   run "$DAEMON" status
-  refute_contains "$output" "Daemon is running"
+  assert_contains "$output" "Daemon is not running"
 }
 
 @test "stop works even with a bad interval set" {
@@ -43,12 +43,18 @@ teardown() { cleanup; }
   TMUX_AGENT_PANES_SYNC_INTERVAL=nonsense run "$DAEMON" stop
   [ "$status" -eq 0 ]
   run "$DAEMON" status
-  refute_contains "$output" "Daemon is running"
+  assert_contains "$output" "Daemon is not running"
 }
 
 @test "a timer that cannot see a tmux server says so once" {
-  TMUX_AGENT_PANES_SOCKET=no-such-server TMUX_AGENT_PANES_SYNC_INTERVAL=1 "$DAEMON" start >/dev/null
-  sleep 4
+  # A tmux in front of the real one counts the timer's calls, one a cycle, so
+  # the test can wait for three cycles rather than for a fixed time.
+  mkdir -p "$HOME/counting-tmux"
+  printf '#!/bin/sh\nprintf x >> "%s/tmux-calls"\nexec "%s" "$@"\n' "$HOME" "$(type -P tmux)" > "$HOME/counting-tmux/tmux"
+  chmod +x "$HOME/counting-tmux/tmux"
+  PATH="$HOME/counting-tmux:$PATH" TMUX_AGENT_PANES_SOCKET=no-such-server TMUX_AGENT_PANES_SYNC_INTERVAL=1 \
+    "$DAEMON" start >/dev/null
+  wait_until 30 bash -c "[ \"\$(wc -c < '$HOME/tmux-calls' 2>/dev/null || echo 0)\" -ge 3 ]"
   "$DAEMON" stop >/dev/null
   [ "$(daemon_log | grep -c 'no tmux server visible from this container')" -eq 1 ]
 }
@@ -256,4 +262,69 @@ log_has() { daemon_log | grep -qF "$1"; }
     ! version_lower "" 0.3.0 || echo "lower: empty"' _ "$DAEMON"
   [ "$status" -eq 0 ]
   [ -z "$output" ]
+}
+
+@test "restart leaves a running timer alone when it couldn't start another" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  first="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
+  PATH="$(path_without timeout gtimeout)" TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" restart
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Neither 'timeout' nor 'gtimeout' is on PATH"
+  assert_contains "$output" "Leaving the running daemon alone (PID: $first)"
+  kill -0 "$first"
+  [ "$(timers_running)" -eq 1 ]
+}
+
+@test "with the opt-out marker, restart stops the timer and starts none" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  touch "$HOME/.claude/no-tmux-agent-panes"
+  run "$DAEMON" restart
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Daemon stopped"
+  assert_contains "$output" "disabled on this workspace"
+  wait_until 10 no_timer_running
+}
+
+@test "the opt-out marker stops a start, and a running timer's saves" {
+  touch "$HOME/.claude/no-tmux-agent-panes"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$DAEMON" start
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "disabled on this workspace"
+  [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
+
+  rm "$HOME/.claude/no-tmux-agent-panes"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 "$DAEMON" start >/dev/null
+  touch "$HOME/.claude/no-tmux-agent-panes"
+  wait_until 15 log_has "opted out ($HOME/.claude/no-tmux-agent-panes present) — skipping"
+}
+
+@test "status prints the running timer's interval, not the one in its own environment" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=7 "$DAEMON" start >/dev/null
+  # The timer records its interval once it has started up, which can be after
+  # `start` returns.
+  wait_until 10 grep -qx 7 "$HOME/.local/state/tmux-agent-panes/daemon.server"
+  run "$DAEMON" status
+  assert_contains "${lines[0]}" "interval 7s"
+}
+
+@test "restart makes the timer's state directory readable only by its owner" {
+  TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" restart
+  [ "$status" -eq 0 ]
+  [ "$(mode_of "$HOME/.local/state/tmux-agent-panes")" = 700 ]
+}
+
+@test "the timer cuts its log back to the newest lines once it is twice as long" {
+  log="$BATS_TEST_TMPDIR/daemon.log"
+  run bash -c '
+    source "$1"
+    LOGFILE="$2" LOG_KEEP_LINES=3
+    seq 1 6 > "$LOGFILE"
+    trim_log
+    [ "$(wc -l < "$LOGFILE" | tr -d " ")" -eq 6 ] || echo "trimmed at 6"
+    seq 1 7 > "$LOGFILE"
+    trim_log
+    printf "%s " $(cat "$LOGFILE")
+    [ ! -e "$LOGFILE.trim" ] || echo "left $LOGFILE.trim"' _ "$DAEMON" "$log"
+  [ "$status" -eq 0 ]
+  [ "$output" = "5 6 7 " ]
 }

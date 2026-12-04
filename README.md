@@ -1,6 +1,6 @@
 # tmux-agent-panes
 
-Snapshot every [Claude Code](https://docs.claude.com/en/docs/claude-code/overview), [Codex CLI](https://github.com/openai/codex), Grok Build and Antigravity CLI pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.
+Snapshot every [Claude Code](https://code.claude.com/docs/en/overview), [Codex CLI](https://github.com/openai/codex), [Grok Build](https://docs.grok.com/build/overview) and [Antigravity CLI](https://antigravity.google/docs/cli-overview) pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.
 
 Rebuilding a window of agent panes by hand means splitting each pane, remembering which session belonged where, and finding that session in the `/resume` picker. `tmux-agent-panes` does that for you.
 
@@ -13,14 +13,14 @@ tmux-agent-panes doctor [--json]     # check that snapshotting is working
 
 ## Requirements
 
-- bash (3.2 or later, so the macOS system bash works), tmux, and `python3` on `PATH`
+- bash (3.2 or later, so the macOS system bash works), tmux, and `python3` on `PATH`. On macOS, `python3` comes with the Xcode Command Line Tools, or from Homebrew.
 - `ps` and `pgrep`, which most systems have, and which a minimal Linux container gets from procps. Without `pgrep`, `save` finds no agent in a pane and saves nothing, and `doctor` warns.
 - Linux or macOS
-- For the timer: `timeout` (GNU coreutils) or `gtimeout`
+- For the timer: `timeout` (GNU coreutils) or `gtimeout`. On macOS, `gtimeout` comes from Homebrew's `coreutils`.
 
 ## Install
 
-Snapshots stay current in two ways: a save hook when a session starts, and a timer that notices panes you close. For Claude Code, the plugin sets up both.
+Snapshots stay current in two ways: a save hook when a session starts, and a timer that notices panes you close. For Claude Code, the plugin sets up both. Once the command is on your `PATH`, run `tmux-agent-panes doctor` to check the setup.
 
 ### Install the Claude Code plugin
 
@@ -31,7 +31,7 @@ In Claude Code, add this repository as a plugin marketplace, then install the pl
 /plugin install tmux-agent-panes@picnicai
 ```
 
-On Claude Code 2.1.275 or later, `/plugin install tmux-agent-panes --marketplace picnichealth/tmux-agent-panes` does both in one step. Run `/reload-plugins`, or start a new session, to load it.
+`picnicai` is the marketplace's name, which [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) sets. On Claude Code 2.1.275 or later, `/plugin install tmux-agent-panes --marketplace picnichealth/tmux-agent-panes` does both in one step. Run `/reload-plugins`, or start a new session, to load it.
 
 The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the hook runs `save` in the background, and starts the timer if it isn't running. A timer that runs from an older version of the tool, or from a copy whose files are gone, is replaced with one that runs from the plugin. A timer from a copy of the same version or a newer one, such as a clone, is left running, so two installs of one version, one for each config directory, don't take the timer from each other. The hook returns at once and never fails a session start, so a broken save has no symptom, which is what `doctor` is for.
 
@@ -39,18 +39,18 @@ The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the
 
 **Don't also install the hook below in your settings.** Each would save on every session start. `doctor` warns when both are installed.
 
-**To uninstall,** run `/plugin uninstall tmux-agent-panes@picnicai`, then stop the timer, which keeps running from the plugin's copy: `kill "$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-panes/daemon.pid")"`, or `tmux-agent-panes-daemon stop` with a clone on your `PATH`.
+**To uninstall,** run `/plugin uninstall tmux-agent-panes@picnicai`. The timer keeps running from the plugin's copy. Stop it with `tmux-agent-panes-daemon stop` from your clone, because any copy's daemon stops the timer. The plugin copy's own daemon works too: in releases after 0.3.0, `doctor` names its script on the `timer running` line, and `<that script> stop` stops it. A session that was running before you uninstalled may keep the plugin's hook loaded, and start the timer again when it is cleared or compacts. So restart those sessions, or run `/reload-plugins` in each, before you stop the timer. Or create the opt-out marker, `~/.claude/no-tmux-agent-panes`, which stops every save.
 
 ### Put the command on your PATH
 
 The plugin doesn't put `tmux-agent-panes` on your shell's `PATH`. Claude Code adds the plugin's `bin/` only to the commands Claude itself runs. To run `restore`, `list` and `doctor` from a shell, as after a reboot, clone this repository and put its `bin/` on your `PATH`:
 
 ```bash
-git clone https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
+git clone --branch v0.3.0 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
 export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell profile
 ```
 
-The clone and the plugin can be different versions. Update the clone with `git pull`.
+That checks out the latest release, the one the plugin installs. To update the clone to a later release, run `git -C ~/src/tmux-agent-panes fetch --tags`, then `git -C ~/src/tmux-agent-panes checkout <tag>`, such as `v0.4.0`. A clone of `main` holds changes that no release has yet. The clone and the plugin can be different versions.
 
 ### Save when a Claude Code session starts, without the plugin
 
@@ -83,7 +83,7 @@ The hook runs `save` in the foreground, so a save waiting on another save's lock
 
 ### Save when a Codex session starts
 
-Codex reads hooks from `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), in the same shape. Run the save in the background there, because Codex reads a hook's output until the hook's stdout closes:
+Codex reads hooks from `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), in the same shape. Use the full path to your clone, as above. Run the save in the background there, because Codex reads a hook's output until the hook's stdout closes:
 
 ```json
 {
@@ -103,17 +103,19 @@ Codex reads hooks from `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), in t
 }
 ```
 
+Codex runs a hook only after you trust it. To trust the new hook, open `/hooks` in Codex. Until then Codex skips it, and `doctor` can't tell, because it only reads the hook files.
+
 Codex runs hooks in its shared background server, not in your pane, so a hook sees the environment of the client that started that server. If that client was outside tmux, `$TMUX` is empty and the hook does nothing, and the timer records the session instead.
 
 ### Save when a Grok session starts
 
-Grok Build reads hooks from each `.json` file in `~/.grok/hooks/` (or `$GROK_HOME/hooks/`), in the same shape, and runs them once you trust the folder. It also runs the hooks in Claude Code's `~/.claude/settings.json`, unless you turned that compatibility off in Grok's config. So with the hook from [the section above](#save-when-a-claude-code-session-starts-without-the-plugin) in place, Grok needs nothing more. With the plugin only, or with that compatibility off, put the same hook in `~/.grok/hooks/tmux-agent-panes.json`.
+Grok Build reads hooks from each `.json` file in `~/.grok/hooks/` (or `$GROK_HOME/hooks/`), in the same shape, and runs them once you trust the folder. It also runs the hooks in Claude Code's `~/.claude/settings.json`, unless you turned that compatibility off in Grok's config. So with the hook from [the section above](#save-when-a-claude-code-session-starts-without-the-plugin) in place, Grok needs nothing more. With the plugin only, or with that compatibility off, put the same hook, with the full path to your clone, in `~/.grok/hooks/tmux-agent-panes.json`.
 
 Grok starts a new session inside the same process on `/new`, and runs the hook again then.
 
 ### Save when an Antigravity conversation starts
 
-The Antigravity CLI (`agy`) reads hooks from `~/.gemini/config/hooks.json`, where each hook has a name of its own. It runs a `SessionStart` hook when a conversation starts, which is at the first prompt. It reads the hook's reply from its stdout and waits for the hook, so run the save in the background and print an empty reply:
+The Antigravity CLI (`agy`) reads hooks from `~/.gemini/config/hooks.json`, where each hook has a name of its own. It runs a `SessionStart` hook when a conversation starts, which is at the first prompt. It reads the hook's reply from its stdout and waits for the hook, so run the save in the background and print an empty reply. Use the full path to your clone:
 
 ```json
 {
@@ -131,7 +133,7 @@ The Antigravity CLI (`agy`) reads hooks from `~/.gemini/config/hooks.json`, wher
 
 ### Start the timer
 
-A session-start hook can't see a pane go away, so on its own it would leave a closed pane in the snapshot until another session started. `bin/tmux-agent-panes-daemon` re-saves the whole tmux state every 5 minutes. The Claude Code plugin starts it. Without the plugin, start it yourself:
+A session-start hook can't see a pane go away, so on its own it would leave a closed pane in the snapshot until another session started. [`bin/tmux-agent-panes-daemon`](bin/tmux-agent-panes-daemon) re-saves the whole tmux state every 5 minutes. The Claude Code plugin starts it. Without the plugin, start it yourself:
 
 ```bash
 tmux-agent-panes-daemon start      # also: stop, status, restart
@@ -139,7 +141,14 @@ tmux-agent-panes-daemon start      # also: stop, status, restart
 
 Start it from wherever your machine runs things at login, such as a shell profile. With the plugin installed too, the next session start replaces a timer started from your clone when the clone's version is older than the plugin's. A timer from a clone of the same version or a newer one keeps running. One instance runs at a time, guarded by a pidfile at `~/.local/state/tmux-agent-panes/daemon.pid`, or under `$XDG_STATE_HOME` when that is set, and it logs to `daemon.log` beside it. Set `TMUX_AGENT_PANES_SYNC_INTERVAL` to change the interval, in whole seconds.
 
-**If your tmux server runs on a named socket** (`tmux -L <name>`), set `TMUX_AGENT_PANES_SOCKET` to that name. Without it, a timer the plugin's hook starts watches the default tmux server: the hook doesn't pass the pane's `TMUX` on, because the timer outlives that pane. A timer you start by hand inside a pane, with the variable unset, watches that pane's server. The variable takes a socket name, as `tmux -L` does, not a path. Export it in your shell profile, or wherever else you set the environment you start Claude Code from. The plugin's hook passes its environment on to the timer it starts, except `TMUX` and `TMUX_PANE`, so a timer started by a session's hook inherits the variable from the shell that started Claude Code. A running timer keeps the environment it started with, and the hook leaves alone a timer that runs from the same copy of the plugin. So after you set the variable, run `tmux-agent-panes-daemon restart` once from a shell that has it. Every `tmux-agent-panes` command reads the variable, not only the timer, so set it only when your agent panes all run in that one server: a save from a pane on another server would save the named server instead. `doctor`, run in a tmux pane, warns when the timer watches another server than the one `TMUX_AGENT_PANES_SOCKET` names in your shell, or, with the variable unset, when the timer's server has no panes while the pane's server has some. It prints the full path of the `tmux-agent-panes-daemon` to restart, which the plugin doesn't put on your `PATH`.
+**If your tmux server runs on a named socket** (`tmux -L <name>`), set `TMUX_AGENT_PANES_SOCKET` to that name. The tool saves one tmux server.
+
+- **Without the variable,** a timer the plugin's hook starts watches the default tmux server. The hook doesn't pass the pane's `TMUX` on, because the timer outlives that pane. A timer you start by hand inside a pane watches that pane's server.
+- **The variable takes a socket name,** as `tmux -L` does, not a path. Export it in your shell profile, or wherever else you set the environment you start Claude Code from.
+- **A timer started by a session's hook inherits the variable** from the shell that started Claude Code, because the hook passes its environment on to the timer, except `TMUX` and `TMUX_PANE`.
+- **After you set the variable, run `tmux-agent-panes-daemon restart` once** from a shell that has it. A running timer keeps the environment it started with, and the hook leaves alone a timer that runs from the same copy of the plugin.
+- **Set it only when your agent panes all run in that one server.** Every `tmux-agent-panes` command reads the variable, not only the timer, so a save from a pane on another server would save the named server instead.
+- **`doctor`, run in a tmux pane, warns** when the timer watches another server than the one `TMUX_AGENT_PANES_SOCKET` names in your shell. With the variable unset, it warns when the timer's server has no panes while the pane's server has some. It prints the full path of the `tmux-agent-panes-daemon` to restart, which the plugin doesn't put on your `PATH`.
 
 **The timer has to run in the same container as the tmux server.** It reaches tmux through a socket under `/tmp`. A Kubernetes pod gives each container its own `/tmp` while sharing the home volume and the PID namespace, so a daemon started in a sidecar looks alive to `ps` but can never see the server. `start` replaces a daemon it finds in another container, and `status` and `doctor` report the mismatch.
 
@@ -172,6 +181,20 @@ A path is absolute, or starts with `~/`. `save` then records which config direct
 
 `touch ~/.claude/no-tmux-agent-panes`. The plugin's hook, the hooks above and the timer all check for that file first.
 
+### Settings
+
+Each setting is an environment variable. Set it where the timer starts too, because a running timer keeps the environment it started with.
+
+- `TMUX_AGENT_PANES_SOCKET`: the tmux server to save and restore, by socket name, as [Start the timer](#start-the-timer) describes.
+- `TMUX_AGENT_PANES_SYNC_INTERVAL`: the timer's interval, in whole seconds. The default is 300.
+- `TMUX_AGENT_PANES_NO_TIMER`: when it is set, the plugin's hook saves, and doesn't start or replace the timer.
+- `TMUX_AGENT_PANES_DIR`: where snapshots are kept. The default is `~/.claude/tmux-snapshots`.
+- `TMUX_AGENT_PANES_KEEP_GENERATIONS`: how many generations to keep, a whole number of 1 or more. The default is 30.
+- `TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES`: how long saves are skipped after a restore starts each window, in whole minutes. The default is 2.
+- `TMUX_AGENT_PANES_CLAUDE_CONFIG_DIRS_FILE`: the list of extra Claude config directories, as [Save panes on another Claude config directory](#save-panes-on-another-claude-config-directory) describes.
+
+`TMUX_AGENT_PANES_CLAUDE_SESSIONS_DIR`, `TMUX_AGENT_PANES_CLAUDE_PROJECTS_DIR`, `TMUX_AGENT_PANES_CODEX_SESSIONS_DIR` and `TMUX_AGENT_PANES_PROC_DIR` point the tool at test fixtures, and are for testing only.
+
 ### Upgrading from 0.1.0
 
 Version 0.2.0 renamed everything that still carried the project's earlier name, `tmux-claude-panes`, and it doesn't read the old names:
@@ -188,15 +211,15 @@ Before upgrading, stop a 0.1.0 timer with 0.1.0's own `tmux-agent-panes-daemon s
 
 ## How it works
 
-**One snapshot describes the whole state:** every tmux session that holds agent panes, its windows, and the panes in them. `save` replaces it and `restore` puts it back, so the two are inverses, and a window you closed is absent from the next snapshot. `restore` behaves the same in tmux or out. Outside tmux it attaches afterwards, once every pane has come up. Inside it doesn't, because tmux refuses a nested attach, so you end up with one extra pane, the one you ran it from.
+**One snapshot describes the whole state:** every tmux session that holds agent panes, its windows, and the panes in them. That is the state of one tmux server, the one `TMUX_AGENT_PANES_SOCKET` names, or else the server of the pane the command runs in, or else the default one. With agent panes on two servers, a save of either one replaces the snapshot of the other. On Linux, `doctor` says so when a live session missing from the snapshot runs in another server. `save` replaces it and `restore` puts it back, so the two are inverses, and a window you closed is absent from the next snapshot. `restore` behaves the same in tmux or out. Outside tmux it attaches afterwards, once every pane has come up. Inside it doesn't, because tmux refuses a nested attach, so you end up with one extra pane, the one you ran it from.
 
 Narrow a restore with `--session <name>` for one session, or `--at <timestamp>` for an older generation.
 
 **A window that several sessions show is recorded once.** The sessions of a group, such as one `tmux new-session -t work` makes for a second view of `work`, show the same windows. `save` records each pane once, under the session the group is named after. When that session is gone, it records the pane under the first session by name that shows it. `restore` brings back that one session, and doesn't rebuild the group.
 
-**A session that is already running is never resumed twice.** `restore` compares by session id against every agent session live in a tmux pane and subtracts them first, because two `claude --resume` on one id means two processes writing one transcript. A window whose panes are all live is skipped. One restore runs at a time: a second one started while the first is still running says so and exits non-zero, because the first one's agents may not have registered yet.
+**A session that is already running in a pane of this tmux server is never resumed twice.** `restore` compares by session id against every agent session live in a pane of the server it restores into, and subtracts them first, because two `claude --resume` on one id means two processes writing one transcript. A session running outside tmux, or in another tmux server, isn't seen, so `restore` resumes it again. A window whose panes are all live is skipped. One restore runs at a time: a second one started while the first is still running says so and exits non-zero, because the first one's agents may not have registered yet.
 
-**A partly-live window gets its missing panes in a new window, not beside the survivors.** This rough edge is deliberate. Two situations look the same: a pane whose agent failed to launch, which you'd want back beside the others, and a pane you closed in the last few minutes before the snapshot caught up, which you don't want back at all. Nothing tells them apart, so a new window is the option that stays visible and is easy to undo either way.
+**A partly-live window gets its missing panes in a new window, not beside the survivors.** This rough edge is deliberate. Two situations look the same: a pane whose agent failed to launch, which you'd want back beside the others, and a pane you closed in the last few minutes before the snapshot caught up, which you don't want back. Nothing tells them apart, so a new window is the option that stays visible and is easy to undo either way.
 
 **How a pane is matched to a session.** `save` walks each pane's process tree, breadth first, to the shallowest process with an agent's name, such as `claude`, `codex`, `grok` or `agy`, so a Claude pane that runs `codex exec` underneath still counts as Claude. A wrapper script named `claude` that runs the CLI as its child, rather than with `exec`, is that shallowest process on Linux, and it has no registry entry of its own. So when the shallowest `claude` has no registry entry, `save` uses the one `claude` below it that has one. When more than one below it has an entry, `save` uses the wrapper's command line.
 
@@ -217,11 +240,11 @@ Narrow a restore with `--session <name>` for one session, or `--at <timestamp>` 
 
 One case the rule doesn't reach: a session cleared after it moved starts a fresh transcript whose first entry already names the worktree, so that pane is restored in the worktree.
 
-**Generations.** Every content change except a pane's status also writes a timestamped copy beside the snapshot. They are the undo for a `save` you didn't want: `list --all` prints each one, and `restore --at <timestamp>` rebuilds from one. The newest 30 are kept. The cap is a count rather than an age on purpose, because an age cutoff deletes old generations exactly when you have few, after time away from the machine.
+**Generations.** Every content change except a pane's status also writes a timestamped copy beside the snapshot. They are the undo for a `save` you didn't want: `list --all` prints each one, and `restore --at <timestamp>` rebuilds from one. The newest 30 are kept, or as many as `TMUX_AGENT_PANES_KEEP_GENERATIONS` says. The cap is a count rather than an age on purpose, because an age cutoff deletes old generations when you have few, after time away from the machine.
 
-**Each snapshot records its format version.** A copy of `tmux-agent-panes` that finds a snapshot in a newer format than it reads won't `restore` or `list` it, and says to update. Its `save` still writes, and the generations keep what the newer copy saved. A snapshot that holds a pane on a listed config directory is written in format 2, because a copy that reads only format 1 would bring that pane back on the default config directory. A snapshot that holds a pane of a later agent, such as Grok or Antigravity, is written in format 3, because a copy that reads only format 1 or 2 can start that pane as Claude. A snapshot with neither is still written in format 1. From this version on, `restore` skips a pane saved as an agent it doesn't know, with a line that says so. Earlier copies start such a pane as Claude.
+**Each snapshot records its format version.** A copy of `tmux-agent-panes` that finds a snapshot in a newer format than it reads won't `restore` or `list` it, and says to update. Its `save` still writes, and the generations keep what the newer copy saved. A snapshot that holds a pane on a listed config directory is written in format 2, because a copy that reads only format 1 would bring that pane back on the default config directory. A snapshot that holds a pane of a later agent, such as Grok or Antigravity, is written in format 3, because a copy that reads only format 1 or 2 can start that pane as Claude. A snapshot with neither is still written in format 1. Since 0.3.0, `restore` skips a pane saved as an agent it doesn't know, with a line that says so. Earlier copies start such a pane as Claude.
 
-**A save just after a restart leaves the snapshot alone.** A save is skipped when every agent pane holds a fresh, empty session, or a session it can't identify yet, and a save that finds no agent panes at all is ignored. Those are what a reboot looks like before you have restored: a shell plugin or terminal profile starts tmux, and maybe an empty `claude`, and recording that would replace the snapshot you were about to restore from. The trade-off is that the snapshot never shrinks to empty. To clear it on purpose, delete `~/.claude/tmux-snapshots/state.json`. The generations beside it stay.
+**A save just after a restart leaves the snapshot alone.** A save is skipped when every agent pane holds a fresh, empty session, or a session it can't identify yet, and a save that finds no agent panes is ignored. Those are what a reboot looks like before you have restored: a shell plugin or terminal profile starts tmux, and maybe an empty `claude`, and recording that would replace the snapshot you were about to restore from. The trade-off is that the snapshot never shrinks to empty. To clear it on purpose, delete `~/.claude/tmux-snapshots/state.json`. The generations beside it stay.
 
 **`--continue-busy` prompts the sessions that were mid-task.** `save` records each Claude pane's status: `busy`, `idle`, `waiting` or `shell`. `restore --continue-busy` resumes a pane saved as `busy` with a first message that says the machine restarted, and asks the session to check files, git, and anything outside the machine before it redoes a step. It's off by default, because a restart can land in the middle of a tool call, and a session can still repeat a step with effects outside the machine. A save whose only change is a status writes no generation, so `--continue-busy` can't be combined with `--at`.
 
@@ -249,7 +272,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 
 ```json
 {"schema": 1, "version": "0.3.0", "ok": false,
- "problems": [{"code": "leftover_locks", "message": "1 leftover lock dir(s), older than 60s — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
+ "problems": [{"code": "leftover_locks", "message": "leftover lock directories older than 60s: 1 — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
  "warnings": [{"code": "no_save_hook", "message": "no SessionStart hook found — a save then depends on the timer, or on you running `save` yourself"}],
  "opted_out": false,
  "tmux": {"server_running": true},
@@ -267,9 +290,9 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 - **`tmux.server_running`** is whether doctor reaches a tmux server: the one `TMUX_AGENT_PANES_SOCKET` names, else the one `TMUX` names, else the default one.
 - **`timer`:**
   - `running` is whether the timer in the pidfile is running, wherever it runs. `pid` and `script` are its process id and the script it runs, and `socket` is the path of the tmux socket it recorded watching. Each is null when it doesn't apply.
-  - `count` is how many timers are running in this PID namespace, from any copy of the tool and for any user. More than 1 usually means a timer that another copy started is still running beside this one.
+  - `count` is how many timers are running in this PID namespace, from any copy of the tool and for any user, or null when doctor couldn't list processes. More than 1 usually means a timer that another copy started is still running beside this one. Plain `doctor` says so too.
   - `reachable` is false when the timer can't reach the tmux server it should: it runs in another container, or it watches another server than doctor's. It is true when doctor checked and the timer reaches it, and null when the timer isn't running or doctor couldn't check. doctor compares the two servers only when it runs inside a tmux pane. With `TMUX_AGENT_PANES_SOCKET` unset, a timer that watches another server that has panes is not a problem, because that server may be the one you mean, so `ok` can be true while `reachable` is false.
-- **`hooks.claude`** lists Claude Code's save triggers: `"plugin"`, `"settings"` for a hook in a settings file, or both, which saves twice. **`hooks.codex`**, **`hooks.grok`** and **`hooks.antigravity`** are whether a save trigger runs for that CLI's sessions, and are false on a machine without the CLI. For Grok that is its own trigger or, failing that, the hook in Claude Code's settings, which `grok_hook_via_claude` reports.
+- **`hooks.claude`** lists Claude Code's save triggers: `"plugin"`, `"settings"` for a `SessionStart` hook in a settings file, or both, which saves twice. It is empty when `disableAllHooks` turns hooks off. **`hooks.codex`**, **`hooks.grok`** and **`hooks.antigravity`** are whether a save trigger runs for that CLI's sessions, and are false on a machine without the CLI. For Grok that is its own trigger or, failing that, the hook in Claude Code's settings, which `grok_hook_via_claude` reports. For Codex it is whether the trigger is in Codex's files, because `doctor` can't see whether you trusted it.
 - **`snapshot`** is null when the snapshot check itself failed. Otherwise `exists` is whether `state.json` exists. `format` is its format version, and `age_seconds` is the time since it was saved. Both are null when it doesn't exist, and `format` is null when it can't be read. `generations`, `sessions`, `windows` and `panes` are counts.
 - **`live_sessions`** is null when no tmux server is running, or when the snapshot check failed. `total` is the agent sessions identified in tmux panes, and `missing_from_snapshot` is how many of them no snapshot holds, or null before the snapshot directory exists.
 - **`locks.leftover`** is the number of lock directories that a save left behind, or null when doctor couldn't list them. A lock counts only once it is older than 60 seconds, the age at which the next save reclaims it, because a younger one belongs to a save in progress.
@@ -293,9 +316,6 @@ The problem codes:
 | `config_dir_missing` | a listed config directory doesn't exist |
 | `config_dir_settings_unreadable` | a listed config directory's `settings.json` isn't valid JSON |
 | `config_dirs_share_sessions` | on macOS, two config directories share one sessions folder, so save skips their panes |
-| `codex_hook_missing` | Codex is installed without the save hook |
-| `grok_hook_missing` | Grok is installed with no save trigger, of its own or in Claude Code's settings |
-| `antigravity_hook_missing` | Antigravity is installed without the save hook |
 | `timer_other_container` | the timer runs in another container, where it can't reach tmux |
 | `timer_script_deleted` | the timer runs from a script that no longer exists |
 | `timer_other_server` | the timer watches another tmux server |
@@ -322,9 +342,14 @@ The warning codes:
 | `plugin_disabled` | the plugin is installed but disabled in settings |
 | `plugin_other_project` | the plugin is installed only for another project |
 | `no_save_hook` | no Claude Code save trigger is installed |
+| `hooks_disabled` | `disableAllHooks` in a Claude Code settings file turns off the save hook in settings files and the plugin's |
+| `save_hook_matcher_narrow` | a Claude Code save hook's matcher leaves out `clear` or `compact`, so no save runs on those session starts |
 | `config_dirs_line_unneeded` | a line of the config directories list names the default directory or repeats another, so it is ignored |
 | `config_dir_no_save_hook` | a listed config directory has no save hook or plugin, so its panes are saved only by the timer |
 | `config_dirs_share_sessions_told_apart` | on Linux, two config directories share one sessions folder, and a pane's environment tells which one it runs under |
+| `codex_hook_missing` | Codex is installed without the save hook |
+| `grok_hook_missing` | Grok is installed with no save trigger, of its own or in Claude Code's settings |
+| `antigravity_hook_missing` | Antigravity is installed without the save hook |
 | `grok_hook_via_claude` | Grok has no save trigger of its own, and runs the one in Claude Code's settings unless its Claude compatibility is off |
 | `timer_not_running` | the timer isn't running |
 | `opted_out` | the opt-out marker exists |
@@ -332,11 +357,12 @@ The warning codes:
 | `snapshot_missing` | the snapshot directory has no snapshot |
 | `legacy_snapshots` | per-window snapshots from an old version are left over |
 | `sessions_outside_tmux` | live Claude sessions run outside tmux, where nothing saves them |
+| `sessions_not_in_snapshot_opted_out` | a live session in a tmux pane is in no snapshot while the opt-out marker exists, which turns saving off on purpose |
 | `lock_scan_failed` | doctor couldn't list the snapshot directory's lock directories, so whether a save left one behind is unknown |
 
 ## Testing
 
-The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, and `timeout` or `gtimeout`, which macOS gets from Homebrew's coreutils. Four tests also need `script`, and skip themselves without it.
+The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, `git`, and `timeout` or `gtimeout`, which macOS gets from Homebrew's coreutils. Four tests also need `script`, and skip themselves without it.
 
 ```bash
 bats test/                 # the whole suite
@@ -345,13 +371,13 @@ test/run-in-docker         # the same, inside an Ubuntu 24.04 container
 UBUNTU_VERSION=26.04 test/run-in-docker   # inside Ubuntu 26.04
 ```
 
-The suite runs in GitHub Actions on Linux and macOS, and on macOS twice: under Homebrew's bash 5, and under the system bash 3.2. Ubuntu 26.04 is worth a run of its own when a change touches a lock or a stand-in, because its coreutils are the Rust rewrite: its `mkdir` can report success to two copies racing to create one directory, and a copy of `sleep` or `tail` under another name doesn't run.
+The suite runs in GitHub Actions on Linux and macOS, and on macOS twice: under Homebrew's bash 5, and under the system bash 3.2. The Linux run uses GitHub's `ubuntu-latest` image, which moves to each new Ubuntu release. [`test/run-in-docker`](test/run-in-docker) runs the release you name, Ubuntu 24.04 by default. Run it on both 24.04 and 26.04 when a change touches a lock or a stand-in, because 26.04's coreutils are the Rust rewrite: its `mkdir` can report success to two copies racing to create one directory, and a copy of `sleep` or `tail` under another name doesn't run.
 
-**Each test isolates itself, so the suite is safe to run on your own machine.** Before anything runs, a test unsets `TMUX`, points `HOME` and `TMUX_TMPDIR` at fresh directories, gives the tool its own tmux socket name, and unsets `BASH_ENV`, which could otherwise load a `claude` shell function into a pane. It unsets git's own variables, such as `GIT_DIR`, which git sets for a hook it runs, so that a test's `git init` can't change your repository when a git hook runs the suite. It also moves to a fresh directory, because `doctor` reads the Claude Code settings of the directory it runs in. It cuts `PATH` down to the stand-ins, links to the commands the suite runs that can live outside the system directories, such as `tmux` and `python3`, and the system directories. It links each command rather than adding its directory, so another copy of the tool on your `PATH` isn't seen, even one beside `tmux` in Homebrew's `bin`, unless it's in a system directory. It then refuses to continue unless a bare `tmux` command reaches no server, and unless `claude` and `codex` resolve to the test stand-ins. Every file the tool keeps is under `HOME`, so the snapshots, registry, transcripts, rollouts and timer a test uses are its own. The suite also records the sessions on the tmux server that a bare `tmux` command reaches from where you start it, which is the one `TMUX` names inside tmux and the default server outside it, and fails if they differ at the end. It doesn't check servers on other sockets.
+**Each test isolates itself, so the suite is safe to run on your own machine.** Before anything runs, a test unsets `TMUX`, points `HOME` and `TMUX_TMPDIR` at fresh directories, gives the tool its own tmux socket name, and unsets `BASH_ENV`, which could otherwise load a `claude` shell function into a pane. It unsets git's own variables, such as `GIT_DIR`, which git sets for a hook it runs, so that a test's `git init` can't change your repository when a git hook runs the suite. It also moves to a fresh directory, because `doctor` reads the Claude Code settings of the directory it runs in. It cuts `PATH` down to the stand-ins, links to the commands the suite runs that can live outside the system directories, such as `tmux` and `python3`, and the system directories. It links each command rather than adding its directory, so another copy of the tool on your `PATH` isn't seen, even one beside `tmux` in Homebrew's `bin`, unless it's in a system directory. It then refuses to continue unless a bare `tmux` command reaches no server, and unless `claude`, `codex`, `grok` and `agy` resolve to the test stand-ins. Every file the tool keeps is under `HOME`, so the snapshots, registry, transcripts, rollouts and timer a test uses are its own. The suite also records the sessions on the tmux server that a bare `tmux` command reaches from where you start it, which is the one `TMUX` names inside tmux and the default server outside it, and fails if they differ at the end. It doesn't check servers on other sockets.
 
-**No test runs the real Claude Code, Codex, Grok or Antigravity CLI.** `test/stubs/claude`, `test/stubs/codex`, `test/stubs/grok` and `test/stubs/agy` stand in for them. The `claude` stub registers itself in `~/.claude/sessions/<pid>.json`, or under `CLAUDE_CONFIG_DIR` when that is set, and then becomes a process named `claude`, as a resumed session does. The `codex` stub holds its session's rollout file open, or, as a client, nothing, with a test helper standing in for the server. The `grok` stub adds itself to `~/.grok/active_sessions.json` and keeps its session's files under `~/.grok/sessions/`. The `agy` stub holds its conversation's lock file open. Each stub logs what it was asked to run, which is how the tests see what `restore` typed.
+**No test runs the real Claude Code, Codex, Grok or Antigravity CLI.** [`test/stubs/claude`](test/stubs/claude), [`test/stubs/codex`](test/stubs/codex), [`test/stubs/grok`](test/stubs/grok) and [`test/stubs/agy`](test/stubs/agy) stand in for them. The `claude` stub registers itself in `~/.claude/sessions/<pid>.json`, or under `CLAUDE_CONFIG_DIR` when that is set, and then becomes a process named `claude`, as a resumed session does. The `codex` stub holds its session's rollout file open, or, as a client, nothing, with a test helper standing in for the server. The `grok` stub adds itself to `~/.grok/active_sessions.json` and keeps its session's files under `~/.grok/sessions/`. The `agy` stub holds its conversation's lock file open. Each stub logs what it was asked to run, which is how the tests see what `restore` typed.
 
-**What the suite doesn't cover** is the real CLIs' behavior. The stubs encode what each CLI does today, so a release that changes any of the following can break the tool while every test still passes:
+**What the suite doesn't cover** is the real CLIs' behavior. The stubs encode what each CLI does, as far as it is known, so a release that changes any of the following can break the tool while every test still passes:
 
 - the fields in Claude Code's session registry, and when it writes them
 - where transcripts and rollouts are written, and what their first lines contain
@@ -369,11 +395,13 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS twice: under H
 - that a config directory keeps its user settings in `<directory>/settings.json` and its plugin install record in `<directory>/plugins/installed_plugins.json`, which is where `doctor` looks for a listed directory's hook and plugin
 - for the plugin, Claude Code's install record in `~/.claude/plugins/installed_plugins.json`, how `enabledPlugins` in user, project and local settings combine, that an update moves the plugin to a new directory and deletes the old one later, that a marketplace's `url` source with a `ref` installs the plugin from that tag, that Claude Code runs the plugin's hook with `CLAUDE_PLUGIN_ROOT` and the pane's `TMUX` set, and that the processes the hook leaves in the background keep running after it exits
 
+The Grok and Antigravity stubs mark some of what they do as a guess, because no run of the real CLI showed it, in a section of each that starts "Some of this is a guess". The guesses are how each CLI fails to resume a session whose files are gone, when Grok adds its registry entry, what Grok records as a process's start time on macOS, and how `agy` opens its lock file.
+
 `doctor` reporting that a live session appears in no snapshot, that a live Codex, Grok or Antigravity pane or a pane attached to a background session has no session id, or that a Claude pane's config directory can't be told, is the usual sign that one of these changed.
 
-**After you upgrade Claude Code or Codex, run `test/manual-check`.** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check. The check sets `TMUX_AGENT_PANES_NO_TIMER` in its server, so the Claude Code plugin's hook, if you installed it, saves to the check's snapshots and leaves your timer alone. The check starts no other agent.
+**After you upgrade Claude Code or Codex, run [`test/manual-check`](test/manual-check).** It starts a real `claude` session, and a real `codex` session if Codex is installed, in a tmux server of its own, and gives each a one-line prompt. It then saves, kills that server, restores into a new one, and checks that each restored pane shows its conversation again. Your own tmux server and snapshots aren't touched, with one exception: if you installed the Codex hook and Codex's shared server started inside tmux, the hook runs in that server, so it saves your own tmux server to your own snapshots, as it does for any Codex session. The sessions are real, though: they use your logins, each costs one short exchange with the model, and they appear in `claude --resume` and `codex resume` afterwards. If a CLI asks something before it starts, such as whether to trust the folder, the script attaches you to the session to answer it. The timer isn't part of the check. The check sets `TMUX_AGENT_PANES_NO_TIMER` in its server, so the Claude Code plugin's hook, if you installed it, saves to the check's snapshots and leaves your timer alone. The check starts no other agent, so no scripted check runs Grok or Antigravity.
 
-Twelve tests are Linux-only: eleven because what they check reads `/proc`, and one because macOS's `ps` joins a command line's arguments with spaces.
+Fourteen tests are Linux-only: twelve because what they check reads `/proc`, one because macOS's `ps` joins a command line's arguments with spaces, and one because macOS names a script's process after its interpreter. One test runs only on macOS.
 
 ## Maintenance
 

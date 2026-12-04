@@ -62,7 +62,7 @@ copy_plugin() {
   fi
 }
 
-@test "the manifests parse, and plugin.json and the marketplace's release tag have the script's version" {
+@test "the manifests parse, and plugin.json, the marketplace's release tag and the README's clone have the script's version" {
   for f in .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json; do
     python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$REPO/$f"
   done
@@ -79,6 +79,8 @@ s = m["plugins"][0]["source"]
 print(m["name"], [p["name"] for p in m["plugins"]], s["source"], s["url"])
 print(s["ref"])' "$REPO/.claude-plugin/marketplace.json"
   [ "${lines[0]}" = "picnicai ['tmux-agent-panes'] url https://github.com/picnichealth/tmux-agent-panes.git" ]
+  # The README's clone follows the marketplace's tag.
+  grep -qF -- "git clone --branch ${lines[1]} https://" "$REPO/README.md"
   case "$script" in
     *-*) [[ "${lines[1]}" == v[0-9]* ]] && [[ "${lines[1]}" != *-* ]] ;;
     *) [ "${lines[1]}" = "v$script" ] ;;
@@ -106,7 +108,7 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   run_hook env -u TMUX CLAUDE_PLUGIN_ROOT="$REPO"
   [ "$HOOK_STATUS" -eq 0 ]
   [ -z "$HOOK_OUT" ]
-  sleep 2
+  wait_until 20 no_hook_children
   [ ! -e "$(snapshot)" ]
   [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
 }
@@ -118,7 +120,7 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   run_hook env CLAUDE_PLUGIN_ROOT="$REPO"
   [ "$HOOK_STATUS" -eq 0 ]
   [ -z "$HOOK_OUT" ]
-  sleep 2
+  wait_until 20 no_hook_children
   [ ! -e "$(snapshot)" ]
   [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
 }
@@ -153,7 +155,6 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_AGENT_PANES_NO_TIMER=1
   [ "$HOOK_STATUS" -eq 0 ]
   wait_until 20 no_hook_children
-  sleep 2
   [ "$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")" = "$before" ]
   timer_runs_from "$old"
 }
@@ -298,7 +299,7 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   run env TMUX="$TEST_TMUX" CLAUDE_PLUGIN_ROOT="$REPO" "$HOOK" --help
   [ "$status" -eq 0 ]
   assert_contains "$output" "SessionStart hook"
-  sleep 2
+  wait_until 20 no_hook_children
   [ ! -e "$(snapshot)" ]
 }
 

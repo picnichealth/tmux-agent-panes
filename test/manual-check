@@ -230,7 +230,7 @@ if [ "$panes_after" != "$panes_before" ]; then
 fi
 tx list-panes -t "$session" -F '  #{pane_id}  #{pane_current_command}' 2>/dev/null || true
 
-# After a restore, save skips and leaves the snapshot as it is for up to three
+# After a restore, save skips and leaves the snapshot as it is for up to two
 # minutes, and that snapshot still holds the first save's ids. Without it, only a
 # new save can pass, so this waits out those minutes.
 echo "Saving the restored panes, which have to keep their sessions"

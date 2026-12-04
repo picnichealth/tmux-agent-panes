@@ -180,6 +180,43 @@ PY
   for ((i = 5; i < 35; i++)); do [ -e "$(SNAPSHOT_DIR)/${written[$i]}" ]; done
 }
 
+@test "save refuses a generation count that isn't a whole number of 1 or more" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window gen "$a"
+  tap save >/dev/null
+  tx select-pane -t work:gen -T renamed
+  for keep in 0 -1 ten; do
+    TMUX_AGENT_PANES_KEEP_GENERATIONS="$keep" run tap save
+    [ "$status" -ne 0 ]
+    assert_contains "$output" "TMUX_AGENT_PANES_KEEP_GENERATIONS must be a whole number of 1 or more"
+    [ "$(generation_count)" -eq 1 ]
+  done
+}
+
+@test "a generation count with a leading zero is read as a decimal number" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window gen "$a"
+  for i in $(seq 1 10); do
+    tx select-pane -t work:gen -T "title-$i"
+    TMUX_AGENT_PANES_KEEP_GENERATIONS=08 run tap save
+    [ "$status" -eq 0 ]
+  done
+  [ "$(generation_count)" -eq 8 ]
+}
+
+@test "save takes no arguments, and list takes only --all" {
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window args "$a"
+  run tap save --session other
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "save takes no arguments"
+  [ ! -e "$(snapshot)" ]
+  tap save >/dev/null
+  run tap list --all extra
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "list takes only --all"
+}
+
 @test "the snapshot, its generations and the timer's log are readable only by their owner" {
   a="$(new_uuid)"; write_transcript "$a" "$HOME"
   claude_window private "$a"
@@ -232,13 +269,14 @@ PY
 }
 
 @test "list shows control characters in names and directories as escapes" {
-  write_snapshot_with_escapes
+  write_snapshot_with_escapes "" every
   run tap list
   [ "$status" -eq 0 ]
   refute_contains "$output" $'\033'
   assert_contains "$output" 'se\x1b]0;set-by-a-name\x07'
-  assert_contains "$output" 'wi\x1b]0;set-by-a-name\x07'
-  assert_contains "$output" 'na\x1b]0;set-by-a-name\x07'
+  assert_contains "$output" ':1\x1b]0;set-by-a-name\x07  wi\x1b]0;set-by-a-name\x07'
+  assert_contains "$output" '\x1b]0;set-  na\x1b]0;set-by-a-name\x07'
+  assert_contains "$output" '[to\x1b]0;set-by-a-name\x07]'
   assert_contains "$output" 'di\x1b]0;set-by-a-name\x07'
 }
 

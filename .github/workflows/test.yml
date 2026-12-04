@@ -21,9 +21,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    # macOS runs the suite twice, and a slow runner needs about 20 minutes for
-    # the two runs.
-    timeout-minutes: 30
+    # macOS runs the suite twice, once under each bash, and every test adds to
+    # both runs, so the limit leaves room for a slow runner.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
