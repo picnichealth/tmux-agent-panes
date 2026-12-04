@@ -554,6 +554,27 @@ EOF
   refute_contains "$(tx list-sessions -F '#{session_name}' 2>/dev/null || true)" 'a\\\\b'
 }
 
+# tmux before 3.2 stores a name as given, so a saved name with its escapes
+# undone can be the name of another session.
+@test "on a tmux that stores names as given, restore gives the saved name when its unescaped form is taken" {
+  tx new-session -d -s 'probe\q'
+  [ "$(tx list-sessions -F '#{session_name}' | grep '^probe')" = 'probe\q' ] ||
+    skip "this tmux escapes a session's name"
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  tx new-session -d -s 'a\\b' -c "$HOME" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  tap save >/dev/null
+  tx kill-session -t '=a\\b'
+  # The name the saved one has with its escapes undone, held by a session
+  # with no agent.
+  tx new-session -d -s 'a\b'
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(tx list-sessions -F '#{session_name}' | grep '^a' | sort)" = "$(printf '%s\n' 'a\\b' 'a\b' | sort)" ]
+  wait_until 10 claude_running "$A"
+}
+
 @test "the attach command restore prints quotes the session's name" {
   A="$(new_uuid)"; write_transcript "$A" "$HOME"
   tx new-session -d -s 'my $(work)' -c "$HOME" "claude --resume $A"
