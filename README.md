@@ -39,7 +39,7 @@ The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the
 
 **Don't also install the hook below in your settings.** Each would save on every session start. `doctor` warns when both are installed.
 
-**To uninstall,** run `/plugin uninstall tmux-agent-panes@picnicai`. The timer keeps running from the plugin's copy. Stop it with `tmux-agent-panes-daemon stop` from your clone, because any copy's daemon stops the timer. The plugin copy's own daemon works too: in releases after 0.3.0, `doctor` names its script on the `timer running` line, and `<that script> stop` stops it. A session that was running before you uninstalled may keep the plugin's hook loaded, and start the timer again when it is cleared or compacts. So restart those sessions, or run `/reload-plugins` in each, before you stop the timer. Or create the opt-out marker, `~/.claude/no-tmux-agent-panes`, which stops every save.
+**To uninstall,** run `/plugin uninstall tmux-agent-panes@picnicai`. The timer keeps running from the plugin's copy. Stop it with `tmux-agent-panes-daemon stop` from a clone of this repository, which [Put the command on your PATH](#put-the-command-on-your-path) sets up, because any copy's daemon stops the timer. The plugin copy's own daemon works too: in releases after 0.3.0, `doctor` names its script on the `timer running` line, and `<that script> stop` stops it. A session that was running before you uninstalled may keep the plugin's hook loaded, and start the timer again when it is cleared or compacts. So restart those sessions, or run `/reload-plugins` in each, before you stop the timer. Or create the opt-out marker, `~/.claude/no-tmux-agent-panes`, which stops every save.
 
 ### Put the command on your PATH
 
