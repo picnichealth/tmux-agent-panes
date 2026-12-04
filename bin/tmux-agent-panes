@@ -3427,15 +3427,18 @@ claude_hook_sources() {
   "$PY_BIN" -I - "$@" <<'PY'
 import json, os, re, sys
 
-def strings(v):
-    if isinstance(v, str):
-        yield v
-    elif isinstance(v, dict):
-        for x in v.values():
-            yield from strings(x)
-    elif isinstance(v, list):
-        for x in v:
-            yield from strings(x)
+# What a SessionStart group runs: the command of each of its command hooks,
+# and the args of one in exec form, which Claude Code's hooks page describes.
+# A matcher, a status message or a prompt that names this tool runs nothing.
+def commands(group):
+    hooks = group.get("hooks")
+    for h in hooks if isinstance(hooks, list) else []:
+        if not isinstance(h, dict) or h.get("type") != "command":
+            continue
+        if isinstance(h.get("command"), str):
+            yield h["command"]
+        if isinstance(h.get("args"), list):
+            yield from (a for a in h["args"] if isinstance(a, str))
 
 def ours(key):
     return isinstance(key, str) and key.split("@", 1)[0] == "tmux-agent-panes"
@@ -3487,7 +3490,7 @@ for f in files:
     hooks = d.get("hooks")
     groups = hooks.get("SessionStart") if isinstance(hooks, dict) else None
     ours_groups = [g for g in groups if isinstance(g, dict)
-                   and any("tmux-agent-panes" in s for s in strings(g.get("hooks")))] if isinstance(groups, list) else []
+                   and any("tmux-agent-panes" in s for s in commands(g))] if isinstance(groups, list) else []
     if first and ours_groups:
         print(f"hook\t{f}")
         saving.append((f, ours_groups))
@@ -3577,25 +3580,26 @@ claude_save_triggers() {
 #   scripts      the files under directory $2 that a SessionStart command in
 #                files $3… names, Codex's hooks/ directory. A script there
 #                names this tool, and the hook names the script.
-# A mention of the tool anywhere else in a file, such as in a comment, a Stop
-# hook or a project path, isn't a trigger.
+# Only the command of a SessionStart hook counts. A mention of the tool
+# anywhere else in a file, such as in a status message, a comment, a Stop hook
+# or a project path, isn't a trigger.
 save_trigger_in() {
   "$PY_BIN" -I - "$@" <<'PY'
 import json, os, re, sys
 how, files = sys.argv[1], sys.argv[2:]
 
-def strings(v):
-    if isinstance(v, str):
-        yield v
-    elif isinstance(v, dict):
-        for x in v.values():
-            yield from strings(x)
-    elif isinstance(v, list):
-        for x in v:
-            yield from strings(x)
+def handlers(entries):
+    """The hooks in a list of SessionStart entries. In Claude Code's shape,
+    which Codex and Grok read, they are in each entry's hooks list. In
+    Antigravity's, the entries are the hooks."""
+    for e in entries if isinstance(entries, list) else []:
+        if isinstance(e, dict) and isinstance(e.get("hooks"), list):
+            yield from (h for h in e["hooks"] if isinstance(h, dict))
+        elif isinstance(e, dict):
+            yield e
 
 def json_entries(path):
-    """What file path holds under SessionStart, as a list of strings."""
+    """The commands of file path's SessionStart hooks."""
     try:
         d = json.load(open(path))
     except Exception:
@@ -3603,26 +3607,46 @@ def json_entries(path):
     if not isinstance(d, dict):
         return []
     if how == "agy-json":
-        return [s for v in d.values() if isinstance(v, dict) for s in strings(v.get("SessionStart"))]
-    hooks = d.get("hooks")
-    return list(strings(hooks.get("SessionStart"))) if isinstance(hooks, dict) else []
+        lists = [v.get("SessionStart") for v in d.values() if isinstance(v, dict)]
+    else:
+        hooks = d.get("hooks")
+        lists = [hooks.get("SessionStart")] if isinstance(hooks, dict) else []
+    return [h["command"] for l in lists for h in handlers(l) if isinstance(h.get("command"), str)]
 
 def toml_entries(path):
-    """The lines of file path inside a [hooks.SessionStart…] table."""
-    found, table = [], ""
+    """The command values in file path's [hooks.SessionStart…] tables. A
+    value is a TOML string: "…" or '…', or one of those tripled, which can
+    span lines. What follows it on the line, such as a comment, isn't part
+    of it."""
+    found, table, i = [], "", 0
     try:
         lines = open(path, errors="replace").read().split("\n")
     except OSError:
         return []
-    for line in (l.strip() for l in lines):
-        if not line or line.startswith("#"):
-            continue
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
         header = re.fullmatch(r"\[\[?([^\]]*)\]\]?(\s*#.*)?", line)
         if header:
             table = re.sub(r"[\s\"']", "", header.group(1))
             continue
-        if table == "hooks.SessionStart" or table.startswith("hooks.SessionStart."):
-            found.append(line)
+        if table != "hooks.SessionStart" and not table.startswith("hooks.SessionStart."):
+            continue
+        key = re.match(r"""(?:command|"command"|'command')\s*=\s*""", line)
+        if not key:
+            continue
+        value = line[key.end():]
+        quote = value[:3] if value[:3] in ('"""', "'''") else ""
+        if quote:
+            body = value[3:]
+            while quote not in body and i < len(lines):
+                body += "\n" + lines[i]
+                i += 1
+            found.append(body.split(quote, 1)[0])
+            continue
+        string = re.match(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'', value)
+        if string:
+            found.append(string.group(1) if string.group(1) is not None else string.group(2))
     return found
 
 def entries(path):

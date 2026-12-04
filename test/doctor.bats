@@ -61,6 +61,56 @@ PY
   assert_contains "$output" "Codex save trigger found in ~/.codex/config.toml"
 }
 
+@test "doctor counts only a Claude Code SessionStart hook's command as a save trigger" {
+  # The tool's name in a status message, or in a prompt hook, runs nothing.
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+json.dump({"hooks": {"SessionStart": [{"hooks": [
+    {"type": "command", "command": "true", "statusMessage": tool + " save"},
+    {"type": "prompt", "prompt": "run " + tool + " save"}]}]}}, open(path, "w"))
+PY
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_warning no_save_hook
+
+  # A hook in exec form runs its command with its args, and either can name
+  # the tool.
+  local hook
+  for hook in "\"command\": \"$TOOL\", \"args\": [\"save\"]" \
+      "\"command\": \"bash\", \"args\": [\"-c\", \"$TOOL save\"]"; do
+    printf '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", %s}]}]}}\n' "$hook" \
+      > "$HOME/.claude/settings.json"
+    doctor_json
+    [ "$(jget hooks.claude)" = '["settings"]' ]
+  done
+}
+
+@test "doctor counts only a Codex SessionStart hook's command as a save trigger" {
+  mkdir -p "$HOME/.codex/hooks"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"true","statusMessage":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.codex/hooks.json"
+  printf '[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = "true"  # %s save\nstatusMessage = "%s save"\n' \
+    "$TOOL" "$TOOL" > "$HOME/.codex/config.toml"
+  # A script under hooks/ counts only when a hook's command names it.
+  printf '#!/bin/sh\n%s save\n' "$TOOL" > "$HOME/.codex/hooks/save-panes.sh"
+  printf '[[hooks.SessionStart.hooks]]\ncommand = "true"\nstatusMessage = "save-panes.sh"\n' \
+    >> "$HOME/.codex/config.toml"
+  run tap doctor
+  assert_contains "$output" "Codex SessionStart save trigger not installed"
+
+  # Codex's own example writes the command as a '...' string, with double
+  # quotes inside it. A command can also be a tripled string over lines.
+  printf "[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ncommand = '\"%s\" save'  # saves\n" \
+    "$TOOL" > "$HOME/.codex/config.toml"
+  run tap doctor
+  assert_contains "$output" "Codex save trigger found in ~/.codex/config.toml"
+  printf '[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ncommand = """\n%s save\n"""\n' \
+    "$TOOL" > "$HOME/.codex/config.toml"
+  run tap doctor
+  assert_contains "$output" "Codex save trigger found in ~/.codex/config.toml"
+}
+
 @test "doctor reports hooks that disableAllHooks turns off, as the last settings file leaves it" {
   install_plugin_records
   python3 - "$HOME/.claude/settings.json" <<'PY'

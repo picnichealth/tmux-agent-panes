@@ -413,6 +413,17 @@ PY
   assert_contains "$output" "--    Grok SessionStart save trigger not installed"
 }
 
+@test "doctor counts only a Grok SessionStart hook's command as a save trigger" {
+  mkdir -p "$HOME/.grok/hooks" "$(SNAPSHOT_DIR)"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"true","statusMessage":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.grok/hooks/other.json"
+  printf '[[hooks.SessionStart]]\ncommand = "true"  # %s save\n' "$TOOL" > "$HOME/.grok/config.toml"
+
+  run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "--    Grok SessionStart save trigger not installed"
+}
+
 @test "doctor finds a Grok save trigger in Grok's config file" {
   # doctor reads the hooks under [[hooks.SessionStart]], so a mention of the
   # tool elsewhere in the file isn't a trigger.

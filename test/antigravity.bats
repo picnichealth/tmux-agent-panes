@@ -352,6 +352,16 @@ PY
   assert_contains "$output" "--    Antigravity SessionStart save trigger not installed"
 }
 
+@test "doctor counts only an Antigravity SessionStart hook's command as a save trigger" {
+  mkdir -p "$(agy_dir)" "$HOME/.gemini/config" "$(SNAPSHOT_DIR)"
+  printf '{"tmux-agent-panes":{"SessionStart":[{"type":"command","command":"true","statusMessage":"%s save"}]}}\n' \
+    "$TOOL" > "$HOME/.gemini/config/hooks.json"
+
+  run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "--    Antigravity SessionStart save trigger not installed"
+}
+
 @test "doctor says nothing about Antigravity on a machine without it" {
   mkdir -p "$(SNAPSHOT_DIR)"
   run tap doctor
