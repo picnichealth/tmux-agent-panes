@@ -46,7 +46,7 @@ The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the
 The plugin doesn't put `tmux-agent-panes` on your shell's `PATH`. Claude Code adds the plugin's `bin/` only to the commands Claude itself runs. To run `restore`, `list` and `doctor` from a shell, as after a reboot, clone this repository and put its `bin/` on your `PATH`:
 
 ```bash
-git clone --branch v0.3.0 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
+git clone --branch v0.4.0 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
 export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell profile
 ```
 
@@ -271,7 +271,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 `tmux-agent-panes doctor --json` runs the same checks and prints one JSON object on stdout, and nothing else. It exits 0 when there are no problems and non-zero otherwise, as plain `doctor` does. For example:
 
 ```json
-{"schema": 1, "version": "0.3.0", "ok": false,
+{"schema": 1, "version": "0.4.0", "ok": false,
  "problems": [{"code": "leftover_locks", "message": "leftover lock directories older than 60s: 1 — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
  "warnings": [{"code": "no_save_hook", "message": "no SessionStart hook found — a save then depends on the timer, or on you running `save` yourself"}],
  "opted_out": false,
