@@ -2694,6 +2694,33 @@ tmux_arg() {
 # back to one #. A final ; is escaped too, as tmux_arg says.
 tmux_literal() { tmux_arg "${1//\#/##}"; }
 
+# Session name $1, as tmux reports it, with tmux's escapes undone. tmux 3.2
+# and later escape a session name when they store it, as vis(3) does with
+# C-style escapes and octal: a backslash becomes \\, a tab \t, and a byte that
+# isn't printable, or isn't part of a UTF-8 character, \ooo. The name tmux
+# reports, which save records, is that escaped form, and new-session would
+# escape it again. A backslash that starts none of those escapes is left as it
+# is. Prints the name and then an x, so a caller's $(...) keeps a final
+# newline, and the caller removes the x.
+session_name_unescaped() {
+  "$PY_BIN" -I - "$1" <<'PY'
+import os, re, sys
+name = os.fsencode(sys.argv[1])
+named = {b"\\": b"\\", b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n",
+         b"r": b"\r", b"s": b" ", b"t": b"\t", b"v": b"\v"}
+
+def one(m):
+    s = m.group(1)
+    if s[:1] in (b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7"):
+        n = int(s, 8)
+        # A NUL can't be passed to tmux, so \0 is left as it is.
+        return bytes([n]) if 0 < n < 256 else m.group(0)
+    return named.get(s, m.group(0))
+
+sys.stdout.buffer.write(re.sub(rb"\\([0-7]{1,3}|.)", one, name, flags=re.S) + b"x")
+PY
+}
+
 quote_resume_arg() {
   local q
   q="$(shell_quote "$1")"
@@ -3122,10 +3149,10 @@ cmd_restore() {
   mkdir -p "$SNAP_DIR"
 
   # Each session is targeted by tmux's id for it, such as $3, not by its name.
-  # tmux reports a name with each backslash doubled, so the name save recorded
-  # isn't the one tmux matches, and new-session doubles it again. The ids of
-  # the sessions this restore found or made are kept beside their saved names.
-  local line sess sess_id widx wname layout saved_panes first_sess="" first_id="" placeholders="" made j
+  # tmux escapes a name when it stores it, so the name a command gives tmux
+  # isn't always the name tmux matches. The ids of the sessions this restore
+  # found or made are kept beside their saved names.
+  local line sess sess_id widx wname layout saved_panes first_sess="" first_id="" placeholders="" made j given got
   local built=0 failed=0 sess_names=() sess_ids=()
   while IFS= read -r line; do
     [ -n "$line" ] || continue
@@ -3150,12 +3177,22 @@ cmd_restore() {
         # Detached, and remember the window tmux makes with it: an empty shell
         # that would otherwise sit in front of the restored windows. tmux's
         # error names the session, so it is printed through printable.
-        if ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$sess")" 2>&1)"; then
+        # The name is given with tmux's escapes undone, so that tmux, which
+        # escapes it again, stores the name save recorded.
+        given="$(session_name_unescaped "$sess")"; given="${given%x}"
+        if ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$given")" 2>&1)"; then
           printf '%s\n' "$(printable "$made")" >&2
           exit 1
         fi
         sess_id="${made%%$'\t'*}"
         placeholders="${placeholders}${made#*$'\t'}"$'\n'
+        # tmux before 3.2 stores a name as given, so there the undone escapes
+        # change it. The saved name, as it was, is what that tmux stores.
+        if [ "$given" != "$sess" ]; then
+          got="$(tmux_cmd display-message -p -t "$sess_id" '#{session_name}' 2>/dev/null || true)"
+          [ -z "$got" ] || [ "$got" = "$sess" ] ||
+            tmux_cmd rename-session -t "$sess_id" "$(tmux_literal "$sess")" 2>/dev/null || true
+        fi
       fi
       sess_names+=("$sess"); sess_ids+=("$sess_id")
     fi
