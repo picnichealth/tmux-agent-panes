@@ -3178,11 +3178,16 @@ cmd_restore() {
         # that would otherwise sit in front of the restored windows. tmux's
         # error names the session, so it is printed through printable.
         # The name is given with tmux's escapes undone, so that tmux, which
-        # escapes it again, stores the name save recorded. tmux 3.8 refuses a
-        # name that holds a control character, which an escape in a name saved
-        # under an earlier tmux can stand for. That name is given as saved.
+        # escapes it again, stores the name save recorded. tmux 3.7 and later
+        # refuse a name that holds a control character, which an escape in a
+        # name saved under an earlier tmux can stand for. That name is given as
+        # saved. Only that refusal, which tmux reports as an invalid session
+        # name, is retried. Any other failure stops the restore, because tmux
+        # 3.2 to 3.6 would escape the saved name again and double its
+        # backslashes.
         given="$(session_name_unescaped "$sess")"; given="${given%x}"
         if ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$given")" 2>&1)"; then
+          case "$made" in *"invalid session name"*) ;; *) given="$sess" ;; esac
           if [ "$given" = "$sess" ] ||
             ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$sess")" 2>&1)"; then
             printf '%s\n' "$(printable "$made")" >&2

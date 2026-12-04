@@ -476,8 +476,8 @@ PY2
 
 @test "a session name that tmux escapes comes back unchanged after each save and restore" {
   A="$(new_uuid)"; write_transcript "$A" "$HOME"
-  # Backslashes, which tmux stores escaped. tmux 3.8 refuses a name with a
-  # tab or a control character, so the next test covers those.
+  # Backslashes, which tmux stores escaped. tmux 3.7 and later refuse a name
+  # with a tab or a control character, so the next test covers those.
   tx new-session -d -s 'a\b\\c' -c "$HOME" "claude --resume $A"
   wait_until 10 claude_running "$A"
   name="$(tx list-sessions -F '#{session_name}' | grep -v '^work$')"
@@ -496,13 +496,14 @@ PY2
   A="$(new_uuid)"; write_transcript "$A" "$HOME"
   tx new-session -d -s plain -c "$HOME" "claude --resume $A"
   wait_until 10 claude_running "$A"
-  # tmux 3.8 refuses a tab or a control character in a name, so there
-  # restore gives the name below as saved, and tmux escapes its backslashes.
+  # tmux 3.7 and later refuse a tab or a control character in a name, so
+  # there restore gives the name below as saved, and tmux escapes its
+  # backslashes.
   # The probe's session holds no agent, so it isn't saved.
   expected='a\tb\001c'
   tx new-session -d -s $'probe\tname' 2>/dev/null || expected='a\\tb\\001c'
   tap save >/dev/null
-  # The name tmux 3.2 to 3.7 report for a session named with a tab and a
+  # The name tmux 3.2 to 3.6 report for a session named with a tab and a
   # control character.
   python3 - "$(snapshot)" <<'PY'
 import json, sys
@@ -518,6 +519,39 @@ PY
   [ "$status" -eq 0 ]
   [ "$(tx list-sessions -F '#{session_name}')" = "$expected" ]
   wait_until 10 claude_running "$A"
+}
+
+# Giving the saved name instead is for a name tmux refuses. After any other
+# failure, tmux 3.2 to 3.6 would store the saved name escaped again.
+@test "restore stops when tmux fails to make a session for a reason other than its name" {
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  tx new-session -d -s 'a\b' -c "$HOME" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  tap save >/dev/null
+  tx kill-server
+  # The first session restore makes fails once, as when the client reaches a
+  # server that is exiting.
+  local link="$BATS_TEST_TMPDIR/path-tools/tmux" real
+  real="$(readlink "$link")"
+  rm "$link"
+  cat > "$link" <<EOF
+#!/bin/sh
+case " \$* " in
+  *" new-session -d -P "*)
+    if [ ! -e "$BATS_TEST_TMPDIR/failed-once" ]; then
+      : > "$BATS_TEST_TMPDIR/failed-once"
+      echo "server exited unexpectedly" >&2
+      exit 1
+    fi ;;
+esac
+exec "$real" "\$@"
+EOF
+  chmod +x "$link"
+
+  run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "server exited unexpectedly"
+  refute_contains "$(tx list-sessions -F '#{session_name}' 2>/dev/null || true)" 'a\\\\b'
 }
 
 @test "the attach command restore prints quotes the session's name" {
