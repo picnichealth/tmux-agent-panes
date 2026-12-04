@@ -87,8 +87,9 @@ PY
 }
 
 # A settings file holding only a save hook on SessionStart, with matcher $1.
+# The file is $2, or the user settings file.
 save_hook_with_matcher() {
-  python3 - "$HOME/.claude/settings.json" "$TOOL" "$1" <<'PY'
+  python3 - "${2:-$HOME/.claude/settings.json}" "$TOOL" "$1" <<'PY'
 import json, sys
 path, tool, matcher = sys.argv[1:4]
 json.dump({"hooks": {"SessionStart": [{"matcher": matcher, "hooks": [
@@ -154,6 +155,96 @@ PY
   doctor_json
   assert_problem duplicate_save_hooks
   refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+}
+
+# A git checkout at $1 with a subdirectory `sub`, both with a .claude folder.
+make_checkout() {
+  mkdir -p "$1/.claude" "$1/sub/.claude"
+  git -C "$1" init -q
+}
+
+@test "from a subdirectory, doctor doesn't read the shared settings at the checkout's root" {
+  # A session started in a subdirectory reads the shared settings of that
+  # directory only. So the root's hook on clear and compact doesn't run, and
+  # the user's hook leaves those starts out.
+  project="$BATS_TEST_TMPDIR/project"
+  make_checkout "$project"
+  save_hook_with_matcher 'startup|resume'
+  save_hook_with_matcher 'clear|compact' "$project/.claude/settings.json"
+  cd "$project/sub"
+  doctor_json
+  assert_warning save_hook_matcher_narrow
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "which leaves out clear and compact"
+
+  # Started at the root, a session reads both.
+  cd "$project"
+  doctor_json
+  refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+}
+
+@test "from a subdirectory, the plugin setting in the shared settings at the checkout's root doesn't apply" {
+  # The user's settings turn the plugin off and hold a hook on startup only.
+  # The root's shared settings turn the plugin on, which a session started in
+  # a subdirectory doesn't read.
+  project="$BATS_TEST_TMPDIR/project"
+  make_checkout "$project"
+  install_plugin_records
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+d = json.load(open(path))
+d["enabledPlugins"]["tmux-agent-panes@picnicai"] = False
+d["hooks"] = {"SessionStart": [{"matcher": "startup", "hooks": [
+    {"type": "command", "command": tool + " save"}]}]}
+json.dump(d, open(path, "w"))
+PY
+  plugin_settings true > "$project/.claude/settings.json"
+  cd "$project/sub"
+  doctor_json
+  assert_warning plugin_disabled
+  assert_warning save_hook_matcher_narrow
+
+  cd "$project"
+  doctor_json
+  refute_contains " $(jcodes warnings) " " plugin_disabled "
+  refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+}
+
+@test "the local settings at the checkout's root take precedence over a local file in the starting directory" {
+  project="$BATS_TEST_TMPDIR/project"
+  make_checkout "$project"
+  install_plugin_records
+  plugin_settings false > "$project/.claude/settings.local.json"
+  plugin_settings true > "$project/sub/.claude/settings.local.json"
+  cd "$project/sub"
+  doctor_json
+  assert_warning plugin_disabled
+}
+
+@test "in a git worktree, doctor reads the main checkout's local settings" {
+  main="$BATS_TEST_TMPDIR/main"
+  make_checkout "$main"
+  git -C "$main" -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m first
+  git -C "$main" worktree add -q "$BATS_TEST_TMPDIR/worktree" 2>/dev/null
+  mkdir -p "$BATS_TEST_TMPDIR/worktree/sub"
+  save_hook_with_matcher startup
+  save_hook_with_matcher 'clear|compact|resume' "$main/.claude/settings.local.json"
+  for dir in "$BATS_TEST_TMPDIR/worktree" "$BATS_TEST_TMPDIR/worktree/sub"; do
+    cd "$dir"
+    doctor_json
+    [ "$(jget hooks.claude)" = '["settings"]' ]
+    refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+  done
+
+  # A project install of the plugin from the main checkout loads in its
+  # worktrees too.
+  rm "$main/.claude/settings.local.json"
+  mkdir -p "$HOME/.claude/plugins"
+  printf '{"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "project", "projectPath": "%s", "version": "0.1.0"}]}}\n' \
+    "$main" > "$HOME/.claude/plugins/installed_plugins.json"
+  cd "$BATS_TEST_TMPDIR/worktree"
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin", "settings"]' ]
 }
 
 @test "doctor reports a running timer, and the script it runs from" {
@@ -1233,6 +1324,19 @@ PY
   printf '{"hooks": \n' > "$HOME/.claude/settings.json"
   run tap doctor
   [ "$(printf '%s\n' "$output" | grep -c 'is not valid JSON')" -eq 1 ]
+}
+
+# Claude Code keeps the local settings in the starting directory, not at the
+# root, when the root is HOME.
+@test "from a checkout rooted at HOME, doctor doesn't read the local settings at the root" {
+  install_plugin_records
+  plugin_settings false > "$HOME/.claude/settings.local.json"
+  git -C "$HOME" init -q
+  mkdir -p "$HOME/sub"
+  cd "$HOME/sub"
+  doctor_json
+  refute_contains " $(jcodes warnings) " " plugin_disabled "
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
 }
 
 # --- the commands doctor tells you to run -----------------------------------

@@ -3420,9 +3420,9 @@ PY
 # as Stop, doesn't save when a session starts, and the plugin's
 # `enabledPlugins` and `extraKnownMarketplaces` entries name this tool too.
 # A file that several of the names reach reports its hooks and a parse error
-# once, at its first position: run from $HOME, or from a checkout whose root is
-# $HOME, the project's .claude/settings.json is the user's. Its plugin setting
-# is still applied at every position, because a later one takes precedence.
+# once, at its first position: run from $HOME, the project's
+# .claude/settings.json is the user's. Its plugin setting is still applied at
+# every position, because a later one takes precedence.
 claude_hook_sources() {
   "$PY_BIN" -I - "$@" <<'PY'
 import json, os, re, sys
@@ -3861,25 +3861,48 @@ cmd_doctor() {
   fi
 
   # 3. Is the save hook wired up at all? Either a hook written into a settings
-  # file, or the Claude Code plugin, which carries its own. Checked in the user
-  # settings file and in the settings of the project you run doctor from, the
-  # two places a SessionStart hook usually lives: that directory, and the root
-  # of the git checkout it is in. A hook in some other project's settings only
-  # fires there, and is not looked for.
+  # file, or the Claude Code plugin, which carries its own. Checked in the
+  # settings files that a session started in this directory loads, as Claude
+  # Code's settings page describes them, so doctor answers for sessions
+  # started where it runs. A hook in some other project's settings only fires
+  # there, and is not looked for. The files, with later ones taking
+  # precedence:
+  #   - the user settings file.
+  #   - the shared project file, .claude/settings.json, from this directory
+  #     only. A session started in a subdirectory doesn't read the one at the
+  #     root of its checkout.
+  #   - the local project file, .claude/settings.local.json, in this
+  #     directory. Versions of Claude Code before 2.1.211 kept it there, and
+  #     later ones still read it.
+  #   - the local project file at the root of the git checkout, or in a linked
+  #     worktree at the root of the main checkout. Outside git, and when that
+  #     root is $HOME, the local file is read from this directory only.
+  # The page also keeps the local file in the starting directory when the
+  # root, or its .git or .claude entry, belongs to another user. doctor
+  # doesn't check that.
   local hook_found=0 kind a b c d plugin_installed="" plugin_here="" plugin_enabled="" plugin_enabled_in=""
   # The settings files whose SessionStart hooks save, the ones of those whose
   # matcher leaves out a session start, and disableAllHooks as the last file
   # that sets it leaves it. They are reported once every file is read, because
   # a later file can turn every hook off.
   local hook_files="" narrow_hooks="" hooks_off="" hooks_off_in="" settings_hook=0
-  local proj_root projects settings_files=("$HOME/.claude/settings.json")
-  proj_root="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
-  projects="$PWD"
-  if [ -n "$proj_root" ] && [ "$proj_root" != "$PWD" ]; then
-    projects="$proj_root"$'\n'"$PWD"
-    settings_files+=("$proj_root/.claude/settings.json" "$proj_root/.claude/settings.local.json")
+  local git_out top="" common="" main_root="" local_root="$PWD" projects
+  local settings_files=("$HOME/.claude/settings.json" "$PWD/.claude/settings.json" "$PWD/.claude/settings.local.json")
+  # git prints the checkout's top, then its shared git directory, relative to
+  # this one. In a linked worktree that directory is the main checkout's .git.
+  git_out="$(git -C "$PWD" rev-parse --show-toplevel --git-common-dir 2>/dev/null || true)"
+  top="${git_out%%$'\n'*}"
+  case "$git_out" in *$'\n'*) common="$(cd "$PWD" && cd "${git_out#*$'\n'}" 2>/dev/null && pwd -P || true)" ;; esac
+  if [ -n "$top" ]; then
+    main_root="$top"
+    case "$common" in */.git) main_root="${common%/.git}" ;; esac
+    [ "$main_root" -ef "$HOME" ] || local_root="$main_root"
   fi
-  settings_files+=("$PWD/.claude/settings.json" "$PWD/.claude/settings.local.json")
+  [ "$local_root" -ef "$PWD" ] || settings_files+=("$local_root/.claude/settings.local.json")
+  # The directories whose project installs of the plugin count here. Claude
+  # Code's worktrees page says a project install from the main checkout also
+  # loads in its worktrees.
+  projects="$PWD"$'\n'"$top"$'\n'"$main_root"
   while IFS=$'\t' read -r kind a b c d; do
     case "$kind" in
       hook) hook_files+="$a"$'\n' ;;
