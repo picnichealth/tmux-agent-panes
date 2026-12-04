@@ -476,9 +476,9 @@ PY2
 
 @test "a session name that tmux escapes comes back unchanged after each save and restore" {
   A="$(new_uuid)"; write_transcript "$A" "$HOME"
-  # A backslash, a tab, a control character and a byte that isn't part of a
-  # UTF-8 character, which tmux stores escaped.
-  tx new-session -d -s $'a\\b\tc\001d\377' -c "$HOME" "claude --resume $A"
+  # A backslash, a tab and a control character, which tmux stores escaped.
+  # tmux 3.8 refuses a name that isn't valid UTF-8, so the name has none.
+  tx new-session -d -s $'a\\b\tc\001d' -c "$HOME" "claude --resume $A"
   wait_until 10 claude_running "$A"
   name="$(tx list-sessions -F '#{session_name}' | grep -v '^work$')"
   for round in 1 2; do
