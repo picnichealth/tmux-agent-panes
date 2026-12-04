@@ -50,7 +50,7 @@ git clone --branch v0.4.0 https://github.com/picnichealth/tmux-agent-panes.git ~
 export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell profile
 ```
 
-That checks out the latest release, the one the plugin installs. To update the clone to a later release, run `git -C ~/src/tmux-agent-panes fetch --tags`, then `git -C ~/src/tmux-agent-panes checkout <tag>`, such as `v0.4.0`. A clone of `main` holds changes that no release has yet. The clone and the plugin can be different versions.
+That checks out the latest release, the one the plugin installs. To update the clone to a later release, run `git -C ~/src/tmux-agent-panes fetch --tags`, then `git -C ~/src/tmux-agent-panes checkout <tag>` with that release's tag. A clone of `main` holds changes that no release has yet. The clone and the plugin can be different versions.
 
 ### Save when a Claude Code session starts, without the plugin
 
