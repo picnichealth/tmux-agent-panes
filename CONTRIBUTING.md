@@ -28,7 +28,7 @@ Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT
 
 Releases are cut by maintainers, from `main`:
 
-1. In a pull request, set `VERSION` near the top of [`bin/tmux-agent-panes`](bin/tmux-agent-panes) and `version` in [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json) to the new version, following [semantic versioning](https://semver.org), and set `ref` in [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) and the tag in the README's `git clone --branch` line to the new tag, such as `v0.2.0`. A test fails while the four differ. Merge it.
+1. In a pull request, set `VERSION` near the top of [`bin/tmux-agent-panes`](bin/tmux-agent-panes) and `version` in [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json) to the new version, following [semantic versioning](https://semver.org), and set `ref` in [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) and the tag in the README's `git clone --branch` line to the new tag, such as `v0.2.0`. Set `version` in the README's `doctor --json` example to the new version too. A test fails while the five differ. Merge it.
 2. Tag the release pull request's merge commit, by its SHA, and push the tag right away. Tagging `origin/main` instead would tag whatever merged after it too. Claude Code reads the marketplace from `main` and installs the plugin from the tag it names, so until the tag exists, installing or updating the plugin fails. `-s` signs the tag, so use `-a` instead if you don't sign.
 
    ```bash
@@ -40,7 +40,7 @@ Releases are cut by maintainers, from `main`:
 
 3. The release workflow checks that `tmux-agent-panes --version` and the plugin manifest report the tag's version, that the marketplace installs the plugin from the tag unless the tag is a pre-release, and that the commit is on `main`. It then runs the test suite and shellcheck, and publishes a GitHub release. The release has notes generated from the merged pull requests, a `.tar.gz` archive, the archive's SHA-256 checksum, and a provenance attestation for the archive, which `gh attestation verify` checks.
 
-A tag with a hyphen, such as `v0.2.0-rc.1`, is published as a pre-release. For a pre-release, leave `ref` in [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) and the README's clone tag at the last full release, because every installed plugin follows that `ref`. A pre-release can be tried from a clone. If the workflow refuses a tag, delete it on GitHub with `git push origin :refs/tags/v0.2.0` and locally with `git tag -d v0.2.0`, fix the cause, and tag again.
+A tag with a hyphen, such as `v0.2.0-rc.1`, is published as a pre-release. For a pre-release, leave `ref` in [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) and the README's clone tag at the last full release, because every installed plugin follows that `ref`. The README's `doctor --json` example follows `VERSION`, so it shows the pre-release's version. A pre-release can be tried from a clone. If the workflow refuses a tag, delete it on GitHub with `git push origin :refs/tags/v0.2.0` and locally with `git tag -d v0.2.0`, fix the cause, and tag again.
 
 ## AI-assisted contributions
 

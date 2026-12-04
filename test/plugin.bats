@@ -62,7 +62,16 @@ copy_plugin() {
   fi
 }
 
-@test "the manifests parse, and plugin.json, the marketplace's release tag and the README's clone have the script's version" {
+# The version in the README's `doctor --json` example.
+readme_example_version() {
+  python3 - "$REPO/README.md" <<'PY'
+import json, re, sys
+section = open(sys.argv[1]).read().split("### `doctor --json`", 1)[1]
+print(json.loads(re.search(r"```json\n(.*?)\n```", section, re.S).group(1))["version"])
+PY
+}
+
+@test "the manifests parse, and plugin.json, the marketplace's release tag, the README's clone and its doctor --json example have the script's version" {
   for f in .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json; do
     python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$REPO/$f"
   done
@@ -70,6 +79,7 @@ copy_plugin() {
   manifest="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$REPO/.claude-plugin/plugin.json")"
   [ -n "$script" ]
   [ "$manifest" = "$script" ]
+  [ "$(readme_example_version)" = "$script" ]
   # The marketplace installs the plugin over HTTPS from a release tag, never
   # from main. A pre-release leaves it on the last full release.
   run python3 -c '
