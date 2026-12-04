@@ -3650,11 +3650,16 @@ def json_entries(path):
         lists = [hooks.get("SessionStart")] if isinstance(hooks, dict) else []
     return [h["command"] for l in lists for h in handlers(l) if isinstance(h.get("command"), str)]
 
+COMMAND_KEY = re.compile(r"""(?:command|"command"|'command')\s*=\s*""")
+STRING = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
+
 def toml_entries(path):
     """The command values in file path's [hooks.SessionStart…] tables. A
-    value is a TOML string: "…" or '…', or one of those tripled, which can
-    span lines. What follows it on the line, such as a comment, isn't part
-    of it."""
+    command is a key at the start of a line, or after the { or , of an
+    inline table, and its value is a TOML string: "…" or '…', or one of
+    those tripled, which can span lines. Each line is read past its strings,
+    so a # or a key inside one, and a comment after one, aren't read as
+    TOML."""
     found, table, i = [], "", 0
     try:
         lines = open(path, errors="replace").read().split("\n")
@@ -3667,23 +3672,42 @@ def toml_entries(path):
         if header:
             table = re.sub(r"[\s\"']", "", header.group(1))
             continue
-        if table != "hooks.SessionStart" and not table.startswith("hooks.SessionStart."):
-            continue
-        key = re.match(r"""(?:command|"command"|'command')\s*=\s*""", line)
-        if not key:
-            continue
-        value = line[key.end():]
-        quote = value[:3] if value[:3] in ('"""', "'''") else ""
-        if quote:
-            body = value[3:]
-            while quote not in body and i < len(lines):
-                body += "\n" + lines[i]
-                i += 1
-            found.append(body.split(quote, 1)[0])
-            continue
-        string = re.match(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'', value)
-        if string:
-            found.append(string.group(1) if string.group(1) is not None else string.group(2))
+        ours = table == "hooks.SessionStart" or table.startswith("hooks.SessionStart.")
+        # at_key: a key can start here. wanted: a string here is a command.
+        j, at_key, wanted = 0, True, False
+        while j < len(line):
+            c = line[j]
+            key = COMMAND_KEY.match(line, j) if at_key else None
+            if key:
+                j, at_key, wanted = key.end(), False, ours
+                continue
+            quote = line[j:j + 3] if line[j:j + 3] in ('"""', "'''") else ""
+            if quote:
+                end = line.find(quote, j + 3)
+                body = line[j + 3:] if end < 0 else line[j + 3:end]
+                while end < 0 and i < len(lines):
+                    line, i = lines[i], i + 1
+                    end = line.find(quote)
+                    body += "\n" + (line if end < 0 else line[:end])
+                if wanted:
+                    found.append(body)
+                if end < 0:
+                    break
+                j, at_key, wanted = end + 3, False, False
+                continue
+            if c in "\"'":
+                string = STRING.match(line, j)
+                if not string:
+                    break
+                if wanted:
+                    found.append(string.group(1) if c == '"' else string.group(2))
+                j, at_key, wanted = string.end(), False, False
+                continue
+            if c == "#":
+                break
+            if c not in " \t":
+                at_key, wanted = c in "{,", False
+            j += 1
     return found
 
 def entries(path):

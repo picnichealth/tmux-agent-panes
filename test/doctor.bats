@@ -96,8 +96,16 @@ PY
   printf '#!/bin/sh\n%s save\n' "$TOOL" > "$HOME/.codex/hooks/save-panes.sh"
   printf '[[hooks.SessionStart.hooks]]\ncommand = "true"\nstatusMessage = "save-panes.sh"\n' \
     >> "$HOME/.codex/config.toml"
+  printf '[[hooks.SessionStart]]\nhooks = [{ type = "command", command = "true", statusMessage = "# command = %s save" }]\n' \
+    "$TOOL" >> "$HOME/.codex/config.toml"
   run tap doctor
   assert_contains "$output" "Codex SessionStart save trigger not installed"
+
+  # A command in an inline table counts.
+  printf '[[hooks.SessionStart]]\nhooks = [{ type = "command", command = "%s save" }]\n' \
+    "$TOOL" > "$HOME/.codex/config.toml"
+  run tap doctor
+  assert_contains "$output" "Codex save trigger found in ~/.codex/config.toml"
 
   # Codex's own example writes the command as a '...' string, with double
   # quotes inside it. A command can also be a tripled string over lines.
