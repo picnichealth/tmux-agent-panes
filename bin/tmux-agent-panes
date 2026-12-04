@@ -3405,7 +3405,7 @@ PY
 #   hook <file>                 a settings file whose SessionStart hooks run
 #                               tmux-agent-panes
 #   narrow <file> <matchers> <left out>  a file whose save hooks' matchers
-#                               leave out clear or compact, or both, which
+#                               leave out clear, compact or resume, which
 #                               <left out> names, when every other file's do too
 #   disable <file> <true|false> a settings file that sets disableAllHooks
 #   enabled <file> <true|false> a settings file that turns the plugin on or off
@@ -3440,23 +3440,32 @@ def strings(v):
 def ours(key):
     return isinstance(key, str) and key.split("@", 1)[0] == "tmux-agent-panes"
 
-# The session starts a SessionStart matcher leaves out, of the two after which
-# a session runs on in the same pane: clear and compact. Claude Code's hooks
-# page gives the rules. No matcher, "" and "*" match every start. A matcher of
-# only letters, digits, _, -, spaces, commas and | is a list of exact names.
-# Any other matcher is a regular expression, matched anywhere in the name. One
-# that Python can't compile is taken as matching, because doctor can't tell.
+# The session starts that happen inside a running session, in the same pane,
+# that doctor checks a save hook's matcher for. Claude Code's hooks page names
+# the source of each: /clear fires clear, compaction fires compact, and
+# /resume inside a session fires resume, as --resume does at launch.
+IN_PANE = ("clear", "compact", "resume")
+
+# The starts of IN_PANE that a SessionStart matcher leaves out. Claude Code's
+# hooks page gives the rules. No matcher, "" and "*" match every start. A
+# matcher of only letters, digits, _, -, spaces, commas and | is a list of
+# exact names. Any other matcher is a regular expression, matched anywhere in
+# the name. One that Python can't compile is taken as matching, because
+# doctor can't tell.
 def left_out(m):
     if m is None or m in ("", "*") or not isinstance(m, str):
         return []
     if re.fullmatch(r"[A-Za-z0-9_\- ,|]*", m):
         names = {n.strip() for n in re.split(r"[|,]", m)}
-        return [n for n in ("clear", "compact") if n not in names]
+        return [n for n in IN_PANE if n not in names]
     try:
         r = re.compile(m)
     except re.error:
         return []
-    return [n for n in ("clear", "compact") if not r.search(n)]
+    return [n for n in IN_PANE if not r.search(n)]
+
+def listed(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 installed, projects, files = sys.argv[1], sys.argv[2], sys.argv[3:]
 here = {os.path.realpath(p) for p in projects.splitlines() if p}
@@ -3492,14 +3501,14 @@ for f in files:
             if ours(k) and isinstance(v, bool):
                 print(f"enabled\t{f}\t{str(v).lower()}")
 # A start is left out only when every save hook in every settings file leaves
-# it out, so one hook on startup and another on clear and compact cover every
-# start between them, in one file or in two.
+# it out, so one hook on startup and another on clear, compact and resume
+# cover those starts between them, in one file or in two.
 every = [g for _, saves in saving for g in saves]
-missed = [n for n in ("clear", "compact")
+missed = [n for n in IN_PANE
           if every and all(n in left_out(g.get("matcher")) for g in every)]
 for f, saves in saving if missed else []:
     matchers = "', '".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(g.get("matcher"))) for g in saves)
-    print(f"narrow\t{f}\t{matchers}\t{' and '.join(missed)}")
+    print(f"narrow\t{f}\t{matchers}\t{listed(missed)}")
 try:
     records = json.load(open(installed)).get("plugins") or {}
 except Exception:

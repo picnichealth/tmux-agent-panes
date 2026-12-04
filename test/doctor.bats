@@ -97,16 +97,19 @@ json.dump({"hooks": {"SessionStart": [{"matcher": matcher, "hooks": [
 PY
 }
 
-@test "doctor says when the save hook's matcher leaves out clear or compact" {
-  for matcher in startup '^(startup|clear)$' 'startup, clear'; do
+@test "doctor says when the save hook's matcher leaves out clear, compact or resume" {
+  for matcher in startup '^(startup|clear)$' 'startup, clear' 'startup|clear|compact'; do
     save_hook_with_matcher "$matcher"
     doctor_json
     [ "$JSON_STATUS" -eq 0 ]
     [ "$(jget hooks.claude)" = '["settings"]' ]
     assert_warning save_hook_matcher_narrow
   done
-  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "has the matcher 'startup, clear', which leaves out compact"
-  for matcher in "" "*" "startup|clear|compact" "resume,clear , compact" ".*"; do
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "has the matcher 'startup|clear|compact', which leaves out resume"
+  save_hook_with_matcher startup
+  doctor_json
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "which leaves out clear, compact and resume"
+  for matcher in "" "*" "startup|clear|compact|resume" "resume,clear , compact" ".*"; do
     save_hook_with_matcher "$matcher"
     doctor_json
     [ "$(jget hooks.claude)" = '["settings"]' ]
@@ -118,21 +121,21 @@ import json, sys
 path, tool = sys.argv[1:3]
 hook = [{"type": "command", "command": tool + " save"}]
 json.dump({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": hook},
-                                      {"matcher": "clear|compact", "hooks": hook}]}}, open(path, "w"))
+                                      {"matcher": "clear|compact|resume", "hooks": hook}]}}, open(path, "w"))
 PY
   doctor_json
   refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
 }
 
 @test "doctor judges the save hooks of every settings file together, and none with the plugin on" {
-  # A user hook on startup and clear, and a project hook on compact, cover
-  # every start between them.
+  # A user hook on startup and clear, and a project hook on compact and
+  # resume, cover clear, compact and resume between them.
   save_hook_with_matcher 'startup|clear'
   mkdir -p "$BATS_TEST_TMPDIR/project/.claude"
   python3 - "$BATS_TEST_TMPDIR/project/.claude/settings.json" "$TOOL" <<'PY'
 import json, sys
 path, tool = sys.argv[1:3]
-json.dump({"hooks": {"SessionStart": [{"matcher": "compact", "hooks": [
+json.dump({"hooks": {"SessionStart": [{"matcher": "compact|resume", "hooks": [
     {"type": "command", "command": tool + " save"}]}]}}, open(path, "w"))
 PY
   cd "$BATS_TEST_TMPDIR/project"
