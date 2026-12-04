@@ -3178,11 +3178,17 @@ cmd_restore() {
         # that would otherwise sit in front of the restored windows. tmux's
         # error names the session, so it is printed through printable.
         # The name is given with tmux's escapes undone, so that tmux, which
-        # escapes it again, stores the name save recorded.
+        # escapes it again, stores the name save recorded. tmux 3.8 refuses a
+        # name that holds a control character, which an escape in a name saved
+        # under an earlier tmux can stand for. That name is given as saved.
         given="$(session_name_unescaped "$sess")"; given="${given%x}"
         if ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$given")" 2>&1)"; then
-          printf '%s\n' "$(printable "$made")" >&2
-          exit 1
+          if [ "$given" = "$sess" ] ||
+            ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$sess")" 2>&1)"; then
+            printf '%s\n' "$(printable "$made")" >&2
+            exit 1
+          fi
+          given="$sess"
         fi
         sess_id="${made%%$'\t'*}"
         placeholders="${placeholders}${made#*$'\t'}"$'\n'

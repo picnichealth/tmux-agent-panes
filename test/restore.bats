@@ -476,9 +476,9 @@ PY2
 
 @test "a session name that tmux escapes comes back unchanged after each save and restore" {
   A="$(new_uuid)"; write_transcript "$A" "$HOME"
-  # A backslash, a tab and a control character, which tmux stores escaped.
-  # tmux 3.8 refuses a name that isn't valid UTF-8, so the name has none.
-  tx new-session -d -s $'a\\b\tc\001d' -c "$HOME" "claude --resume $A"
+  # Backslashes, which tmux stores escaped. tmux 3.8 refuses a name with a
+  # tab or a control character, so the next test covers those.
+  tx new-session -d -s 'a\b\\c' -c "$HOME" "claude --resume $A"
   wait_until 10 claude_running "$A"
   name="$(tx list-sessions -F '#{session_name}' | grep -v '^work$')"
   for round in 1 2; do
@@ -490,6 +490,34 @@ PY2
     wait_until 10 claude_running "$A"
     clear_settling
   done
+}
+
+@test "a saved name with an escaped tab and control character comes back, as saved where tmux refuses them" {
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  tx new-session -d -s plain -c "$HOME" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  tap save >/dev/null
+  # The name tmux 3.2 to 3.7 report for a session named with a tab and a
+  # control character.
+  python3 - "$(snapshot)" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for s in d["sessions"]:
+    if s["name"] == "plain":
+        s["name"] = "a\\tb\\001c"
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  tx kill-server
+  # tmux 3.8 refuses that name with its escapes undone, so restore gives it
+  # as saved, and tmux escapes its backslashes.
+  expected='a\tb\001c'
+  tx new-session -d -s $'probe\tname' 2>/dev/null || expected='a\\tb\\001c'
+  tx kill-server 2>/dev/null || true
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(tx list-sessions -F '#{session_name}')" = "$expected" ]
+  wait_until 10 claude_running "$A"
 }
 
 @test "the attach command restore prints quotes the session's name" {
