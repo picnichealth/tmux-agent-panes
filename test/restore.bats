@@ -496,6 +496,11 @@ PY2
   A="$(new_uuid)"; write_transcript "$A" "$HOME"
   tx new-session -d -s plain -c "$HOME" "claude --resume $A"
   wait_until 10 claude_running "$A"
+  # tmux 3.8 refuses a tab or a control character in a name, so there
+  # restore gives the name below as saved, and tmux escapes its backslashes.
+  # The probe's session holds no agent, so it isn't saved.
+  expected='a\tb\001c'
+  tx new-session -d -s $'probe\tname' 2>/dev/null || expected='a\\tb\\001c'
   tap save >/dev/null
   # The name tmux 3.2 to 3.7 report for a session named with a tab and a
   # control character.
@@ -508,11 +513,6 @@ for s in d["sessions"]:
 json.dump(d, open(sys.argv[1], "w"))
 PY
   tx kill-server
-  # tmux 3.8 refuses that name with its escapes undone, so restore gives it
-  # as saved, and tmux escapes its backslashes.
-  expected='a\tb\001c'
-  tx new-session -d -s $'probe\tname' 2>/dev/null || expected='a\\tb\\001c'
-  tx kill-server 2>/dev/null || true
 
   run tap restore
   [ "$status" -eq 0 ]
