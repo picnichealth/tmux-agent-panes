@@ -95,7 +95,7 @@ json_py_runs() { find "$HOME" -maxdepth 1 -name 'json-py-ran.*' | wc -l | tr -d 
 }
 
 # Prints each line of shell scripts $@ that runs Python without -I right after
-# the interpreter, as file:line: text, and fails when there is one.
+# the interpreter, as file:line: text, and exits 1 when there is one.
 #
 # Every python3, $PY_BIN or ${PY_BIN} that starts a shell word is a call,
 # whatever comes before it on the line, and whether it is quoted as a word of
@@ -105,6 +105,10 @@ json_py_runs() { find "$HOME" -maxdepth 1 -name 'json-py-ran.*' | wc -l | tr -d 
 # inside a word such as PY_BIN="python3", text inside a longer quoted string,
 # such as a message, a comment, and the lines of a heredoc, which hold the
 # Python itself.
+#
+# A file that ends inside a quote, a substitution or a heredoc means the check
+# lost track of the quoting somewhere, and may have skipped the calls after
+# that point. It prints file: and what was left open, and exits 2.
 python_calls_without_isolation() {
   python3 - "$@" <<'PY'
 import re, sys
@@ -121,9 +125,9 @@ def not_a_call(words):
         rest.pop(0)
     return bool(rest) and rest[0] in ("[", "[[", "test")
 
-bad = 0
+bad = lost = 0
 for path in sys.argv[1:]:
-    stack = []        # "sq", "dq", or ("(", the words and word outside it)
+    stack = []        # "sq", "dq", "ansi", or ("(", the words and word outside it)
     words, word = [], None
     heredoc = pending = None
     for n, line in enumerate(open(path, errors="replace").read().split("\n"), 1):
@@ -136,6 +140,18 @@ for path in sys.argv[1:]:
             top = stack[-1] if stack else None
             c = line[i]
             if top == "sq":
+                if c == "'":
+                    stack.pop()
+                word = (word or "") + c
+                i += 1
+                continue
+            # A $'...' string, where a backslash escapes the character after
+            # it, a quote included.
+            if top == "ansi":
+                if c == "\\":
+                    word = (word or "") + line[i:i + 2]
+                    i += 2
+                    continue
                 if c == "'":
                     stack.pop()
                 word = (word or "") + c
@@ -202,6 +218,10 @@ for path in sys.argv[1:]:
                     bad += 1
                 word = m.group(0)
                 i = m.end()
+            elif line.startswith("$'", i):
+                stack.append("ansi")
+                word = (word or "") + "$'"
+                i += 2
             elif c == "'":
                 stack.append("sq")
                 word = (word or "") + c
@@ -223,7 +243,14 @@ for path in sys.argv[1:]:
                 words = []
         if pending is not None:
             heredoc, pending = pending, None
-sys.exit(1 if bad else 0)
+    names = {"sq": "a '...' string", "dq": 'a "..." string', "ansi": "a $'...' string"}
+    left = [names.get(s, "a ( ) or $( )") if isinstance(s, str) else "a ( ) or $( )" for s in stack]
+    if heredoc is not None:
+        left.append(f"a heredoc ended by {heredoc}")
+    if left:
+        print(f"{path}: ends inside {', '.join(left)}, so the check lost track of the quoting")
+        lost += 1
+sys.exit(2 if lost else 1 if bad else 0)
 PY
 }
 
@@ -269,6 +296,27 @@ $DAEMON|python3 -I -c 'import os, sys, time|xargs python3 -c 'import os, sys, ti
 $TOOL|"\$PY_BIN" -I -c|"\$TIMEOUT_BIN" 10 "\$PY_BIN" -c
 $REPO/scripts/session-start|cd "\$HOME" 2>/dev/null|python3 "\$HOME/start.py" && cd "\$HOME" 2>/dev/null
 EOF
+}
+
+# In a $'...' string a backslash escapes a quote, so a check that read it as a
+# '...' string would take the rest of the line for quoted text, and could lose
+# track of the quoting for the rest of the file. A check that loses track for
+# any reason has to say so.
+@test "the isolated-mode check reads \$'...' strings, and fails on a file that ends inside a quote" {
+  local copy="$BATS_TEST_TMPDIR/copy" tail
+  copy_with "$TOOL" "$copy" "python3 -I -c 'import sys" "printf '%s' \$'it\\'s'; python3 -c 'import sys"
+  run python_calls_without_isolation "$copy"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "printf '%s' \$'it\\'s'; python3 -c"
+  [ "${#lines[@]}" -eq 1 ]
+
+  for tail in "echo 'open" 'echo "open' "echo \$'open\\'" 'x=$(echo' 'cat <<END'; do
+    cp "$DAEMON" "$copy"
+    printf '%s\n' "$tail" >> "$copy"
+    run python_calls_without_isolation "$copy"
+    [ "$status" -eq 2 ]
+    assert_contains "$output" "$copy: ends inside"
+  done
 }
 
 # REVIEWER.md asks for the two to match, and nothing else compares them.
