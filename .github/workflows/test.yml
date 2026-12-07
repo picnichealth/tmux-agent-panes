@@ -15,15 +15,29 @@ env:
   BATS_COMMIT: eb7f42f8d608ac693d7a4b67474f6714ea68cfc5
 
 jobs:
+  # Four jobs, each running the suite once. Each job's name is its check's
+  # name, which a ruleset can require, so keep the names stable.
+  # - macOS under Homebrew's bash 5, and under the system's bash 3.2, which
+  #   the scripts promise to work under.
+  # - Ubuntu 24.04, and Ubuntu 26.04, whose coreutils are the Rust rewrite.
   test:
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - name: test (macos-latest, bash 5)
+            os: macos-latest
+            bash: '5'
+          - name: test (macos-latest, bash 3.2)
+            os: macos-latest
+            bash: '3.2'
+          - name: test (ubuntu-24.04)
+            os: ubuntu-24.04
+          - name: test (ubuntu-26.04)
+            os: ubuntu-26.04
     runs-on: ${{ matrix.os }}
-    # macOS runs the suite twice, once under each bash, and every test adds to
-    # both runs, so the limit leaves room for a slow runner.
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -31,14 +45,24 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y tmux
 
-      # coreutils provides gtimeout, which the timer needs on macOS. Homebrew's
-      # bash goes first on PATH, so the first run uses bash 5, and the second
-      # run below uses the system's bash 3.2.
+      # coreutils provides gtimeout, which the timer needs on macOS.
       - name: Install tmux, coreutils and bash (macOS)
         if: runner.os == 'macOS'
+        run: brew install tmux coreutils bash
+
+      # `#!/usr/bin/env bash` finds whichever bash is first on PATH. The bash 5
+      # job puts Homebrew's first, and the bash 3.2 job the system's.
+      - name: Put Homebrew's bash 5 first on PATH (macOS)
+        if: matrix.bash == '5'
+        run: echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      - name: Put the system's bash 3.2 first on PATH (macOS)
+        if: matrix.bash == '3.2'
         run: |
-          brew install tmux coreutils bash
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/bash32"
+          ln -sf /bin/bash "$RUNNER_TEMP/bash32/bash"
+          echo "$RUNNER_TEMP/bash32" >> "$GITHUB_PATH"
 
       - name: Install bats-core
         run: |
@@ -55,21 +79,16 @@ jobs:
           bash --version | head -1
           python3 --version
 
-      - name: Check that the first macOS run uses bash 5
+      - name: Check that the job runs the bash it names (macOS)
         if: runner.os == 'macOS'
-        run: bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]' || { echo "::error::the first macOS run should use Homebrew's bash"; exit 1; }
+        env:
+          WANT: ${{ matrix.bash }}
+        run: |
+          have="$(bash -c 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"')"
+          case "$WANT:$have" in
+            5:5.* | 3.2:3.2) ;;
+            *) echo "::error::this job should run bash $WANT, but bash on PATH is $have"; exit 1 ;;
+          esac
 
       - name: Run the suite
         run: bats --print-output-on-failure --timing test/
-
-      # `#!/usr/bin/env bash` finds whichever bash is first on PATH, which for
-      # the run above is Homebrew's bash 5. Put the system's bash 3.2 first and
-      # run again, because the scripts promise to work under it.
-      - name: Run the suite under bash 3.2 (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "$RUNNER_TEMP/bash32"
-          ln -sf /bin/bash "$RUNNER_TEMP/bash32/bash"
-          export PATH="$RUNNER_TEMP/bash32:$PATH"
-          bash --version | head -1
-          bats --print-output-on-failure --timing test/

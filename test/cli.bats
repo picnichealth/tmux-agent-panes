@@ -332,7 +332,7 @@ EOF
 }
 
 # bats checks a failing command only where set -e stops at it. Under bash 3.2,
-# which CI's second macOS run uses, a failing [[ ]] doesn't stop it, and under
+# which one of CI's macOS jobs uses, a failing [[ ]] doesn't stop it, and under
 # any bash a command with ! in front doesn't. Either is checked only as a
 # test's last line.
 @test "no test asserts with [[ ]] or a leading ! before its last line" {
