@@ -403,6 +403,56 @@ tmux_socket_of_pid() {
   printf '%s\n' "${value%%,*}"
 }
 
+# True when process $1 is on its way out, though it still has its pid and
+# start time, so a registry entry still describes it. restore resumes the
+# session of such a process rather than counting it as running. Two cases:
+#
+# - The process has exited, and its parent hasn't reaped it. An init process
+#   in a container may never do that.
+# - On Linux, the process started in a pane of a tmux server that is gone, and
+#   it has no terminal. When a tmux server dies, it closes each pane's
+#   terminal, and the kernel takes that terminal away from every process that
+#   had it. A Claude Code process can then take a few seconds to exit, and a
+#   restore run right after the server died would otherwise skip its session.
+#   The server is gone when no process has the pid that the TMUX in the
+#   process's environment names, or when the process that has it is a zombie
+#   or started later, because the pid went to another process. A process that
+#   still has a terminal counts as running whatever TMUX says, such as a
+#   session in an editor's terminal that inherited TMUX from a server that has
+#   since gone. So does a process with no terminal whose server still runs.
+#
+# On macOS a process's environment can't be read, so only the first case is
+# seen there, and restore skips the session of a process that is still exiting.
+process_leaving() {
+  local stat state tty start envfile value server sstate sstart
+  if [ "$UNAME" = "Darwin" ]; then
+    state="$(ps -p "$1" -o stat= 2>/dev/null || true)"
+    case "${state#"${state%%[! ]*}"}" in Z*) return 0 ;; esac
+    return 1
+  fi
+  stat="$(cat /proc/"$1"/stat 2>/dev/null)" || return 1
+  # Counted from after the last `)`, as proc_start_of does: the state is the
+  # 1st field, the terminal's device number the 5th, and the start time the
+  # 20th. The device number is 0 for a process with no terminal.
+  read -r state tty start <<<"$(printf '%s\n' "${stat##*) }" | awk '{print $1, $5, $20}')"
+  case "$state" in Z | X) return 0 ;; esac
+  [ "$tty" = 0 ] || return 1
+  envfile="/proc/$1/environ"
+  [ -r "$envfile" ] || return 1
+  value="$(tr '\0' '\n' < "$envfile" 2>/dev/null | sed -n 's/^TMUX=//p' | sed -n 1p || true)"
+  # TMUX is the socket's path, the server's pid and the session's number,
+  # joined by commas. The pid is read from the right, past the number.
+  case "$value" in *,*,*) ;; *) return 1 ;; esac
+  server="${value%,*}"
+  server="${server##*,}"
+  case "$server" in '' | *[!0-9]*) return 1 ;; esac
+  stat="$(cat /proc/"$server"/stat 2>/dev/null)" || return 0
+  read -r sstate sstart <<<"$(printf '%s\n' "${stat##*) }" | awk '{print $1, $20}')"
+  case "$sstate" in Z | X) return 0 ;; esac
+  case "$sstart$start" in *[!0-9]*) return 1 ;; esac
+  [ "$sstart" -gt "$start" ]
+}
+
 # The extra Claude config directories, read from CONFIG_DIRS_FILE by
 # load_config_dirs. Element i of each array describes one listed directory:
 # its path as the list spells it, its launch command or an empty string, and
@@ -2778,10 +2828,12 @@ live_agent_panes() {
 # one. Grok keeps one for each session in active_sessions.json. An entry counts
 # only when it describes a live process, by its pid and its start time, so an
 # entry left by a process that was killed doesn't count, even after its pid
-# goes to another process. Codex and Antigravity keep no registry of running
-# sessions, so a session of theirs outside this tmux server's panes isn't
-# seen. Nor is a Claude session on a config directory that isn't listed,
-# whose registry isn't known here.
+# goes to another process. Nor does the entry of a process on its way out, as
+# process_leaving says: one that exited and wasn't reaped, or one still
+# exiting after the tmux server it ran in died. Codex and Antigravity keep no
+# registry of running sessions, so a session of theirs outside this tmux
+# server's panes isn't seen. Nor is a Claude session on a config directory
+# that isn't listed, whose registry isn't known here.
 #
 # A background session, such as a /fork, is left out: restore attaches a
 # client to one that is still running, as agent_claude_plan_launch says, and
@@ -2799,6 +2851,7 @@ registry_live_sessions() {
       case "$pid" in '' | *[!0-9]*) continue ;; esac
       start="$(proc_start_of "$pid")"
       [ -n "$start" ] || continue
+      ! process_leaving "$pid" || continue
       info="$(registry_entry_info "$rf" "$pid" "$start" 2>/dev/null)" || continue
       # The second line names the background job of a moved conversation.
       case "$info" in *$'\n'?*) continue ;; esac
@@ -2820,6 +2873,7 @@ if not isinstance(entries, list):
 pids = {str(e.get("pid")) for e in entries if isinstance(e, dict)}
 print("\n".join(p for p in sorted(pids) if p.isdigit()))
 ' "$file" 2>/dev/null || true); do
+    ! process_leaving "$pid" || continue
     while IFS= read -r info; do
       [ -z "${info%%$'\x1f'*}" ] || printf '%s\n' "${info%%$'\x1f'*}"
     done < <(grok_sessions_for_pid "$pid" || true)

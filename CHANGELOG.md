@@ -17,7 +17,7 @@ Changes merged since the last release go under "Unreleased". A release renames t
 **Fixes:**
 
 - A session or window name with a backslash keeps its name through a save and a restore. Before, it gained a backslash for each one on every restore: a session's name on tmux 3.2 and later, and a window's on tmux 3.7 and later.
-- `restore` doesn't resume a Claude Code or Grok session that runs outside tmux, or on another tmux server, because it reads their registries of running sessions. A Codex or Antigravity session there is still resumed again.
+- `restore` doesn't resume a Claude Code or Grok session that runs outside tmux, or on another tmux server, because it reads their registries of running sessions. A Codex or Antigravity session there is still resumed again. A session whose process is on its way out is still resumed: one that has exited and hasn't been reaped, and on Linux, one still exiting after the tmux server it ran in died. On macOS, `restore` skips the session of a process that is still exiting.
 - `doctor` finds a save hook in a Grok project's `.grok/hooks`, in Cursor's `hooks.json`, which Grok reads, and in an Antigravity workspace's `.agents/hooks.json`.
 - On macOS, when a live session is missing from the snapshot, `doctor` says it may run in another tmux server.
 
