@@ -51,7 +51,11 @@ launches() { cat "$HOME/stub-launches.log"; }
 
   run tap restore
   [ "$status" -eq 0 ]
-  assert_contains "$output" "already restored — all 2 session(s) in the snapshot are running"
+  # Each session that is running is named, below the count.
+  [ "$output" = "already restored — all 2 session(s) in the snapshot are running:
+  claude session 'session-${A%%-*}' ($A)
+  claude session 'session-${B%%-*}' ($B)
+If one of them was still exiting, run tmux-agent-panes restore again to resume it." ]
   [ ! -s "$HOME/stub-launches.log" ]
   [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
 }
@@ -81,6 +85,12 @@ claude_outside_tmux() {
   run tap restore
   [ "$status" -eq 0 ]
   assert_contains "$output" "(2 session(s) already running)"
+  # The sessions that are running are named before the windows are built.
+  assert_contains "$output" "already running, so not resumed:
+  claude session 'session-${A%%-*}' ($A)
+  claude session 'session-${B%%-*}' ($B)
+If one of them was still exiting, run tmux-agent-panes restore again to resume it.
+"
   wait_until 10 claude_running "$C"
   assert_contains "$(cat "$HOME/stub-launches.log")" "--resume $C"
   refute_contains "$(cat "$HOME/stub-launches.log")" "--resume $A"

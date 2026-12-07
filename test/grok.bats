@@ -74,7 +74,10 @@ save_grok_pane() {
 
   run tap restore
   [ "$status" -eq 0 ]
-  assert_contains "$output" "already restored — all 1 session(s) in the snapshot are running"
+  assert_contains "$output" "already restored — all 1 session(s) in the snapshot are running:
+  grok session"
+  assert_contains "$output" "($A)
+If one of them was still exiting, run tmux-agent-panes restore again to resume it."
   [ ! -s "$HOME/stub-launches.log" ]
 }
 

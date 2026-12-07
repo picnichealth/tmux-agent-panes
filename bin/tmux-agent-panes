@@ -3062,12 +3062,13 @@ restore_one_window() {
 
 # Plans a restore from the snapshot file $1, leaving out every pane whose
 # session is in the live_agent_panes output $2, and every session but the one
-# named $3 when $3 is set. $4 is the listed config directories, one on each
-# line. A pane saved on a config directory that is no longer listed is left out
-# too, and reported on stderr with the line that starts it by hand. So is a
-# pane whose tool is no kind in the table, which a newer copy of this tool
-# saved, or someone edited in. A function rather than inline in cmd_restore's
-# $(...) for the bash 3.2 reason at snapshot_repos.
+# named $3 when $3 is set. Each pane left out as running is described on a line
+# of its own, for cmd_restore to name it. $4 is the listed config directories,
+# one on each line. A pane saved on a config directory that is no longer listed
+# is left out too, and reported on stderr with the line that starts it by hand.
+# So is a pane whose tool is no kind in the table, which a newer copy of this
+# tool saved, or someone edited in. A function rather than inline in
+# cmd_restore's $(...) for the bash 3.2 reason at snapshot_repos.
 restore_plan() {
   local entry kinds=""
   for entry in $AGENT_KINDS; do kinds="$kinds ${entry%%:*}"; done
@@ -3136,12 +3137,23 @@ def by_hand(p):
     return f"cd {shlex.quote(cwd)} && {line}" if isinstance(cwd, str) and cwd else line
 
 
+def described(p):
+    """A pane that is running, as restore names it: its agent, its name or else
+    its title, and its session id, each with its unprintable characters
+    escaped, so the description is one line."""
+    label = p.get("name") or p.get("title") or ""
+    named = f" '{shown(str(label))}'" if label else ""
+    return f"{shown(str(p.get('tool') or 'claude'))} session{named} ({shown(str(p.get('session_id')))})"
+
+
 # First line is three counts: the panes skipped as already-live, the panes
 # skipped because their config directory is no longer listed, and the panes
-# skipped because their tool is no kind this copy knows. The rest are the
-# windows to build. Emitting the counts on stdout rather than stderr keeps the
-# whole result in one command substitution.
+# skipped because their tool is no kind this copy knows. One line follows for
+# each pane skipped as already-live, describing it. The rest are the windows
+# to build. Emitting all of it on stdout rather than stderr keeps the whole
+# result in one command substitution.
 lines = []
+running = []
 skipped = 0
 unlisted = 0
 unknown = 0
@@ -3157,6 +3169,7 @@ for sess in d.get("sessions", []):
             # silently lose a pane.
             if sid and sid in live:
                 skipped += 1
+                running.append(described(p))
                 continue
             # Starting such a pane as another agent would open the wrong
             # conversation, or none. A pane with no recorded tool is a Claude
@@ -3197,10 +3210,19 @@ for sess in d.get("sessions", []):
                                   str(len(win.get("panes", []))), *rows]))
 
 print(skipped, unlisted, unknown)
-for ln in lines:
+for ln in running + lines:
     print(ln)
 
 PY
+}
+
+# Print the sessions restore leaves out because they run, which restore_plan
+# described, one on each line of $1. A process that was still exiting when
+# restore looked counts as running, so a second restore resumes its session
+# once it has gone.
+print_running_sessions() {
+  printf '%s' "$1"
+  echo "If one of them was still exiting, run tmux-agent-panes restore again to resume it."
 }
 
 cmd_restore() {
@@ -3262,16 +3284,24 @@ cmd_restore() {
   case "$unknown" in ''|*[!0-9]*) unknown=0 ;; esac
   [ "$unlisted" -eq 0 ] || left_note="$unlisted pane(s) skipped for a config directory that is no longer listed"
   [ "$unknown" -eq 0 ] || left_note="${left_note:+$left_note, }$unknown pane(s) skipped for an agent this copy doesn't know"
-  local plan_rows=""
+  local plan_rows="" running="" n=0
   case "$plan" in *$'\n'*) plan_rows="${plan#*$'\n'}" ;; esac
+  # The first $skipped rows describe the sessions left out as running.
+  while [ "$n" -lt "$skipped" ] && [ -n "$plan_rows" ]; do
+    running="$running  ${plan_rows%%$'\n'*}"$'\n'
+    case "$plan_rows" in *$'\n'*) plan_rows="${plan_rows#*$'\n'}" ;; *) plan_rows="" ;; esac
+    n=$((n + 1))
+  done
 
   if [ -z "$plan_rows" ]; then
     if [ "$skipped" -gt 0 ] && [ -n "$left_note" ]; then
-      echo "already restored — $skipped session(s) in the snapshot are running ($left_note)"
+      echo "already restored — $skipped session(s) in the snapshot are running ($left_note):"
+      print_running_sessions "$running"
       return 0
     fi
     if [ "$skipped" -gt 0 ]; then
-      echo "already restored — all $skipped session(s) in the snapshot are running"
+      echo "already restored — all $skipped session(s) in the snapshot are running:"
+      print_running_sessions "$running"
       return 0
     fi
     [ "$unlisted" -eq 0 ] ||
@@ -3279,6 +3309,12 @@ cmd_restore() {
     [ "$unknown" -eq 0 ] ||
       die "nothing to restore${only_session:+ for session '$only_session'}: $unknown pane(s) were saved as an agent this copy doesn't know"
     die "nothing to restore${only_session:+ for session '$only_session'}"
+  fi
+  # Named before any window is built, because outside tmux restore attaches
+  # at the end and doesn't print its summary.
+  if [ "$skipped" -gt 0 ]; then
+    echo "already running, so not resumed:"
+    print_running_sessions "$running"
   fi
 
   # Mark the restore in flight so the saves the next few seconds will trigger —
