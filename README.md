@@ -272,6 +272,8 @@ Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has n
 - managed settings that MDM or the claude.ai admin console deliver, rather than a file in the system directory. When either one delivers a policy, Claude Code by default ignores the managed settings files, which `doctor` still reads
 - whether you trusted a Codex hook, or a project's Claude Code, Grok or Cursor hooks
 - an Antigravity hook in an installed plugin, and Cursor's team and enterprise hooks
+- a Grok hook in an installed plugin or in a hook file you added in Grok's `/hooks`, and a Grok hook you turned off there, which Grok lists in `~/.grok/disabled-hooks`
+- a hook in `~/.claude/settings.local.json`, which Grok's hooks guide lists among the Claude Code files Grok reads. `doctor` reads that file only when you run it from your home directory
 - Grok's compatibility with Claude Code or Cursor turned on or off by a variable in the environment Grok starts with, when it differs from the one `doctor` runs in
 - whether the `requirements.toml` in `~/.grok` matches the signature that Grok's deployment sent. Under `allow_managed_hooks_only`, Grok runs that file's hooks only while it does, so `doctor` doesn't count a save hook there then
 - the policy that macOS device management can deliver to Grok, and a compatibility setting that Grok's deployment sends, which decides when no file or variable sets it
