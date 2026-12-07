@@ -4068,27 +4068,30 @@ PY
 #
 # Grok's configuration reference merges its files in this order, a later file
 # winning: managed_config.toml in /etc/grok, then the one in its home
-# directory, then config.toml, then requirements.toml. The variable wins over
-# every file. Grok's source, compat.rs and config_layers.rs in
-# xai-org/grok-build, resolves the switch the same way. It reads the variable
-# as it reads its other switches: 1, true, yes, on or enabled turns it on, 0,
-# false, no, off or disabled turns it off, and any other value leaves the
-# files to decide.
+# directory, then config.toml, then the requirements.toml in its home
+# directory, then the one in /etc/grok. The variable wins over every file.
+# Grok's source, compat.rs and config_layers.rs in xai-org/grok-build,
+# resolves the switch the same way. It reads the variable as it reads its
+# other switches: 1, true, yes, on or enabled turns it on, 0, false, no, off
+# or disabled turns it off, and any other value leaves the files to decide.
+#
+# Grok's deployment writes the requirements.toml in Grok's home directory and
+# signs it. Grok's source merges that file into its configuration without
+# checking the signature, so its switches are read here whether or not the
+# signature verifies.
 #
 # The variable is read from doctor's own environment, which is the one Grok
 # gets only when you start both from the same shell. Other sources that can
-# set the switch aren't read. The requirements.toml in Grok's home directory
-# is left out, as grok_managed_only_file leaves it out, though Grok's source
-# merges it below /etc/grok's and above config.toml without checking its
-# signature. macOS device management is not a file here. A file's
-# [[version_overrides]] and [[campaigns]] tables, GROK_CAMPAIGNS_OVERRIDE and
-# Grok's deployment can each patch the merged configuration. And a value that
-# Grok's deployment sends decides when no file and no variable sets the switch.
+# set the switch aren't read. macOS device management is not a file here. A
+# file's [[version_overrides]] and [[campaigns]] tables,
+# GROK_CAMPAIGNS_OVERRIDE and Grok's deployment can each patch the merged
+# configuration. And a value that Grok's deployment sends decides when no
+# file and no variable sets the switch.
 grok_compat_off() {
   local sys_dir
   sys_dir="$(grok_system_dir)"
-  "$PY_BIN" -I - "$1" "$sys_dir/requirements.toml" "$2/config.toml" "$2/managed_config.toml" \
-    "$sys_dir/managed_config.toml" <<'PY'
+  "$PY_BIN" -I - "$1" "$sys_dir/requirements.toml" "$2/requirements.toml" "$2/config.toml" \
+    "$2/managed_config.toml" "$sys_dir/managed_config.toml" <<'PY'
 import os, re, sys
 which, *paths = sys.argv[1:]
 value = os.environ.get(f"GROK_{which.upper()}_HOOKS_ENABLED", "").strip().lower()
@@ -4736,7 +4739,7 @@ cmd_doctor() {
   # is your own to turn off, so a save trigger there counts as one in
   # config.toml does. With allow_managed_hooks_only, Grok runs only the hooks
   # in /etc/grok, and those in the signed requirements.toml in its home
-  # directory, which doctor doesn't read, as grok_managed_only_file says.
+  # directory, whose hooks doctor doesn't read, as grok_managed_only_file says.
   # Only asked about on a machine that has Grok at all.
   # hook_grok and hook_agy are for --json: whether a save trigger runs for a
   # session of that kind, Grok's own or the one in Claude Code's settings.

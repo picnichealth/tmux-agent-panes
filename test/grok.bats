@@ -573,8 +573,9 @@ PY
   printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
     "$TOOL" > "$HOME/.claude/settings.json"
   # Grok's configuration reference merges /etc/grok's managed_config.toml,
-  # then the one in Grok's home directory, then config.toml, then
-  # requirements.toml, a later file winning.
+  # then the one in Grok's home directory, then config.toml, then the
+  # requirements.toml in Grok's home directory, then /etc/grok's, a later file
+  # winning. The next test covers the one in Grok's home directory.
   printf '[compat.claude]\nhooks = false\n' > "$sys/managed_config.toml"
   doctor_json
   assert_warning grok_hook_missing
@@ -602,6 +603,53 @@ PY
 
   # A key under an array of tables belongs to that table, so it isn't the switch.
   printf '[[hooks.Stop]]\ncompat.claude.hooks = true\n' > "$sys/requirements.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+}
+
+@test "doctor reads Grok's compatibility switches from the requirements.toml in Grok's home directory, above config.toml and below /etc/grok's" {
+  sys="$TMUX_AGENT_PANES_GROK_SYSTEM_DIR"
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)" "$sys"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.claude/settings.json"
+  # Grok merges this file above config.toml and below /etc/grok's
+  # requirements.toml, and doesn't check its signature to do so.
+  printf '[compat.claude]\nhooks = false\n' > "$HOME/.grok/requirements.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
+  printf '[compat.claude]\nhooks = true\n' > "$HOME/.grok/config.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+
+  printf 'compat.claude.hooks = true\n' > "$HOME/.grok/requirements.toml"
+  printf 'compat.claude.hooks = false\n' > "$HOME/.grok/config.toml"
+  doctor_json
+  assert_warning grok_hook_via_claude
+
+  # /etc/grok's requirements.toml wins over it, either way.
+  printf '[compat.claude]\nhooks = false\n' > "$sys/requirements.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+  printf '[compat.claude]\nhooks = true\n' > "$sys/requirements.toml"
+  printf '[compat.claude]\nhooks = false\n' > "$HOME/.grok/requirements.toml"
+  doctor_json
+  assert_warning grok_hook_via_claude
+  rm "$sys/requirements.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+
+  # The variable wins over it.
+  GROK_CLAUDE_HOOKS_ENABLED=1 doctor_json
+  assert_warning grok_hook_via_claude
+
+  # Cursor's switch is read from it too.
+  rm "$HOME/.claude/settings.json" "$HOME/.grok/config.toml"
+  mkdir -p "$HOME/.cursor"
+  printf '{"version":1,"hooks":{"sessionStart":[{"command":"%s save"}]}}\n' "$TOOL" > "$HOME/.cursor/hooks.json"
+  doctor_json
+  assert_warning grok_hook_via_cursor
+  printf '[compat.cursor]\nhooks = false\n' > "$HOME/.grok/requirements.toml"
   doctor_json
   assert_warning grok_hook_missing
 }
