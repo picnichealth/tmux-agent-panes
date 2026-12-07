@@ -155,19 +155,22 @@ json.dump({"hooks": {"SessionStart": [{"matcher": matcher, "hooks": [
 PY
 }
 
-@test "doctor says when the save hook's matcher leaves out clear, compact or resume" {
-  for matcher in startup '^(startup|clear)$' 'startup, clear' 'startup|clear|compact'; do
+@test "doctor says when the save hook's matcher leaves out clear, compact, resume or fork" {
+  for matcher in startup '^(startup|clear)$' 'startup, clear' 'startup|clear|compact' 'startup|clear|compact|resume'; do
     save_hook_with_matcher "$matcher"
     doctor_json
     [ "$JSON_STATUS" -eq 0 ]
     [ "$(jget hooks.claude)" = '["settings"]' ]
     assert_warning save_hook_matcher_narrow
   done
-  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "has the matcher 'startup|clear|compact', which leaves out resume"
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "has the matcher 'startup|clear|compact|resume', which leaves out fork"
+  save_hook_with_matcher 'startup|clear|compact'
+  doctor_json
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "which leaves out resume and fork"
   save_hook_with_matcher startup
   doctor_json
-  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "which leaves out clear, compact and resume"
-  for matcher in "" "*" "startup|clear|compact|resume" "resume,clear , compact" ".*"; do
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "which leaves out clear, compact, resume and fork"
+  for matcher in "" "*" "startup|clear|compact|resume|fork" "resume,clear , compact,fork" ".*"; do
     save_hook_with_matcher "$matcher"
     doctor_json
     [ "$(jget hooks.claude)" = '["settings"]' ]
@@ -179,21 +182,21 @@ import json, sys
 path, tool = sys.argv[1:3]
 hook = [{"type": "command", "command": tool + " save"}]
 json.dump({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": hook},
-                                      {"matcher": "clear|compact|resume", "hooks": hook}]}}, open(path, "w"))
+                                      {"matcher": "clear|compact|resume|fork", "hooks": hook}]}}, open(path, "w"))
 PY
   doctor_json
   refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
 }
 
 @test "doctor judges the save hooks of every settings file together, and none with the plugin on" {
-  # A user hook on startup and clear, and a project hook on compact and
-  # resume, cover clear, compact and resume between them.
+  # A user hook on startup and clear, and a project hook on compact, resume
+  # and fork, cover clear, compact, resume and fork between them.
   save_hook_with_matcher 'startup|clear'
   mkdir -p "$BATS_TEST_TMPDIR/project/.claude"
   python3 - "$BATS_TEST_TMPDIR/project/.claude/settings.json" "$TOOL" <<'PY'
 import json, sys
 path, tool = sys.argv[1:3]
-json.dump({"hooks": {"SessionStart": [{"matcher": "compact|resume", "hooks": [
+json.dump({"hooks": {"SessionStart": [{"matcher": "compact|resume|fork", "hooks": [
     {"type": "command", "command": tool + " save"}]}]}}, open(path, "w"))
 PY
   cd "$BATS_TEST_TMPDIR/project"
@@ -230,7 +233,7 @@ make_checkout() {
   # the user's hook leaves those starts out.
   project="$BATS_TEST_TMPDIR/project"
   make_checkout "$project"
-  save_hook_with_matcher 'startup|resume'
+  save_hook_with_matcher 'startup|resume|fork'
   save_hook_with_matcher 'clear|compact' "$project/.claude/settings.json"
   cd "$project/sub"
   doctor_json
@@ -289,7 +292,7 @@ PY
   git -C "$main" worktree add -q "$BATS_TEST_TMPDIR/worktree" 2>/dev/null
   mkdir -p "$BATS_TEST_TMPDIR/worktree/sub"
   save_hook_with_matcher startup
-  save_hook_with_matcher 'clear|compact|resume' "$main/.claude/settings.local.json"
+  save_hook_with_matcher 'clear|compact|resume|fork' "$main/.claude/settings.local.json"
   for dir in "$BATS_TEST_TMPDIR/worktree" "$BATS_TEST_TMPDIR/worktree/sub"; do
     cd "$dir"
     doctor_json

@@ -76,7 +76,7 @@ Instead of the plugin, you can add a `SessionStart` hook to `~/.claude/settings.
 
 Two details of that hook matter:
 
-- **It has no `matcher`.** An omitted matcher fires on every kind of session start, including `/clear` and `/resume` inside a session. Each of those switches the pane to another session id mid-process, so a hook limited to `"startup"` would leave the snapshot pointing at a session the pane no longer runs.
+- **It has no `matcher`.** An omitted matcher fires on every kind of session start, including `/clear`, `/resume` and `/branch` inside a session. Each of those switches the pane to another session id mid-process, so a hook limited to `"startup"` would leave the snapshot pointing at a session the pane no longer runs.
 - **It calls the tool and then exits 0**, rather than `exec`-ing it. `save` exits non-zero for ordinary reasons, such as timing out while another save holds the snapshot lock, and the hook should never fail a session start. The cost is that a broken save has no symptom, which is what `doctor` is for.
 
 The hook runs `save` in the foreground, so a save waiting on another save's lock can hold it for up to its timeout.
@@ -345,7 +345,7 @@ The warning codes:
 | `plugin_other_project` | the plugin is installed only for another project |
 | `no_save_hook` | no Claude Code save trigger is installed |
 | `hooks_disabled` | `disableAllHooks` in a Claude Code settings file turns off the save hook in settings files and the plugin's |
-| `save_hook_matcher_narrow` | the save hooks in the Claude Code settings files a session loads all have matchers that leave out the same one of `clear`, `compact` and `resume`, and the plugin's hook isn't running, so no save runs on that kind of session start |
+| `save_hook_matcher_narrow` | the save hooks in the Claude Code settings files a session loads all have matchers that leave out the same one of `clear`, `compact`, `resume` and `fork`, and the plugin's hook isn't running, so no save runs on that kind of session start |
 | `config_dirs_line_unneeded` | a line of the config directories list names the default directory or repeats another, so it is ignored |
 | `config_dir_no_save_hook` | a listed config directory has no save hook or plugin, so its panes are saved only by the timer |
 | `config_dirs_share_sessions_told_apart` | on Linux, two config directories share one sessions folder, and a pane's environment tells which one it runs under |

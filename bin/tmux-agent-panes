@@ -3454,7 +3454,7 @@ PY
 #   hook <file>                 a settings file whose SessionStart hooks run
 #                               tmux-agent-panes
 #   narrow <file> <matchers> <left out>  a file whose save hooks' matchers
-#                               leave out clear, compact or resume, which
+#                               leave out clear, compact, resume or fork, which
 #                               <left out> names, when every other file's do too
 #   disable <file> <true|false> a settings file that sets disableAllHooks
 #   enabled <file> <true|false> a settings file that turns the plugin on or off
@@ -3494,9 +3494,11 @@ def ours(key):
 
 # The session starts that happen inside a running session, in the same pane,
 # that doctor checks a save hook's matcher for. Claude Code's hooks page names
-# the source of each: /clear fires clear, compaction fires compact, and
-# /resume inside a session fires resume, as --resume does at launch.
-IN_PANE = ("clear", "compact", "resume")
+# the source of each: /clear fires clear, compaction fires compact, /resume
+# inside a session fires resume, as --resume does at launch, and /branch fires
+# fork, as --fork-session does at launch. Its commands page says /branch
+# switches the session into the new branch.
+IN_PANE = ("clear", "compact", "resume", "fork")
 
 # The starts of IN_PANE that a SessionStart matcher leaves out. Claude Code's
 # hooks page gives the rules. No matcher, "" and "*" match every start. A
@@ -3553,8 +3555,8 @@ for f in files:
             if ours(k) and isinstance(v, bool):
                 print(f"enabled\t{f}\t{str(v).lower()}")
 # A start is left out only when every save hook in every settings file leaves
-# it out, so one hook on startup and another on clear, compact and resume
-# cover those starts between them, in one file or in two.
+# it out, so one hook on startup and another on clear, compact, resume and
+# fork cover those starts between them, in one file or in two.
 every = [g for _, saves in saving for g in saves]
 missed = [n for n in IN_PANE
           if every and all(n in left_out(g.get("matcher")) for g in every)]
