@@ -4076,12 +4076,14 @@ PY
 # files to decide.
 #
 # The variable is read from doctor's own environment, which is the one Grok
-# gets only when you start both from the same shell. Three sources aren't
-# read. The requirements.toml in Grok's home directory is left out, as
-# grok_managed_only_file leaves it out, though Grok's source merges it below
-# /etc/grok's and above config.toml without checking its signature. macOS
-# device management is not a file here. And a value that Grok's deployment
-# sends decides only when no file and no variable sets the switch.
+# gets only when you start both from the same shell. Other sources that can
+# set the switch aren't read. The requirements.toml in Grok's home directory
+# is left out, as grok_managed_only_file leaves it out, though Grok's source
+# merges it below /etc/grok's and above config.toml without checking its
+# signature. macOS device management is not a file here. A file's
+# [[version_overrides]] and [[campaigns]] tables, GROK_CAMPAIGNS_OVERRIDE and
+# Grok's deployment can each patch the merged configuration. And a value that
+# Grok's deployment sends decides when no file and no variable sets the switch.
 grok_compat_off() {
   local sys_dir
   sys_dir="$(grok_system_dir)"
@@ -4984,13 +4986,15 @@ cmd_doctor() {
     # session's process, such as a /fork's, runs under Claude Code's
     # background service, outside every pane, and can outlive the tmux server
     # that started it. So neither its terminal nor that server says anything
-    # about it, and only whether it has exited is asked. The code bundled in
-    # Claude Code 2.1.337 starts such a process without TMUX in its
-    # environment. That was read in the code, not seen on a running session.
-    # So process_leaving is false for it, and doctor wouldn't wait for it
-    # anyway. This rule keeps doctor from waiting should a release pass TMUX
-    # on. A test gives such a process the TMUX of a server that died, and
-    # checks that doctor counts it without waiting.
+    # about it, and only whether it has exited is asked. No run has shown such
+    # a process that process_leaving would wait for. In the code bundled in
+    # Claude Code 2.1.337, the service starts it on a pseudo-terminal of its
+    # own. On the paths of that code that were read, it also leaves TMUX out
+    # of the process's environment. The missing TMUX would keep
+    # process_leaving false for it, and so would the terminal, if it is the
+    # process's controlling terminal. This rule keeps doctor from waiting
+    # should a release change that. A test gives such a process no terminal and the TMUX of a server
+    # that died, and checks that doctor counts it without waiting.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
     # The socket of the tmux server doctor checks. A live session whose own

@@ -275,6 +275,7 @@ Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has n
 - Grok's compatibility with Claude Code or Cursor turned on or off by a variable in the environment Grok starts with, when it differs from the one `doctor` runs in
 - the `requirements.toml` that Grok's deployment keeps in `~/.grok` as a signed cache. Its hooks and its `allow_managed_hooks_only` apply only while its signature verifies, and Grok's docs don't say how to check that, so `doctor` reads neither. Grok applies the compatibility switches in that file whether or not its signature verifies, above `config.toml`, and `doctor` doesn't read those either
 - the policy that macOS device management can deliver to Grok, and a compatibility setting that Grok's deployment sends, which decides when no file or variable sets it
+- a patch to Grok's configuration that sets a compatibility switch, from a file's `[[version_overrides]]` or `[[campaigns]]` tables, from `GROK_CAMPAIGNS_OVERRIDE`, or from Grok's deployment
 
 Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they record session ids, directories and conversation titles. They are machine-local on purpose: a session id only resolves against that machine's transcripts.
 
