@@ -756,3 +756,42 @@ grok_toml_trigger() {
   refute_contains " $(jcodes warnings) " " grok_hook_via_claude "
   [ "$(jget hooks.grok)" = false ]
 }
+
+@test "doctor follows allow_managed_hooks_only in the requirements.toml in Grok's home directory, and names the file Grok names" {
+  sys="$TMUX_AGENT_PANES_GROK_SYSTEM_DIR"
+  mkdir -p "$HOME/.grok/hooks" "$(SNAPSHOT_DIR)"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.grok/hooks/save.json"
+  # Grok's deployment writes and signs this file, and Grok applies the setting
+  # from it whether or not the signature verifies. There is no signature here.
+  printf 'allow_managed_hooks_only = true\n' > "$HOME/.grok/requirements.toml"
+  doctor_json
+  assert_warning grok_hooks_managed_only
+  assert_contains "$(jmessage warnings grok_hooks_managed_only)" "allow_managed_hooks_only is set in ~/.grok/requirements.toml"
+  [ "$(jget hooks.grok)" = false ]
+
+  # GROK_HOME moves the file.
+  export GROK_HOME="$HOME/grok-elsewhere"
+  mkdir -p "$GROK_HOME/hooks"
+  cp "$HOME/.grok/hooks/save.json" "$GROK_HOME/hooks/"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+  printf 'allowManagedHooksOnly = 1\n' > "$GROK_HOME/requirements.toml"
+  doctor_json
+  assert_contains "$(jmessage warnings grok_hooks_managed_only)" "allow_managed_hooks_only is set in ~/grok-elsewhere/requirements.toml"
+  [ "$(jget hooks.grok)" = false ]
+
+  # When several files set it, doctor names the file Grok names: one in
+  # /etc/grok, then Claude Code's managed-settings.json, then the
+  # requirements.toml in Grok's home directory, then its managed_config.toml.
+  printf 'allow_managed_hooks_only = true\n' > "$GROK_HOME/managed_config.toml"
+  doctor_json
+  assert_contains "$(jmessage warnings grok_hooks_managed_only)" "allow_managed_hooks_only is set in ~/grok-elsewhere/requirements.toml"
+  mkdir -p "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR" "$sys"
+  printf '{"allowManagedHooksOnly": true}\n' > "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.json"
+  doctor_json
+  assert_contains "$(jmessage warnings grok_hooks_managed_only)" "allow_managed_hooks_only is set in $TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.json"
+  printf 'allow_managed_hooks_only = true\n' > "$sys/managed_config.toml"
+  doctor_json
+  assert_contains "$(jmessage warnings grok_hooks_managed_only)" "allow_managed_hooks_only is set in $sys/managed_config.toml"
+}

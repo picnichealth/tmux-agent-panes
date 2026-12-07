@@ -4015,7 +4015,9 @@ grok_system_dir() { printf '%s\n' "${TMUX_AGENT_PANES_GROK_SYSTEM_DIR:-/etc/grok
 # Grok's home directory as $1. With it on, Grok runs only the hooks in the
 # files an organization enforces, and skips every other hook: its hooks
 # directory, every TOML file in its home directory, a project's hooks and
-# Claude Code's and Cursor's files.
+# Claude Code's and Cursor's files. The files it enforces are the two in
+# /etc/grok, and the requirements.toml in its home directory while that file
+# matches the signature that Grok's deployment sent.
 #
 # Grok's hooks guide says requirements.toml or managed_config.toml, in its
 # home directory or /etc/grok, or Claude Code's managed-settings.json, can
@@ -4023,40 +4025,58 @@ grok_system_dir() { printf '%s\n' "${TMUX_AGENT_PANES_GROK_SYSTEM_DIR:-/etc/grok
 # that isn't a Boolean turns it on too, and no file can turn it off again. In
 # TOML it is a key at the top, before the first table.
 #
-# Two sources aren't read. The requirements.toml in Grok's home directory is
-# a cache that Grok's deployment signs, and its settings apply only while its
-# signature verifies, which the guide doesn't say how to check. macOS device
-# management can turn the setting on too, and isn't a file here.
+# Grok's deployment writes the requirements.toml in Grok's home directory and
+# signs it. Grok's source reads the setting from that file without checking
+# the signature: requirements_layers in validation.rs loads the file, and
+# apply_policy_source in managed_policy/mod.rs turns the setting on from it as
+# from any other file. So it is read here whether or not the signature
+# verifies.
+#
+# Grok reads the files in this order: /etc/grok's requirements.toml, then its
+# managed_config.toml, then the requirements.toml in Grok's home directory,
+# then the managed_config.toml there, then Claude Code's file. The first that
+# turns the setting on is the file Grok names, except that Claude Code's file,
+# which an administrator owns, takes the name from a file in Grok's home
+# directory. pin_disabled in managed_policy/mod.rs does this. The files are
+# read here in the order that names the same file.
+#
+# macOS device management can turn the setting on too, and isn't a file here.
 grok_managed_only_file() {
   local dir
   dir="$(grok_system_dir)"
-  "$PY_BIN" -I - "$dir/requirements.toml" "$dir/managed_config.toml" "$1/managed_config.toml" \
-    "$(claude_managed_dir)/managed-settings.json" <<'PY'
+  "$PY_BIN" -I - "$dir/requirements.toml" "$dir/managed_config.toml" \
+    "$(claude_managed_dir)/managed-settings.json" "$1/requirements.toml" "$1/managed_config.toml" <<'PY'
 import json, re, sys
 KEYS = ("allow_managed_hooks_only", "allowManagedHooksOnly")
-*tomls, claude = sys.argv[1:]
-for path in tomls:
+
+def toml_sets(path):
     try:
         lines = open(path, errors="replace").read().split("\n")
     except OSError:
-        continue
+        return False
     for line in lines:
         line = line.strip()
         if line.startswith("["):
-            break
+            return False
         m = re.fullmatch(r"""["']?([A-Za-z_]+)["']?\s*=\s*(.*)""", line)
         if not m or m.group(1) not in KEYS:
             continue
         value = re.fullmatch(r"(true|false)\s*(#.*)?", m.group(2))
         if not value or value.group(1) == "true":
-            print(path)
-            sys.exit(0)
-try:
-    d = json.load(open(claude))
-except Exception:
-    d = None
-if isinstance(d, dict) and any(k in d and d[k] is not False for k in KEYS):
-    print(claude)
+            return True
+    return False
+
+def json_sets(path):
+    try:
+        d = json.load(open(path))
+    except Exception:
+        return False
+    return isinstance(d, dict) and any(k in d and d[k] is not False for k in KEYS)
+
+for path in sys.argv[1:]:
+    if (json_sets if path.endswith(".json") else toml_sets)(path):
+        print(path)
+        break
 PY
 }
 
@@ -4739,7 +4759,7 @@ cmd_doctor() {
   # is your own to turn off, so a save trigger there counts as one in
   # config.toml does. With allow_managed_hooks_only, Grok runs only the hooks
   # in /etc/grok, and those in the signed requirements.toml in its home
-  # directory, whose hooks doctor doesn't read, as grok_managed_only_file says.
+  # directory, whose hooks doctor doesn't read.
   # Only asked about on a machine that has Grok at all.
   # hook_grok and hook_agy are for --json: whether a save trigger runs for a
   # session of that kind, Grok's own or the one in Claude Code's settings.
