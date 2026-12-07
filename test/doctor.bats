@@ -337,6 +337,42 @@ PY
   refute_contains " $(jcodes warnings) " " hooks_managed_only "
 }
 
+@test "the last managed file that sets allowManagedHooksOnly decides it" {
+  # Claude Code merges the drop-in files in alphabetical order, and a later
+  # file's single value replaces an earlier one's.
+  install_plugin_records
+  managed_settings managed-settings.d/10-a.json none '{"allowManagedHooksOnly": true}'
+  managed_settings managed-settings.d/20-b.json none '{"allowManagedHooksOnly": false}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
+  refute_contains " $(jcodes warnings) " " hooks_managed_only "
+
+  managed_settings managed-settings.d/10-a.json none '{"allowManagedHooksOnly": false}'
+  managed_settings managed-settings.d/20-b.json none '{"allowManagedHooksOnly": true}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_warning hooks_managed_only
+}
+
+@test "under allowManagedHooksOnly, managed settings enable the plugin only by its full id" {
+  # Claude Code matches plugin@marketplace, so the same name from another
+  # marketplace leaves the installed plugin blocked.
+  install_plugin_records
+  managed_settings managed-settings.json none '{"allowManagedHooksOnly": true, "enabledPlugins": {"tmux-agent-panes@another": true}}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_warning hooks_managed_only
+
+  # With no install to compare against, a managed entry still says the plugin
+  # is enabled but not installed.
+  rm "$HOME/.claude/plugins/installed_plugins.json"
+  echo '{}' > "$HOME/.claude/settings.json"
+  managed_settings managed-settings.json none '{"enabledPlugins": {"tmux-agent-panes@picnicai": true}}'
+  doctor_json
+  assert_problem plugin_not_installed
+  assert_contains "$(jmessage problems plugin_not_installed)" "enabled in $TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.json but not installed"
+}
+
 # A git checkout at $1 with a subdirectory `sub`, both with a .claude folder.
 make_checkout() {
   mkdir -p "$1/.claude" "$1/sub/.claude"

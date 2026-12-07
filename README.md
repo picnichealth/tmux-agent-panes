@@ -269,10 +269,11 @@ Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has n
 - settings given on Claude Code's command line with `--settings`, or left out with `--setting-sources`
 - `enabledPlugins` in the settings of a directory added with `--add-dir` or `/add-dir`
 - the settings of a directory a session moved to with `/cd`, or of a worktree session started from Claude Code's desktop app
-- managed settings that MDM or the claude.ai admin console deliver, rather than a file in the system directory
+- managed settings that MDM or the claude.ai admin console deliver, rather than a file in the system directory. When either one delivers a policy, Claude Code by default ignores the managed settings files, which `doctor` still reads
 - whether you trusted a Codex hook, or a project's Claude Code, Grok or Cursor hooks
 - an Antigravity hook in an installed plugin, and Cursor's team and enterprise hooks
 - Grok's compatibility with Claude Code or Cursor turned off in the environment Grok starts with, when it differs from the one `doctor` runs in
+- Grok's managed config files, `managed_config.toml` and `requirements.toml` in `~/.grok` or `/etc/grok`: a save hook in one of them, and `allow_managed_hooks_only`, which keeps Grok from running every other hook
 
 Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they record session ids, directories and conversation titles. They are machine-local on purpose: a session id only resolves against that machine's transcripts.
 

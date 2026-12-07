@@ -652,6 +652,20 @@ EOF
   refute_contains "$output" "no SessionStart hook or plugin found for it"
 }
 
+@test "a listed config directory's save hook follows the last managed allowManagedHooksOnly" {
+  mkdir -p "$WORK" "$(SNAPSHOT_DIR)" "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.d"
+  list_config_dirs "$WORK"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$WORK/settings.json"
+  printf '{"allowManagedHooksOnly": true}\n' > "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.d/10-a.json"
+  doctor_json
+  assert_warning config_dir_no_save_hook
+
+  printf '{"allowManagedHooksOnly": false}\n' > "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.d/20-b.json"
+  doctor_json
+  refute_contains " $(jcodes warnings) " " config_dir_no_save_hook "
+}
+
 @test "doctor warns when panes inherit a CLAUDE_CONFIG_DIR, because a default pane then comes back on it" {
   mkdir -p "$WORK" "$(SNAPSHOT_DIR)"
   list_config_dirs "$WORK"

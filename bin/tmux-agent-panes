@@ -3601,8 +3601,8 @@ PY
 #                               <left out> names, when every other file's do too
 #   disable <file> <true|false> a settings file that sets disableAllHooks
 #   managed-disable <file> <true|false>  the same, for a managed settings file
-#   managed-only <file>         a managed settings file that sets
-#                               allowManagedHooksOnly to true
+#   managed-only <file> <true|false>  a managed settings file that sets
+#                               allowManagedHooksOnly
 #   enabled <file> <true|false> a settings file that turns the plugin on or off
 #   managed-enabled <file> <true|false>  the same, for a managed settings file
 #   installed <id> <version> <scope> <here>  the plugin, from Claude Code's
@@ -3683,6 +3683,7 @@ seen = set()
 saving = []  # each settings file with a save hook, its save hooks, and whether it is managed
 disable_all = None  # disableAllHooks after precedence, and whether a managed file set it
 managed_only = False
+managed_enabled = []  # each managed file's enabledPlugins entry for this tool, reported below
 for f, is_managed in [(f, False) for f in files] + [(f, True) for f in managed]:
     tag = "managed-" if is_managed else ""
     first = os.path.realpath(f) not in seen
@@ -3714,15 +3715,20 @@ for f, is_managed in [(f, False) for f in files] + [(f, True) for f in managed]:
         print(f"{tag}disable\t{f}\t{str(d['disableAllHooks']).lower()}")
         disable_all = (d["disableAllHooks"], is_managed)
     # Claude Code's settings reference gives allowManagedHooksOnly a managed
-    # scope, and applies the strictest value any managed source sets.
-    if is_managed and d.get("allowManagedHooksOnly") is True:
-        print(f"managed-only\t{f}")
-        managed_only = True
+    # scope. Its managed settings page merges the managed files in order, and
+    # a later file's single value replaces an earlier one's, so the last file
+    # that sets it decides.
+    if is_managed and isinstance(d.get("allowManagedHooksOnly"), bool):
+        print(f"managed-only\t{f}\t{str(d['allowManagedHooksOnly']).lower()}")
+        managed_only = d["allowManagedHooksOnly"]
     plugins = d.get("enabledPlugins")
     if isinstance(plugins, dict):
         for k, v in plugins.items():
             if ours(k) and isinstance(v, bool):
-                print(f"{tag}enabled\t{f}\t{str(v).lower()}")
+                if is_managed:
+                    managed_enabled.append((f, k, v))
+                else:
+                    print(f"enabled\t{f}\t{str(v).lower()}")
 # Which save hooks run. Claude Code's settings reference says disableAllHooks
 # in managed settings turns off every hook, managed ones included, and in any
 # other file turns off every hook but the managed ones. allowManagedHooksOnly
@@ -3757,9 +3763,19 @@ for k, entries in records.items():
             applies = e.get("scope") == "user" or (
                 isinstance(path, str) and os.path.realpath(path) in here)
             found.append((applies, k, e))
+installed_id = None
 if found:
-    applies, k, e = sorted(found, key=lambda x: not x[0])[0]
-    print(f"installed\t{k}\t{e.get('version') or ''}\t{e.get('scope') or ''}\t{'yes' if applies else 'no'}")
+    applies, installed_id, e = sorted(found, key=lambda x: not x[0])[0]
+    print(f"installed\t{installed_id}\t{e.get('version') or ''}\t{e.get('scope') or ''}\t{'yes' if applies else 'no'}")
+# Claude Code's settings reference says managed settings force a plugin on by
+# its full plugin@marketplace id, and a plugin with the same name from another
+# marketplace stays blocked. So with the plugin installed, a managed entry
+# counts only for the installed id. With none installed, each one is reported,
+# so doctor can say the plugin is enabled but not installed. They come after
+# every other file's, which they override.
+for mf, mk, mv in managed_enabled:
+    if installed_id is None or mk == installed_id:
+        print(f"managed-enabled\t{mf}\t{str(mv).lower()}")
 PY
 }
 
@@ -3770,7 +3786,9 @@ PY
 # *.json file in managed-settings.d, in alphabetical order, leaving out hidden
 # files. TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR takes the directory's place, for
 # the tests. Managed settings that MDM or the claude.ai admin console deliver
-# aren't files here, and aren't read.
+# aren't files here, and aren't read. When either one delivers a policy, the
+# managed settings page says Claude Code by default uses that source and
+# ignores these files. doctor can't tell, so it reads them anyway.
 claude_managed_files() {
   local dir="${TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR:-}" f
   if [ -z "$dir" ]; then
@@ -3810,7 +3828,8 @@ claude_save_triggers() {
       "disable$tab"*"${tab}false") off=false ;;
       "managed-disable$tab"*"${tab}true") off=true; offm=1 ;;
       "managed-disable$tab"*"${tab}false") off=false ;;
-      "managed-only$tab"*) monly=1 ;;
+      "managed-only$tab"*"${tab}true") monly=1 ;;
+      "managed-only$tab"*"${tab}false") monly=0 ;;
       "enabled$tab"*"${tab}true") enabled=true; forced="" ;;
       "enabled$tab"*"${tab}false") enabled=false; forced="" ;;
       "managed-enabled$tab"*"${tab}true") enabled=true; forced=true ;;
@@ -4291,7 +4310,7 @@ cmd_doctor() {
       conditional) conditional_hooks+="$a"$'\n' ;;
       disable) hooks_off="$b"; hooks_off_in="$a"; hooks_off_managed=0 ;;
       managed-disable) hooks_off="$b"; hooks_off_in="$a"; hooks_off_managed=1 ;;
-      managed-only) managed_only_in="$a" ;;
+      managed-only) if [ "$b" = true ]; then managed_only_in="$a"; else managed_only_in=""; fi ;;
       unreadable) say_warn settings_unreadable "${a/#$HOME/$tilde} is not valid JSON — its hooks and plugin settings can't be checked, and Claude Code may not apply them" ;;
       # Later files take precedence, as they do in Claude Code: local over
       # project over user.
@@ -4475,10 +4494,14 @@ cmd_doctor() {
   # the project. Its hooks page says it also reads Cursor's .cursor/hooks.json
   # and Claude Code's settings files, unless that compatibility is turned off,
   # so a save hook found above can serve Grok too. Which Cursor files it reads
-  # isn't on the page: doctor reads the user's ~/.cursor/hooks.json and the one
-  # in this directory, as Cursor itself does. A project is taken to be this
-  # directory, and the root of its git checkout. Only asked about on a machine
-  # that has Grok at all.
+  # isn't on the page: doctor reads the user's ~/.cursor/hooks.json and a
+  # project's .cursor/hooks.json, which Cursor's hooks page puts at the
+  # project's root. A project is taken to be this directory, and the root of
+  # its git checkout. Grok's hooks guide also reads hooks from
+  # managed_config.toml and requirements.toml, in $GROK_HOME or /etc/grok,
+  # where an organization can set allow_managed_hooks_only to run only those.
+  # doctor reads neither, so under that policy it counts a hook Grok skips.
+  # Only asked about on a machine that has Grok at all.
   # hook_grok and hook_agy are for --json: whether a save trigger runs for a
   # session of that kind, Grok's own or the one in Claude Code's settings.
   local grok_dir grok_hook="" grok_project="" grok_cursor="" hook_grok=0 hook_agy=0
@@ -4491,7 +4514,7 @@ cmd_doctor() {
     [ -n "$grok_hook" ] ||
       grok_project="$(save_trigger_in hooks-json "${grok_project_files[@]}" || true)"
     if [ -z "$grok_hook" ] && [ -z "$grok_project" ] && ! grok_compat_off cursor "$grok_dir/config.toml"; then
-      grok_cursor="$(save_trigger_in cursor-json "$HOME/.cursor/hooks.json" "$PWD/.cursor/hooks.json" || true)"
+      grok_cursor="$(save_trigger_in cursor-json "$HOME/.cursor/hooks.json" "$PWD/.cursor/hooks.json" ${top:+"$top/.cursor/hooks.json"} || true)"
     fi
     if [ -n "$grok_hook" ]; then
       hook_grok=1

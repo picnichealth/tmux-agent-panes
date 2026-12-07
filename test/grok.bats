@@ -519,6 +519,20 @@ PY
   [ "$(jget hooks.grok)" = false ]
 }
 
+@test "from a subdirectory, doctor finds a save hook in Cursor's hooks file at the checkout's root" {
+  # Cursor's hooks page puts a project's file at <project-root>/.cursor/hooks.json.
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
+  project="$BATS_TEST_TMPDIR/project"
+  mkdir -p "$project/.cursor" "$project/sub"
+  git -C "$project" init -q
+  printf '{"version":1,"hooks":{"sessionStart":[{"command":"%s save"}]}}\n' "$TOOL" > "$project/.cursor/hooks.json"
+  cd "$project/sub"
+  doctor_json
+  assert_warning grok_hook_via_cursor
+  [ "$(jget hooks.grok)" = true ]
+  assert_contains "$(jmessage warnings grok_hook_via_cursor)" "it runs the save hook in $project/.cursor/hooks.json, Cursor's hooks file"
+}
+
 @test "doctor doesn't count the Claude Code save hook for Grok when Grok's Claude compatibility is off" {
   mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
   printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
