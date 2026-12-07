@@ -3624,7 +3624,9 @@ claude_save_triggers() {
 # for a CLI other than Claude Code, or nothing. $1 says how to read them:
 #   hooks-json   a hooks file in Claude Code's shape, {"hooks": {"SessionStart":
 #                [...]}}, as Codex and Grok read
-#   agy-json     Antigravity's hooks file, {"<name>": {"SessionStart": [...]}}
+#   agy-json     Antigravity's hooks file, {"<name>": {"SessionStart": [...]}}.
+#                A named hook with "enabled": false doesn't run, as
+#                Antigravity's hooks page says, so it isn't a trigger.
 #   toml         a config.toml with hooks under [[hooks.SessionStart]], as
 #                Codex and Grok read. It is read line by line, because Python
 #                reads TOML only from 3.11 on.
@@ -3658,7 +3660,8 @@ def json_entries(path):
     if not isinstance(d, dict):
         return []
     if how == "agy-json":
-        lists = [v.get("SessionStart") for v in d.values() if isinstance(v, dict)]
+        lists = [v.get("SessionStart") for v in d.values()
+                 if isinstance(v, dict) and v.get("enabled") is not False]
     else:
         hooks = d.get("hooks")
         lists = [hooks.get("SessionStart")] if isinstance(hooks, dict) else []

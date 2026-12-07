@@ -362,6 +362,27 @@ PY
   assert_contains "$output" "--    Antigravity SessionStart save trigger not installed"
 }
 
+@test "doctor doesn't count a hook that Antigravity's hooks file disables" {
+  # Antigravity's hooks page puts `enabled` on each named hook, beside its
+  # events, and says false disables the hook without removing it.
+  mkdir -p "$(agy_dir)" "$HOME/.gemini/config" "$(SNAPSHOT_DIR)"
+  printf '{"tmux-agent-panes":{"enabled":false,"SessionStart":[{"type":"command","command":"%s save"}]}}\n' \
+    "$TOOL" > "$HOME/.gemini/config/hooks.json"
+  run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "--    Antigravity SessionStart save trigger not installed"
+  doctor_json
+  [ "$(jget hooks.antigravity)" = false ]
+
+  # Another hook that is on still counts, and so does one marked enabled.
+  for other in '' '"enabled":true,'; do
+    printf '{"off":{"enabled":false,"SessionStart":[{"type":"command","command":"%s save"}]},"on":{%s"SessionStart":[{"type":"command","command":"%s save"}]}}\n' \
+      "$TOOL" "$other" "$TOOL" > "$HOME/.gemini/config/hooks.json"
+    run tap doctor
+    assert_contains "$output" "ok    Antigravity save trigger installed in ~/.gemini/config/hooks.json"
+  done
+}
+
 @test "doctor says nothing about Antigravity on a machine without it" {
   mkdir -p "$(SNAPSHOT_DIR)"
   run tap doctor
