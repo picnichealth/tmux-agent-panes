@@ -4,6 +4,8 @@ Issues and pull requests are welcome. For a larger change, open an issue first, 
 
 Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
 
+Contributions are licensed under the repository's [MIT license](LICENSE).
+
 ## Before you open a pull request
 
 - **Run the test suite, and add a test for what you change.** The README's [Testing](README.md#testing) section says how to run it.
