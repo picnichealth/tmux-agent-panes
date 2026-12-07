@@ -1258,6 +1258,20 @@ ROWS
   refute_contains "$output" "the hook and the timer are both not firing"
 }
 
+@test "doctor says a live session missing from the snapshot may run in another tmux server (macOS)" {
+  [ "$(uname)" = Darwin ] || skip "on Linux doctor reads the server from /proc"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  tmux -L tap-other new-session -d -s other -c "$HOME" "claude --resume $b"
+  wait_until 10 claude_running "$b"
+  run tap doctor
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "or they run in another tmux server, which doctor can't tell on macOS"
+}
+
 @test "doctor --json prints JSON for a snapshot whose format is NaN, Infinity or true, and no counts for one it can't read" {
   mkdir -p "$(SNAPSHOT_DIR)"
   for v in NaN Infinity 1e400 true; do

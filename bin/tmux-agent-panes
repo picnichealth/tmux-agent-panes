@@ -4947,6 +4947,11 @@ elif missing:
     if elsewhere:
         hint = (f"        {len(elsewhere)} of them run in another tmux server than this one — tmux-agent-panes "
                 "saves one server, and a save of either server replaces the snapshot of the other")
+    elif os.uname().sysname == "Darwin":
+        # macOS doesn't let doctor read another process's environment, where
+        # the TMUX variable names the server a session runs in.
+        hint = ("        run `save` — or the hook and the timer are both not firing, or they run in "
+                "another tmux server, which doctor can't tell on macOS")
     else:
         hint = "        run `save` — or the hook and the timer are both not firing"
     # The marker turns the hook and the timer off on purpose, so a session
