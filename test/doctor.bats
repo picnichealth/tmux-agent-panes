@@ -1091,38 +1091,56 @@ PY
   assert_problem timer_bad_interval
 }
 
-@test "doctor --json counts the timers it can see, once each" {
-  # A stand-in ps lists two timers, a forked subshell of one of them, an
-  # editor open on the timer's script, and a `status` call.
+# A stand-in ps on PATH that prints the file $HOME/ps-fixture for the
+# listing timer_count asks for, and runs the real ps otherwise. In the
+# fixture, @me stands for this user's id and @other for another user's.
+ps_fixture() {
+  local real_ps me other
   real_ps="$(command -v ps)"
+  me="$(id -u)"
+  other=$((me + 1))
   mkdir -p "$HOME/psbin"
-  cat > "$HOME/ps-fixture" <<'ROWS'
-  101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run
-  102   101 bash /opt/a/bin/tmux-agent-panes-daemon _run
-  201     1 bash tmux-agent-panes-daemon _run
-  301     1 vim /opt/a/bin/tmux-agent-panes-daemon _run
-  401     1 bash /opt/a/bin/tmux-agent-panes-daemon status
-ROWS
-  printf '#!/bin/sh\nif [ "$*" = "-A -ww -o pid= -o ppid= -o args=" ]; then cat "%s"; exit 0; fi\nexec "%s" "$@"\n' \
+  sed -e "s/@me/$me/" -e "s/@other/$other/" > "$HOME/ps-fixture"
+  printf '#!/bin/sh\nif [ "$*" = "-A -ww -o uid= -o pid= -o ppid= -o args=" ]; then cat "%s"; exit 0; fi\nexec "%s" "$@"\n' \
     "$HOME/ps-fixture" "$real_ps" > "$HOME/psbin/ps"
   chmod +x "$HOME/psbin/ps"
+}
+
+@test "doctor --json counts this user's timers it can see, once each" {
+  # Two timers, a forked subshell of one of them, an editor open on the
+  # timer's script, a `status` call, and another user's timer.
+  ps_fixture <<'ROWS'
+  @me    101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run
+  @me    102   101 bash /opt/a/bin/tmux-agent-panes-daemon _run
+  @me    201     1 bash tmux-agent-panes-daemon _run
+  @me    301     1 vim /opt/a/bin/tmux-agent-panes-daemon _run
+  @me    401     1 bash /opt/a/bin/tmux-agent-panes-daemon status
+  @other 501     1 bash /opt/c/bin/tmux-agent-panes-daemon _run
+ROWS
   PATH="$HOME/psbin:$PATH" doctor_json
   [ "$(jget timer.count)" = 2 ]
 }
 
-@test "plain doctor says when more than one timer runs" {
-  # The stand-in ps from the test above, listing two timers.
-  real_ps="$(command -v ps)"
-  mkdir -p "$HOME/psbin"
-  printf '  101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run\n  201     1 bash /opt/b/bin/tmux-agent-panes-daemon _run\n' \
-    > "$HOME/ps-fixture"
-  printf '#!/bin/sh\nif [ "$*" = "-A -ww -o pid= -o ppid= -o args=" ]; then cat "%s"; exit 0; fi\nexec "%s" "$@"\n' \
-    "$HOME/ps-fixture" "$real_ps" > "$HOME/psbin/ps"
-  chmod +x "$HOME/psbin/ps"
+@test "plain doctor says when more than one of this user's timers runs" {
+  ps_fixture <<'ROWS'
+  @me    101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run
+  @me    201     1 bash /opt/b/bin/tmux-agent-panes-daemon _run
+ROWS
   PATH="$HOME/psbin:$PATH" run tap doctor
-  assert_contains "$output" "2 timers are running, counting every copy of the tool and every user"
+  assert_contains "$output" "2 timers are running, counting every copy of the tool"
   PATH="$HOME/psbin:$PATH" doctor_json
   [ "$(jget timer.count)" = 2 ]
+
+  # Another user's timer beside one of this user's isn't a second timer.
+  ps_fixture <<'ROWS'
+  @me    101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run
+  @other 201     1 bash /opt/b/bin/tmux-agent-panes-daemon _run
+ROWS
+  PATH="$HOME/psbin:$PATH" run tap doctor
+  refute_contains "$output" "timers are running"
+  assert_contains "$output" "tmux-agent-panes doctor"
+  PATH="$HOME/psbin:$PATH" doctor_json
+  [ "$(jget timer.count)" = 1 ]
 }
 
 @test "with the opt-out marker, a live session missing from the snapshot is a warning" {
