@@ -539,6 +539,9 @@ PY
   mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
   project="$BATS_TEST_TMPDIR/project"
   mkdir -p "$project/.cursor" "$project/sub"
+  # git gives the checkout's root with its symlinks resolved, and on macOS the
+  # temporary directory is under /var, a link to /private/var.
+  project="$(cd "$project" && pwd -P)"
   git -C "$project" init -q
   printf '{"version":1,"hooks":{"sessionStart":[{"command":"%s save"}]}}\n' "$TOOL" > "$project/.cursor/hooks.json"
   cd "$project/sub"
