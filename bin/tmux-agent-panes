@@ -25,11 +25,12 @@
 #     grok_pane_unidentified antigravity_pane_unidentified
 #     snapshot_unlisted_config_dir snapshot_check_failed leftover_locks
 #   warning codes: not_on_path path_identical_copy plugin_disabled
-#     plugin_other_project no_save_hook hooks_disabled save_hook_matcher_narrow
-#     save_hook_has_if
+#     plugin_other_project no_save_hook hooks_disabled hooks_managed_only
+#     save_hook_matcher_narrow save_hook_has_if
 #     config_dirs_line_unneeded config_dir_no_save_hook
 #     config_dirs_share_sessions_told_apart codex_hook_missing grok_hook_missing
-#     antigravity_hook_missing grok_hook_via_claude timer_not_running opted_out
+#     antigravity_hook_missing grok_hook_via_claude grok_hook_via_cursor
+#     timer_not_running opted_out
 #     no_snapshot_dir snapshot_missing legacy_snapshots sessions_outside_tmux
 #     sessions_not_in_snapshot_opted_out lock_scan_failed
 #
@@ -3537,6 +3538,7 @@ PY
 # tab-separated line each:
 #   hook <file>                 a settings file whose SessionStart hooks run
 #                               tmux-agent-panes
+#   managed-hook <file>         the same, for a managed settings file
 #   conditional <file>          a settings file with a SessionStart hook that
 #                               runs tmux-agent-panes and has an `if` field,
 #                               which stops it running
@@ -3544,14 +3546,20 @@ PY
 #                               leave out clear, compact, resume or fork, which
 #                               <left out> names, when every other file's do too
 #   disable <file> <true|false> a settings file that sets disableAllHooks
+#   managed-disable <file> <true|false>  the same, for a managed settings file
+#   managed-only <file>         a managed settings file that sets
+#                               allowManagedHooksOnly to true
 #   enabled <file> <true|false> a settings file that turns the plugin on or off
+#   managed-enabled <file> <true|false>  the same, for a managed settings file
 #   installed <id> <version> <scope> <here>  the plugin, from Claude Code's
 #                               install record. <here> is yes for an install for
 #                               the user, or for the project in one of the
 #                               directories in $1, and no otherwise.
 #   unreadable <file>           a settings file that isn't valid JSON
 # $1 is Claude Code's install record, $2 the project directories, one per
-# line, and the rest are the settings files. Only the SessionStart entries
+# line, and the rest are the settings files, in the order Claude Code applies
+# them. After an argument --managed come the managed settings files, which
+# take precedence over all of them. Only the SessionStart entries
 # under the `hooks` key are searched for a hook. A hook on another event, such
 # as Stop, doesn't save when a session starts, and the plugin's
 # `enabledPlugins` and `extraKnownMarketplaces` entries name this tool too.
@@ -3613,11 +3621,16 @@ def left_out(m):
 def listed(names):
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
-installed, projects, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+installed, projects, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+files = args[:args.index("--managed")] if "--managed" in args else args
+managed = args[len(files) + 1:]
 here = {os.path.realpath(p) for p in projects.splitlines() if p}
 seen = set()
-saving = []  # each settings file with a save hook, and its save hooks
-for f in files:
+saving = []  # each settings file with a save hook, its save hooks, and whether it is managed
+disable_all = None  # disableAllHooks after precedence, and whether a managed file set it
+managed_only = False
+for f, is_managed in [(f, False) for f in files] + [(f, True) for f in managed]:
+    tag = "managed-" if is_managed else ""
     first = os.path.realpath(f) not in seen
     seen.add(os.path.realpath(f))
     if not os.path.isfile(f):
@@ -3635,8 +3648,8 @@ for f in files:
     ours_groups = [g for g in groups if isinstance(g, dict)
                    and any("tmux-agent-panes" in s for s in commands(g))] if isinstance(groups, list) else []
     if first and ours_groups:
-        print(f"hook\t{f}")
-        saving.append((f, ours_groups))
+        print(f"{tag}hook\t{f}")
+        saving.append((f, ours_groups, is_managed))
     if first and isinstance(groups, list) and any(
             isinstance(g, dict) and any("tmux-agent-panes" in s for s in commands(g, True))
             for g in groups):
@@ -3644,19 +3657,33 @@ for f in files:
     # Claude Code applies the value left after settings precedence, so a
     # later file's value is reported too, as for the plugin's setting below.
     if isinstance(d.get("disableAllHooks"), bool):
-        print(f"disable\t{f}\t{str(d['disableAllHooks']).lower()}")
+        print(f"{tag}disable\t{f}\t{str(d['disableAllHooks']).lower()}")
+        disable_all = (d["disableAllHooks"], is_managed)
+    # Claude Code's settings reference gives allowManagedHooksOnly a managed
+    # scope, and applies the strictest value any managed source sets.
+    if is_managed and d.get("allowManagedHooksOnly") is True:
+        print(f"managed-only\t{f}")
+        managed_only = True
     plugins = d.get("enabledPlugins")
     if isinstance(plugins, dict):
         for k, v in plugins.items():
             if ours(k) and isinstance(v, bool):
-                print(f"enabled\t{f}\t{str(v).lower()}")
+                print(f"{tag}enabled\t{f}\t{str(v).lower()}")
+# Which save hooks run. Claude Code's settings reference says disableAllHooks
+# in managed settings turns off every hook, managed ones included, and in any
+# other file turns off every hook but the managed ones. allowManagedHooksOnly
+# also leaves only the managed ones.
+if disable_all and disable_all[0] and disable_all[1]:
+    saving = []
+elif (disable_all and disable_all[0]) or managed_only:
+    saving = [s for s in saving if s[2]]
 # A start is left out only when every save hook in every settings file leaves
 # it out, so one hook on startup and another on clear, compact, resume and
 # fork cover those starts between them, in one file or in two.
-every = [g for _, saves in saving for g in saves]
+every = [g for _, saves, _ in saving for g in saves]
 missed = [n for n in IN_PANE
           if every and all(n in left_out(g.get("matcher")) for g in every)]
-for f, saves in saving if missed else []:
+for f, saves, _ in saving if missed else []:
     matchers = "', '".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(g.get("matcher"))) for g in saves)
     print(f"narrow\t{f}\t{matchers}\t{listed(missed)}")
 try:
@@ -3682,6 +3709,28 @@ if found:
 PY
 }
 
+# The managed settings files Claude Code reads on this machine, one on each
+# line, in the order it merges them. Claude Code's managed settings page puts
+# them in a system directory, /Library/Application Support/ClaudeCode on
+# macOS and /etc/claude-code on Linux: managed-settings.json first, then each
+# *.json file in managed-settings.d, in alphabetical order, leaving out hidden
+# files. TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR takes the directory's place, for
+# the tests. Managed settings that MDM or the claude.ai admin console deliver
+# aren't files here, and aren't read.
+claude_managed_files() {
+  local dir="${TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR:-}" f
+  if [ -z "$dir" ]; then
+    case "$UNAME" in
+      Darwin) dir="/Library/Application Support/ClaudeCode" ;;
+      *) dir="/etc/claude-code" ;;
+    esac
+  fi
+  [ ! -f "$dir/managed-settings.json" ] || printf '%s\n' "$dir/managed-settings.json"
+  for f in "$dir/managed-settings.d"/*.json; do
+    [ ! -f "$f" ] || printf '%s\n' "$f"
+  done
+}
+
 # True when the plugin's hook runs for a session. $1 is the plugin's install
 # record, or nothing when it isn't installed. An install for the user, or for
 # this project, which its entry names by its path ($2 is yes), is on unless a
@@ -3695,31 +3744,84 @@ plugin_counts() {
 # one word on each line: "hook", "plugin", and "unreadable" when the
 # directory's own settings file, the first one given, isn't valid JSON. The
 # arguments are claude_hook_sources's. A later settings file overrides an
-# earlier one, as in cmd_doctor.
+# earlier one, and a managed one overrides them all, as in cmd_doctor, which
+# gives the rules.
 claude_save_triggers() {
-  local line hook=0 installed="" here=no enabled="" off="" tab=$'\t'
+  local line hook=0 mhook=0 installed="" here=no enabled="" forced="" off="" offm=0 monly=0 tab=$'\t'
   while IFS= read -r line; do
     case "$line" in
       "hook$tab"*) hook=1 ;;
-      "disable$tab"*"${tab}true") off=true ;;
+      "managed-hook$tab"*) mhook=1 ;;
+      "disable$tab"*"${tab}true") off=true; offm=0 ;;
       "disable$tab"*"${tab}false") off=false ;;
-      "enabled$tab"*"${tab}true") enabled=true ;;
-      "enabled$tab"*"${tab}false") enabled=false ;;
+      "managed-disable$tab"*"${tab}true") off=true; offm=1 ;;
+      "managed-disable$tab"*"${tab}false") off=false ;;
+      "managed-only$tab"*) monly=1 ;;
+      "enabled$tab"*"${tab}true") enabled=true; forced="" ;;
+      "enabled$tab"*"${tab}false") enabled=false; forced="" ;;
+      "managed-enabled$tab"*"${tab}true") enabled=true; forced=true ;;
+      "managed-enabled$tab"*"${tab}false") enabled=false; forced="" ;;
       "installed$tab"*"${tab}yes") installed=1; here=yes ;;
       "installed$tab"*) installed=1; here=no ;;
       "unreadable$tab$3") echo unreadable ;;
     esac
   done < <(claude_hook_sources "$@")
-  # disableAllHooks turns off the hooks in settings files and the plugin's.
-  [ "$off" != true ] || return 0
-  [ "$hook" -eq 0 ] || echo hook
-  ! plugin_counts "$installed" "$here" "$enabled" || echo plugin
+  # disableAllHooks in managed settings turns off every hook. Elsewhere, and
+  # allowManagedHooksOnly, it leaves the managed hooks and a plugin that
+  # managed settings enable.
+  local others_off=0
+  if [ "$off" = true ]; then
+    [ "$offm" -eq 0 ] || return 0
+    others_off=1
+  fi
+  [ "$monly" -eq 0 ] || others_off=1
+  if [ "$mhook" -eq 1 ] || { [ "$hook" -eq 1 ] && [ "$others_off" -eq 0 ]; }; then echo hook; fi
+  if plugin_counts "$installed" "$here" "$enabled" && { [ "$others_off" -eq 0 ] || [ "$forced" = true ]; }; then
+    echo plugin
+  fi
+  return 0
+}
+
+# True when Grok's compatibility with $1, claude or cursor, is off for hooks,
+# so Grok doesn't run the hooks in that CLI's files. Grok's settings reference
+# says `hooks = false` under [compat.claude] or [compat.cursor] in Grok's
+# config.toml, $2, turns it off, and so does GROK_CLAUDE_HOOKS_ENABLED or
+# GROK_CURSOR_HOOKS_ENABLED set to false or 0. The page doesn't say which wins
+# when both are set, so either one turning it off counts. The variable is read
+# from doctor's own environment, which is the one Grok gets only when you start
+# both from the same shell.
+grok_compat_off() {
+  "$PY_BIN" -I - "$1" "$2" <<'PY'
+import os, re, sys
+which, path = sys.argv[1:3]
+if os.environ.get(f"GROK_{which.upper()}_HOOKS_ENABLED", "").strip().lower() in ("0", "false"):
+    sys.exit(0)
+try:
+    lines = open(path, errors="replace").read().split("\n")
+except OSError:
+    sys.exit(1)
+table = ""
+for line in lines:
+    line = line.strip()
+    header = re.fullmatch(r"\[([^\[\]]*)\](\s*#.*)?", line)
+    if header:
+        table = re.sub(r"[\s\"']", "", header.group(1))
+        continue
+    m = re.fullmatch(r"([A-Za-z0-9_.\"' -]+?)\s*=\s*(true|false)(\s*#.*)?", line)
+    if m:
+        key = re.sub(r"[\s\"']", "", m.group(1))
+        if (table + "." + key if table else key) == f"compat.{which}.hooks":
+            sys.exit(0 if m.group(2) == "false" else 1)
+sys.exit(1)
+PY
 }
 
 # The first of files $2… that holds a SessionStart hook naming tmux-agent-panes,
 # for a CLI other than Claude Code, or nothing. $1 says how to read them:
 #   hooks-json   a hooks file in Claude Code's shape, {"hooks": {"SessionStart":
 #                [...]}}, as Codex and Grok read
+#   cursor-json  Cursor's hooks file, {"hooks": {"sessionStart": [...]}}, which
+#                Grok reads with Cursor's names for the events
 #   agy-json     Antigravity's hooks file, {"<name>": {"SessionStart": [...]}}.
 #                A named hook with "enabled": false doesn't run, as
 #                Antigravity's hooks page says, so it isn't a trigger.
@@ -3758,6 +3860,9 @@ def json_entries(path):
     if how == "agy-json":
         lists = [v.get("SessionStart") for v in d.values()
                  if isinstance(v, dict) and v.get("enabled") is not False]
+    elif how == "cursor-json":
+        hooks = d.get("hooks")
+        lists = [hooks.get(k) for k in ("sessionStart", "SessionStart")] if isinstance(hooks, dict) else []
     else:
         hooks = d.get("hooks")
         lists = [hooks.get("SessionStart")] if isinstance(hooks, dict) else []
@@ -4091,15 +4196,22 @@ cmd_doctor() {
   #     and later read it there. doctor doesn't check the version, so it reads
   #     the file either way. Outside git, and when that root is $HOME, the
   #     local file is read from this directory only.
+  #   - the managed settings files, which take precedence over the rest:
+  #     see claude_managed_files.
   # The page also keeps the local file in the starting directory when the
   # root, or its .git or .claude entry, belongs to another user. doctor
   # doesn't check that.
-  local hook_found=0 kind a b c d plugin_installed="" plugin_here="" plugin_enabled="" plugin_enabled_in=""
+  local hook_found=0 kind a b c d plugin_installed="" plugin_here="" plugin_enabled="" plugin_enabled_in="" plugin_forced=""
   # The settings files whose SessionStart hooks save, the ones of those whose
   # matcher leaves out a session start, and disableAllHooks as the last file
   # that sets it leaves it. They are reported once every file is read, because
   # a later file can turn every hook off.
   local hook_files="" narrow_hooks="" conditional_hooks="" hooks_off="" hooks_off_in="" settings_hook=0
+  # The same for managed settings: the files whose save hooks run, whether
+  # the disableAllHooks above comes from one, and the one that sets
+  # allowManagedHooksOnly.
+  local managed_hook_files="" hooks_off_managed=0 managed_only_in="" managed_files=()
+  while IFS= read -r a; do managed_files+=("$a"); done < <(claude_managed_files)
   local git_out top="" common="" main_root="" local_root="$PWD" projects
   local settings_files=("$HOME/.claude/settings.json" "$PWD/.claude/settings.json" "$PWD/.claude/settings.local.json")
   # git prints the checkout's top, then its shared git directory, relative to
@@ -4120,21 +4232,42 @@ cmd_doctor() {
   while IFS=$'\t' read -r kind a b c d; do
     case "$kind" in
       hook) hook_files+="$a"$'\n' ;;
+      managed-hook) managed_hook_files+="$a"$'\n' ;;
       narrow) narrow_hooks+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
       conditional) conditional_hooks+="$a"$'\n' ;;
-      disable) hooks_off="$b"; hooks_off_in="$a" ;;
+      disable) hooks_off="$b"; hooks_off_in="$a"; hooks_off_managed=0 ;;
+      managed-disable) hooks_off="$b"; hooks_off_in="$a"; hooks_off_managed=1 ;;
+      managed-only) managed_only_in="$a" ;;
       unreadable) say_warn settings_unreadable "${a/#$HOME/$tilde} is not valid JSON — its hooks and plugin settings can't be checked, and Claude Code may not apply them" ;;
       # Later files take precedence, as they do in Claude Code: local over
       # project over user.
-      enabled) plugin_enabled="$b"; plugin_enabled_in="$a" ;;
+      enabled) plugin_enabled="$b"; plugin_enabled_in="$a"; plugin_forced="" ;;
+      managed-enabled) plugin_enabled="$b"; plugin_enabled_in="$a"; plugin_forced="$b" ;;
       installed) plugin_installed="$a${b:+ $b}${c:+, $c scope}"; plugin_here="$d" ;;
     esac
-  done < <(claude_hook_sources "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$HOME/.claude/plugins}/installed_plugins.json" "$projects" "${settings_files[@]}")
-  # Claude Code's settings reference says disableAllHooks, outside managed
-  # settings, turns off the hooks in user, project and local settings and the
-  # plugins' hooks.
+  done < <(claude_hook_sources "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$HOME/.claude/plugins}/installed_plugins.json" "$projects" "${settings_files[@]}" \
+    --managed ${managed_files[@]+"${managed_files[@]}"})
+  # Claude Code's settings reference says disableAllHooks in managed settings
+  # turns off every hook, managed ones included. In any other file it turns
+  # off the hooks in user, project and local settings and the plugins' hooks,
+  # and leaves the managed hooks and a plugin that managed settings enable.
+  # allowManagedHooksOnly, which only managed settings can set, leaves the
+  # same ones. others_off is 1 when only those run, and all_off when none do.
+  local all_off=0 others_off=0
+  if [ "$hooks_off" = true ]; then
+    others_off=1
+    [ "$hooks_off_managed" -eq 0 ] || all_off=1
+  fi
+  [ -z "$managed_only_in" ] || others_off=1
   [ -z "$hook_files" ] || settings_hook=1
-  if [ "$hooks_off" != true ]; then
+  if [ "$all_off" -eq 0 ]; then
+    while IFS= read -r a; do
+      [ -n "$a" ] || continue
+      hook_found=1
+      say_ok "save hook installed in $a, a managed settings file"
+    done <<<"$managed_hook_files"
+  fi
+  if [ "$others_off" -eq 0 ]; then
     while IFS= read -r a; do
       [ -n "$a" ] || continue
       hook_found=1
@@ -4142,11 +4275,13 @@ cmd_doctor() {
     done <<<"$hook_files"
   fi
   local plugin_on=0 plugin_off=0
-  if plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled" && [ "$hooks_off" = true ]; then
-    plugin_off=1
-  elif plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled"; then
-    plugin_on=1
-    say_ok "Claude Code plugin installed ($plugin_installed) — it saves when a session starts, and starts the timer"
+  if plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled"; then
+    if [ "$all_off" -eq 0 ] && { [ "$others_off" -eq 0 ] || [ "$plugin_forced" = true ]; }; then
+      plugin_on=1
+      say_ok "Claude Code plugin installed ($plugin_installed) — it saves when a session starts, and starts the timer"
+    else
+      plugin_off=1
+    fi
   elif [ -n "$plugin_installed" ] && [ "$plugin_enabled" = false ]; then
     say_info plugin_disabled "Claude Code plugin installed ($plugin_installed) but disabled in ${plugin_enabled_in/#$HOME/$tilde}"
   elif [ -n "$plugin_installed" ]; then
@@ -4157,29 +4292,40 @@ cmd_doctor() {
   if [ "$plugin_on" -eq 1 ] && [ "$hook_found" -eq 1 ]; then
     say_warn duplicate_save_hooks "both the plugin and a save hook in a settings file are installed — every session start saves twice; remove the hook from the settings file"
   fi
-  if [ "$hooks_off" != true ]; then
+  if [ "$all_off" -eq 0 ]; then
     while IFS= read -r a; do
       [ -n "$a" ] || continue
       say_info save_hook_has_if "the save hook in ${a/#$HOME/$tilde} has an \`if\` field, so it doesn't run — Claude Code evaluates \`if\` only on tool events, and on any other event it skips a hook that has one"
     done <<<"$conditional_hooks"
   fi
   # The plugin's hook has no matcher, so with the plugin on, every start saves.
-  if [ "$hooks_off" != true ] && [ "$plugin_on" -eq 0 ]; then
+  # claude_hook_sources reports a narrow matcher only among the hooks that run.
+  if [ "$plugin_on" -eq 0 ]; then
     while IFS=$'\t' read -r a b c; do
       [ -n "$a" ] || continue
       say_info save_hook_matcher_narrow "the save hook in ${a/#$HOME/$tilde} has the matcher '$(printable "$b")', which leaves out $c — no save runs on those session starts until the timer's next one"
     done <<<"$narrow_hooks"
   fi
+  # What disableAllHooks or allowManagedHooksOnly keeps from running, and what
+  # still runs.
+  local off_files="$hook_files" what="no save hook would run" still_runs="a save then depends on the timer, or on you running \`save\` yourself"
+  [ "$all_off" -eq 0 ] || off_files+="$managed_hook_files"
+  if [ "$plugin_off" -eq 1 ] && [ -n "$off_files" ]; then
+    what="neither the plugin's save hook nor the one in a settings file runs"
+  elif [ "$plugin_off" -eq 1 ]; then
+    what="the plugin's save hook doesn't run"
+  elif [ -n "$off_files" ]; then
+    what="the save hook in a settings file doesn't run"
+  fi
+  if [ "$plugin_on" -eq 1 ]; then
+    still_runs="the plugin's hook still runs, because managed settings enable it"
+  elif [ "$hook_found" -eq 1 ]; then
+    still_runs="the save hook in managed settings still runs"
+  fi
   if [ "$hooks_off" = true ]; then
-    local what="no save hook would run"
-    if [ "$plugin_off" -eq 1 ] && [ -n "$hook_files" ]; then
-      what="neither the plugin's save hook nor the one in a settings file runs"
-    elif [ "$plugin_off" -eq 1 ]; then
-      what="the plugin's save hook doesn't run"
-    elif [ -n "$hook_files" ]; then
-      what="the save hook in a settings file doesn't run"
-    fi
-    say_info hooks_disabled "disableAllHooks is true in ${hooks_off_in/#$HOME/$tilde}, so $what — a save then depends on the timer, or on you running \`save\` yourself"
+    say_info hooks_disabled "disableAllHooks is true in ${hooks_off_in/#$HOME/$tilde}, so $what — $still_runs"
+  elif [ -n "$managed_only_in" ] && { [ -n "$hook_files" ] || [ "$plugin_off" -eq 1 ]; }; then
+    say_info hooks_managed_only "allowManagedHooksOnly is true in $managed_only_in, which leaves only managed hooks and the plugins managed settings enable, so $what — $still_runs"
   elif [ "$hook_found" -eq 0 ] && [ "$plugin_on" -eq 0 ]; then
     say_info no_save_hook "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
   fi
@@ -4224,7 +4370,7 @@ cmd_doctor() {
     fi
     say_ok "config directory $(printable "${cfg_dir/#$HOME/$tilde}") is listed — its panes are saved, and restored with: $(printable "$cfg_launch")"
     cfg_triggers=" $(claude_save_triggers "$cfg_dir/plugins/installed_plugins.json" "$projects" \
-      "$cfg_dir/settings.json" "${settings_files[@]:1}" | tr '\n' ' ')"
+      "$cfg_dir/settings.json" "${settings_files[@]:1}" --managed ${managed_files[@]+"${managed_files[@]}"} | tr '\n' ' ')"
     case "$cfg_triggers" in
       *" unreadable "*)
         say_warn config_dir_settings_unreadable "$(printable "${cfg_dir/#$HOME/$tilde}")/settings.json is not valid JSON — its hooks and plugin settings can't be checked, and Claude Code may not apply them" ;;
@@ -4271,36 +4417,59 @@ cmd_doctor() {
   fi
 
   # Grok runs a SessionStart hook from a file in its hooks directory or from
-  # its config file. It also runs the hooks in Claude Code's settings files,
-  # unless that compatibility is turned off in its config, so a save hook
-  # found above can serve Grok too. Only asked about on a machine that has
-  # Grok at all.
+  # its config file, and a project's own hooks from .grok/hooks once you trust
+  # the project. Its hooks page says it also reads Cursor's .cursor/hooks.json
+  # and Claude Code's settings files, unless that compatibility is turned off,
+  # so a save hook found above can serve Grok too. Which Cursor files it reads
+  # isn't on the page: doctor reads the user's ~/.cursor/hooks.json and the one
+  # in this directory, as Cursor itself does. A project is taken to be this
+  # directory, and the root of its git checkout. Only asked about on a machine
+  # that has Grok at all.
   # hook_grok and hook_agy are for --json: whether a save trigger runs for a
   # session of that kind, Grok's own or the one in Claude Code's settings.
-  local grok_dir grok_hook="" hook_grok=0 hook_agy=0
+  local grok_dir grok_hook="" grok_project="" grok_cursor="" hook_grok=0 hook_agy=0
   grok_dir="$(grok_home)"
   if [ -d "$grok_dir" ]; then
     grok_hook="$(save_trigger_in hooks-json "$grok_dir"/hooks/*.json || true)"
     [ -n "$grok_hook" ] || grok_hook="$(save_trigger_in toml "$grok_dir/config.toml" || true)"
+    local grok_project_files=("$PWD"/.grok/hooks/*.json)
+    [ -z "$top" ] || grok_project_files+=("$top"/.grok/hooks/*.json)
+    [ -n "$grok_hook" ] ||
+      grok_project="$(save_trigger_in hooks-json "${grok_project_files[@]}" || true)"
+    if [ -z "$grok_hook" ] && [ -z "$grok_project" ] && ! grok_compat_off cursor "$grok_dir/config.toml"; then
+      grok_cursor="$(save_trigger_in cursor-json "$HOME/.cursor/hooks.json" "$PWD/.cursor/hooks.json" || true)"
+    fi
     if [ -n "$grok_hook" ]; then
       hook_grok=1
       say_ok "Grok save trigger installed in ${grok_hook/#$HOME/$tilde}"
-    elif [ "$settings_hook" -eq 1 ]; then
+    elif [ -n "$grok_project" ]; then
       hook_grok=1
-      say_info grok_hook_via_claude "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings unless its Claude compatibility is off"
+      say_ok "Grok save trigger found in ${grok_project/#$HOME/$tilde}, a project's hooks — Grok runs them once you trust the project, with /hooks-trust"
+    elif [ -n "$grok_cursor" ]; then
+      hook_grok=1
+      say_info grok_hook_via_cursor "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in ${grok_cursor/#$HOME/$tilde}, Cursor's hooks file"
+    elif [ "$settings_hook" -eq 1 ] && ! grok_compat_off claude "$grok_dir/config.toml"; then
+      hook_grok=1
+      say_info grok_hook_via_claude "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings"
     else
       say_info grok_hook_missing "Grok SessionStart save trigger not installed (${grok_dir/#$HOME/$tilde}/hooks) — a grok pane is then snapshotted only by the timer"
     fi
   fi
 
   # Antigravity runs a SessionStart hook from the hooks.json in its config
-  # directory, when a conversation starts. Only asked about on a machine that
-  # has Antigravity at all.
-  local agy_hooks="$HOME/.gemini/config/hooks.json"
+  # directory, when a conversation starts. Its hooks page also names a
+  # workspace's .agents/hooks.json, "at your project root", and an installed
+  # plugin's hooks.json, which doctor doesn't read. The page doesn't say how
+  # the files combine, or what the root is for a conversation started in a
+  # subdirectory, so doctor reads the file in this directory and at the root
+  # of its git checkout, and counts a save hook in any of them. Only asked
+  # about on a machine that has Antigravity at all.
+  local agy_hooks="$HOME/.gemini/config/hooks.json" agy_found
   if [ -d "$(agy_home)" ]; then
-    if [ -n "$(save_trigger_in agy-json "$agy_hooks" || true)" ]; then
+    agy_found="$(save_trigger_in agy-json "$agy_hooks" "$PWD/.agents/hooks.json" ${top:+"$top/.agents/hooks.json"} || true)"
+    if [ -n "$agy_found" ]; then
       hook_agy=1
-      say_ok "Antigravity save trigger installed in ${agy_hooks/#$HOME/$tilde}"
+      say_ok "Antigravity save trigger installed in ${agy_found/#$HOME/$tilde}"
     else
       say_info antigravity_hook_missing "Antigravity SessionStart save trigger not installed (${agy_hooks/#$HOME/$tilde}) — an agy pane is then snapshotted only by the timer"
     fi

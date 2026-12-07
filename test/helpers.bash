@@ -52,6 +52,9 @@ isolate() {
   # What cleanup removes, recorded only once the directory is this test's own.
   TAP_TMUX_TMPDIR="$TMUX_TMPDIR"
   export TMUX_AGENT_PANES_SOCKET="$SOCK"
+  # Claude Code's managed settings live in a system directory, which a
+  # developer's machine can have. doctor reads them from an empty one.
+  export TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR="$BATS_TEST_TMPDIR/managed"
   export SHELL=/bin/bash
   export TAP_TEST=1
   # PATH is cut down to the stubs, a directory of links to the commands the

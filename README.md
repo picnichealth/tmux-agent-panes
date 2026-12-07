@@ -109,7 +109,7 @@ Codex runs hooks in its shared background server, not in your pane, so a hook se
 
 ### Save when a Grok session starts
 
-Grok Build reads hooks from each `.json` file in `~/.grok/hooks/` (or `$GROK_HOME/hooks/`), in the same shape, and runs them once you trust the folder. It also runs the hooks in Claude Code's `~/.claude/settings.json`, unless you turned that compatibility off in Grok's config. So with the hook from [the section above](#save-when-a-claude-code-session-starts-without-the-plugin) in place, Grok needs nothing more. With the plugin only, or with that compatibility off, put the same hook, with the full path to your clone, in `~/.grok/hooks/tmux-agent-panes.json`.
+Grok Build reads hooks from each `.json` file in `~/.grok/hooks/` (or `$GROK_HOME/hooks/`), in the same shape. It runs a project's own hooks, in its `.grok/hooks/`, once you trust the project. It also runs the hooks in Claude Code's `~/.claude/settings.json` and in Cursor's `.cursor/hooks.json`, unless you turned that compatibility off in Grok's config. So with the hook from [the section above](#save-when-a-claude-code-session-starts-without-the-plugin) in place, Grok needs nothing more. With the plugin only, or with that compatibility off, put the same hook, with the full path to your clone, in `~/.grok/hooks/tmux-agent-panes.json`.
 
 Grok starts a new session inside the same process on `/new`, and runs the hook again then.
 
@@ -193,7 +193,7 @@ Each setting is an environment variable. Set it where the timer starts too, beca
 - `TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES`: how long saves are skipped after a restore starts each window, in whole minutes. The default is 2.
 - `TMUX_AGENT_PANES_CLAUDE_CONFIG_DIRS_FILE`: the list of extra Claude config directories, as [Save panes on another Claude config directory](#save-panes-on-another-claude-config-directory) describes.
 
-`TMUX_AGENT_PANES_CLAUDE_SESSIONS_DIR`, `TMUX_AGENT_PANES_CLAUDE_PROJECTS_DIR`, `TMUX_AGENT_PANES_CODEX_SESSIONS_DIR` and `TMUX_AGENT_PANES_PROC_DIR` point the tool at test fixtures, and are for testing only.
+`TMUX_AGENT_PANES_CLAUDE_SESSIONS_DIR`, `TMUX_AGENT_PANES_CLAUDE_PROJECTS_DIR`, `TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR`, `TMUX_AGENT_PANES_CODEX_SESSIONS_DIR` and `TMUX_AGENT_PANES_PROC_DIR` point the tool at test fixtures, and are for testing only.
 
 ### Upgrading from 0.1.0
 
@@ -262,7 +262,17 @@ One case the rule doesn't reach: a session cleared after it moved starts a fresh
 
 Run `tmux-agent-panes doctor`. Because the hooks are silent, a broken save has no symptom until a restore comes back empty. `doctor` reports whether the plugin or the hooks are installed, whether the timer is running where it can reach tmux, whether every live agent session appears in the snapshot, how many generations have accumulated, whether a dead save left a lock behind, and whether a different copy of the script earlier on your `PATH` is what your shell runs. A script on your `PATH` that only hands off to an installed release is fine when it runs the same version. Mark such a script with a line that starts with `# tmux-agent-panes-handoff` in its first 20 lines, and `doctor` checks its `--version` instead of warning. `doctor` never runs an unmarked copy.
 
-**Run `doctor` from the directory you start Claude Code in.** It reads the Claude Code settings files that a session started there loads: `~/.claude/settings.json`, that directory's `.claude/settings.json` and `.claude/settings.local.json`, and the `.claude/settings.local.json` at the root of its git checkout, unless that root is your home directory. In a git worktree, that last file is the one at the root of the main checkout. Only Claude Code 2.1.211 and later read that file. `doctor` doesn't check your version, so it reads the file either way. A session started in a subdirectory doesn't read the `.claude/settings.json` at the root of its checkout, so `doctor` doesn't either.
+**Run `doctor` from the directory you start Claude Code in.** It reads the Claude Code settings files that a session started there loads: `~/.claude/settings.json`, that directory's `.claude/settings.json` and `.claude/settings.local.json`, and the `.claude/settings.local.json` at the root of its git checkout, unless that root is your home directory. In a git worktree, that last file is the one at the root of the main checkout. Only Claude Code 2.1.211 and later read that file. `doctor` doesn't check your version, so it reads the file either way. It also reads the managed settings files that an administrator puts in `/etc/claude-code` on Linux or `/Library/Application Support/ClaudeCode` on macOS, `managed-settings.json` and the `*.json` files in `managed-settings.d`, which take precedence over the rest. A save hook there runs for every session, and `disableAllHooks` or `allowManagedHooksOnly` there can keep the other hooks from running. A session started in a subdirectory doesn't read the `.claude/settings.json` at the root of its checkout, so `doctor` doesn't either.
+
+**What `doctor` doesn't cover.** It reads files, so a save trigger that comes from somewhere else isn't seen, and neither is one that a file names but something else turns off:
+
+- settings given on Claude Code's command line with `--settings`, or left out with `--setting-sources`
+- `enabledPlugins` in the settings of a directory added with `--add-dir` or `/add-dir`
+- the settings of a directory a session moved to with `/cd`, or of a worktree session started from Claude Code's desktop app
+- managed settings that MDM or the claude.ai admin console deliver, rather than a file in the system directory
+- whether you trusted a Codex hook, or a project's Claude Code, Grok or Cursor hooks
+- an Antigravity hook in an installed plugin, and Cursor's team and enterprise hooks
+- Grok's compatibility with Claude Code or Cursor turned off in the environment Grok starts with, when it differs from the one `doctor` runs in
 
 Snapshots live in `~/.claude/tmux-snapshots/`, with mode 0600, because they record session ids, directories and conversation titles. They are machine-local on purpose: a session id only resolves against that machine's transcripts.
 
@@ -294,7 +304,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
   - `running` is whether the timer in the pidfile is running, wherever it runs. `pid` and `script` are its process id and the script it runs, and `socket` is the path of the tmux socket it recorded watching. Each is null when it doesn't apply.
   - `count` is how many of your timers are running in this PID namespace, from any copy of the tool, or null when doctor couldn't list processes. Another user's timer isn't counted. More than 1 usually means a timer that another copy started is still running beside this one. Plain `doctor` says so too.
   - `reachable` is false when the timer can't reach the tmux server it should: it runs in another container, or it watches another server than doctor's. It is true when doctor checked and the timer reaches it, and null when the timer isn't running or doctor couldn't check. doctor compares the two servers only when it runs inside a tmux pane. With `TMUX_AGENT_PANES_SOCKET` unset, a timer that watches another server that has panes is not a problem, because that server may be the one you mean, so `ok` can be true while `reachable` is false.
-- **`hooks.claude`** lists Claude Code's save triggers: `"plugin"`, `"settings"` for a `SessionStart` hook in a settings file, or both, which saves twice. It is empty when `disableAllHooks` turns hooks off. **`hooks.codex`**, **`hooks.grok`** and **`hooks.antigravity`** are whether a save trigger runs for that CLI's sessions, and are false on a machine without the CLI. For Grok that is its own trigger or, failing that, the hook in Claude Code's settings, which `grok_hook_via_claude` reports. For Codex it is whether the trigger is in Codex's files, because `doctor` can't see whether you trusted it.
+- **`hooks.claude`** lists Claude Code's save triggers: `"plugin"`, `"settings"` for a `SessionStart` hook in a settings file, or both, which saves twice. It is empty when `disableAllHooks` or `allowManagedHooksOnly` keeps every save hook from running. **`hooks.codex`**, **`hooks.grok`** and **`hooks.antigravity`** are whether a save trigger runs for that CLI's sessions, and are false on a machine without the CLI. For Grok that is its own trigger, a project's, or, failing those, the hook in Cursor's or Claude Code's files, which `grok_hook_via_cursor` and `grok_hook_via_claude` report. For Codex it is whether the trigger is in Codex's files, because `doctor` can't see whether you trusted it.
 - **`snapshot`** is null when the snapshot check itself failed. Otherwise `exists` is whether `state.json` exists. `format` is its format version, and `age_seconds` is the time since it was saved. Both are null when it doesn't exist, and `format` is null when it can't be read. `generations`, `sessions`, `windows` and `panes` are counts.
 - **`live_sessions`** is null when no tmux server is running, or when the snapshot check failed. `total` is the agent sessions identified in tmux panes, and `missing_from_snapshot` is how many of them no snapshot holds, or null before the snapshot directory exists.
 - **`locks.leftover`** is the number of lock directories that a save left behind, or null when doctor couldn't list them. A lock counts only once it is older than 60 seconds, the age at which the next save reclaims it, because a younger one belongs to a save in progress.
@@ -344,16 +354,18 @@ The warning codes:
 | `plugin_disabled` | the plugin is installed but disabled in settings |
 | `plugin_other_project` | the plugin is installed only for another project |
 | `no_save_hook` | no Claude Code save trigger is installed |
-| `hooks_disabled` | `disableAllHooks` in a Claude Code settings file turns off the save hook in settings files and the plugin's |
+| `hooks_disabled` | `disableAllHooks` in a Claude Code settings file turns off the save hook in settings files and the plugin's. In a managed settings file it turns off every hook. Elsewhere it leaves a managed save hook, and the plugin when managed settings enable it |
 | `save_hook_matcher_narrow` | the save hooks in the Claude Code settings files a session loads all have matchers that leave out the same one of `clear`, `compact`, `resume` and `fork`, and the plugin's hook isn't running, so no save runs on that kind of session start |
+| `hooks_managed_only` | `allowManagedHooksOnly` in Claude Code's managed settings keeps the save hook in another settings file, or the plugin's, from running |
 | `save_hook_has_if` | a Claude Code save hook has an `if` field, which Claude Code evaluates only on tool events, so on `SessionStart` the hook doesn't run |
 | `config_dirs_line_unneeded` | a line of the config directories list names the default directory or repeats another, so it is ignored |
 | `config_dir_no_save_hook` | a listed config directory has no save hook or plugin, so its panes are saved only by the timer |
 | `config_dirs_share_sessions_told_apart` | on Linux, two config directories share one sessions folder, and a pane's environment tells which one it runs under |
 | `codex_hook_missing` | Codex is installed without the save hook |
-| `grok_hook_missing` | Grok is installed with no save trigger, of its own or in Claude Code's settings |
+| `grok_hook_missing` | Grok is installed with no save trigger, of its own or in Claude Code's or Cursor's files |
 | `antigravity_hook_missing` | Antigravity is installed without the save hook |
-| `grok_hook_via_claude` | Grok has no save trigger of its own, and runs the one in Claude Code's settings unless its Claude compatibility is off |
+| `grok_hook_via_claude` | Grok has no save trigger of its own, and runs the one in Claude Code's settings, because its Claude compatibility isn't off |
+| `grok_hook_via_cursor` | Grok has no save trigger of its own, and runs the one in Cursor's `hooks.json`, because its Cursor compatibility isn't off |
 | `timer_not_running` | the timer isn't running |
 | `opted_out` | the opt-out marker exists |
 | `no_snapshot_dir` | nothing has been saved yet |
@@ -398,6 +410,9 @@ The suite runs in GitHub Actions on Linux and macOS, and on macOS twice: under H
 - that a config directory keeps its user settings in `<directory>/settings.json` and its plugin install record in `<directory>/plugins/installed_plugins.json`, which is where `doctor` looks for a listed directory's hook and plugin
 - which settings files a Claude Code session loads: `.claude/settings.json` only from the directory it starts in, and `.claude/settings.local.json` from that directory and from the root of its git checkout, or of the main checkout in a worktree
 - that a project install of the plugin in a main checkout also loads in its worktrees
+- where Claude Code keeps its managed settings files, and that `disableAllHooks` and `allowManagedHooksOnly` there leave the hooks that `doctor` expects
+- that a Claude Code hook with an `if` field doesn't run on `SessionStart`
+- that Grok reads Claude Code's and Cursor's hook files unless its compatibility settings turn that off, and that Antigravity reads a workspace's `.agents/hooks.json` and skips a hook marked `"enabled": false`
 - for the plugin, Claude Code's install record in `~/.claude/plugins/installed_plugins.json`, how `enabledPlugins` in user, project and local settings combine, that an update moves the plugin to a new directory and deletes the old one later, that a marketplace's `url` source with a `ref` installs the plugin from that tag, that Claude Code runs the plugin's hook with `CLAUDE_PLUGIN_ROOT` and the pane's `TMUX` set, and that the processes the hook leaves in the background keep running after it exits
 
 The Grok and Antigravity stubs mark some of what they do as a guess, because no run of the real CLI showed it, in a section of each that starts "Some of this is a guess". The guesses are how each CLI fails to resume a session whose files are gone, when Grok adds its registry entry, what Grok records as a process's start time on macOS, and how `agy` opens its lock file.

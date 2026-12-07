@@ -472,3 +472,44 @@ PY
   wait_until 10 grok_running "$b"
   refute_contains "$(launches)" "--resume $a"
 }
+
+@test "doctor finds a Grok save trigger in a project's hooks, and in Cursor's hooks file" {
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)" .grok/hooks
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > .grok/hooks/save.json
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger found in $PWD/.grok/hooks/save.json, a project's hooks"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+
+  # Cursor's file, with Cursor's name for the event.
+  rm .grok/hooks/save.json
+  mkdir -p "$HOME/.cursor"
+  printf '{"version":1,"hooks":{"sessionStart":[{"command":"%s save"}]}}\n' "$TOOL" > "$HOME/.cursor/hooks.json"
+  doctor_json
+  assert_warning grok_hook_via_cursor
+  [ "$(jget hooks.grok)" = true ]
+  assert_contains "$(jmessage warnings grok_hook_via_cursor)" "it runs the save hook in ~/.cursor/hooks.json, Cursor's hooks file"
+
+  # With Grok's Cursor compatibility off for hooks, Grok doesn't read it.
+  printf '[compat.cursor]\nhooks = false\n' > "$HOME/.grok/config.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
+}
+
+@test "doctor doesn't count the Claude Code save hook for Grok when Grok's Claude compatibility is off" {
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.claude/settings.json"
+  printf 'compat.claude.hooks = false # in a comment: hooks = true\n' > "$HOME/.grok/config.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
+
+  rm "$HOME/.grok/config.toml"
+  GROK_CLAUDE_HOOKS_ENABLED=0 doctor_json
+  assert_warning grok_hook_missing
+  doctor_json
+  assert_warning grok_hook_via_claude
+}

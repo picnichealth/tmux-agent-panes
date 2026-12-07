@@ -252,6 +252,91 @@ PY
   refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
 }
 
+# Write managed settings file $1, relative to the test's managed settings
+# directory, with a save hook on SessionStart when $2 is "hook", and the JSON
+# object of extra keys $3.
+managed_settings() {
+  mkdir -p "$(dirname "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/$1")"
+  python3 - "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/$1" "$TOOL" "$2" "${3:-}" <<'PY'
+import json, sys
+path, tool, hook, extra = sys.argv[1:5]
+d = json.loads(extra or "{}")
+if hook == "hook":
+    d["hooks"] = {"SessionStart": [{"hooks": [{"type": "command", "command": tool + " save"}]}]}
+json.dump(d, open(path, "w"))
+PY
+}
+
+@test "doctor counts a save hook in Claude Code's managed settings, and in their drop-in files" {
+  managed_settings managed-settings.d/10-hooks.json hook
+  managed_settings managed-settings.json none '{"env": {}}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '["settings"]' ]
+  refute_contains " $(jcodes warnings) " " no_save_hook "
+  run tap doctor
+  assert_contains "$output" "save hook installed in $TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.d/10-hooks.json, a managed settings file"
+
+  # Its matcher counts in the matcher check, as a hook in any settings file's does.
+  python3 - "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.d/10-hooks.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["hooks"]["SessionStart"][0]["matcher"] = "startup"
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  doctor_json
+  assert_warning save_hook_matcher_narrow
+}
+
+@test "disableAllHooks in managed settings turns off every save hook, managed ones included" {
+  install_plugin_records
+  managed_settings managed-settings.json hook '{"disableAllHooks": true}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_contains "$(jmessage warnings hooks_disabled)" "disableAllHooks is true in $TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.json, so neither the plugin's save hook nor the one in a settings file runs — a save then depends on the timer"
+
+  # A user file can't turn a managed hook off, and a managed false overrides
+  # a user true.
+  managed_settings managed-settings.json hook
+  python3 - "$HOME/.claude/settings.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["disableAllHooks"] = True
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  doctor_json
+  [ "$(jget hooks.claude)" = '["settings"]' ]
+  assert_contains "$(jmessage warnings hooks_disabled)" "disableAllHooks is true in ~/.claude/settings.json, so the plugin's save hook doesn't run — the save hook in managed settings still runs"
+  managed_settings managed-settings.json none '{"disableAllHooks": false}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
+  refute_contains " $(jcodes warnings) " " hooks_disabled "
+}
+
+@test "allowManagedHooksOnly leaves only managed hooks, and the plugin when managed settings enable it" {
+  install_plugin_records
+  managed_settings managed-settings.json none '{"allowManagedHooksOnly": true}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_warning hooks_managed_only
+  assert_contains "$(jmessage warnings hooks_managed_only)" "so the plugin's save hook doesn't run — a save then depends on the timer"
+
+  # A user's settings can't set it.
+  managed_settings managed-settings.json none
+  python3 - "$HOME/.claude/settings.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["allowManagedHooksOnly"] = True
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
+
+  managed_settings managed-settings.json none '{"allowManagedHooksOnly": true, "enabledPlugins": {"tmux-agent-panes@picnicai": true}}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
+  refute_contains " $(jcodes warnings) " " hooks_managed_only "
+}
+
 # A git checkout at $1 with a subdirectory `sub`, both with a .claude folder.
 make_checkout() {
   mkdir -p "$1/.claude" "$1/sub/.claude"

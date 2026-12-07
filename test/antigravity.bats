@@ -389,3 +389,20 @@ PY
   assert_contains "$output" "tmux-agent-panes doctor"
   refute_contains "$output" "Antigravity"
 }
+
+@test "doctor finds an Antigravity save trigger in a workspace's hooks file" {
+  mkdir -p "$(agy_dir)" "$(SNAPSHOT_DIR)" .agents
+  printf '{"tmux-agent-panes":{"SessionStart":[{"type":"command","command":"%s save"}]}}\n' \
+    "$TOOL" > .agents/hooks.json
+  run tap doctor
+  assert_contains "$output" "ok    Antigravity save trigger installed in $PWD/.agents/hooks.json"
+  doctor_json
+  [ "$(jget hooks.antigravity)" = true ]
+
+  # From a subdirectory of a git checkout, the file at the checkout's root.
+  git init -q .
+  mkdir -p sub
+  cd sub
+  doctor_json
+  [ "$(jget hooks.antigravity)" = true ]
+}
