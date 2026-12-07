@@ -563,3 +563,72 @@ PY
   doctor_json
   assert_warning grok_hook_via_claude
 }
+
+# A save trigger in Grok's TOML shape.
+grok_toml_trigger() {
+  printf '[[hooks.SessionStart]]\nhooks = [{ type = "command", command = "%s save" }]\n' "$TOOL"
+}
+
+@test "doctor finds a Grok save trigger in /etc/grok, and allow_managed_hooks_only there skips the others" {
+  sys="$TMUX_AGENT_PANES_GROK_SYSTEM_DIR"
+  mkdir -p "$HOME/.grok/hooks" "$(SNAPSHOT_DIR)" "$sys"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.grok/hooks/save.json"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+
+  # The policy keeps Grok from running the trigger in its hooks directory.
+  printf 'allow_managed_hooks_only = true # an organization set this\n' > "$sys/requirements.toml"
+  run tap doctor
+  assert_contains "$output" "Grok runs only the hooks your organization manages, because allow_managed_hooks_only is set in $sys/requirements.toml"
+  doctor_json
+  assert_warning grok_hooks_managed_only
+  [ "$(jget hooks.grok)" = false ]
+
+  # A save trigger in /etc/grok's managed_config.toml runs all the same.
+  grok_toml_trigger > "$sys/managed_config.toml"
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger installed in $sys/managed_config.toml, a file your organization manages"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+  refute_contains " $(jcodes warnings) " " grok_hooks_managed_only "
+
+  # So does one in /etc/grok's requirements.toml.
+  rm "$sys/managed_config.toml"
+  { printf 'allow_managed_hooks_only = true\n'; grok_toml_trigger; } > "$sys/requirements.toml"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+}
+
+@test "doctor counts a Grok save trigger in ~/.grok/managed_config.toml until a managed file sets allow_managed_hooks_only" {
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
+  grok_toml_trigger > "$HOME/.grok/managed_config.toml"
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger installed in ~/.grok/managed_config.toml"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+
+  # Grok's hooks guide accepts the camelCase name, and a value that isn't a
+  # Boolean turns the policy on.
+  { printf 'allowManagedHooksOnly = "yes"\n'; grok_toml_trigger; } > "$HOME/.grok/managed_config.toml"
+  doctor_json
+  assert_warning grok_hooks_managed_only
+  assert_contains "$(jmessage warnings grok_hooks_managed_only)" "allow_managed_hooks_only is set in ~/.grok/managed_config.toml"
+  [ "$(jget hooks.grok)" = false ]
+
+  # false leaves it off.
+  { printf 'allow_managed_hooks_only = false\n'; grok_toml_trigger; } > "$HOME/.grok/managed_config.toml"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+
+  # Claude Code's managed-settings.json turns it on for Grok too, so neither
+  # this trigger nor the one in Claude Code's settings runs.
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.claude/settings.json"
+  mkdir -p "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR"
+  printf '{"allowManagedHooksOnly": true}\n' > "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.json"
+  doctor_json
+  assert_warning grok_hooks_managed_only
+  refute_contains " $(jcodes warnings) " " grok_hook_via_claude "
+  [ "$(jget hooks.grok)" = false ]
+}

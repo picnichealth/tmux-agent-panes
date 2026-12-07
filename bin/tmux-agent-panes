@@ -30,7 +30,7 @@
 #     config_dirs_line_unneeded config_dir_no_save_hook
 #     config_dirs_share_sessions_told_apart codex_hook_missing grok_hook_missing
 #     antigravity_hook_missing grok_hook_via_claude grok_hook_via_cursor
-#     timer_not_running opted_out
+#     grok_hooks_managed_only timer_not_running opted_out
 #     no_snapshot_dir snapshot_missing legacy_snapshots sessions_outside_tmux
 #     sessions_not_in_snapshot_opted_out lock_scan_failed
 #
@@ -3923,6 +3923,18 @@ for mf, mk, mv in managed_enabled:
 PY
 }
 
+# The system directory of Claude Code's managed settings files, which
+# claude_managed_files describes.
+claude_managed_dir() {
+  if [ -n "${TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR:-}" ]; then
+    printf '%s\n' "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR"
+  elif [ "$UNAME" = "Darwin" ]; then
+    printf '%s\n' "/Library/Application Support/ClaudeCode"
+  else
+    printf '%s\n' "/etc/claude-code"
+  fi
+}
+
 # The managed settings files Claude Code reads on this machine, one on each
 # line, in the order it merges them. Claude Code's managed settings page puts
 # them in a system directory, /Library/Application Support/ClaudeCode on
@@ -3934,13 +3946,8 @@ PY
 # managed settings page says Claude Code by default uses that source and
 # ignores these files. doctor can't tell, so it reads them anyway.
 claude_managed_files() {
-  local dir="${TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR:-}" f
-  if [ -z "$dir" ]; then
-    case "$UNAME" in
-      Darwin) dir="/Library/Application Support/ClaudeCode" ;;
-      *) dir="/etc/claude-code" ;;
-    esac
-  fi
+  local dir f
+  dir="$(claude_managed_dir)"
   [ ! -f "$dir/managed-settings.json" ] || printf '%s\n' "$dir/managed-settings.json"
   for f in "$dir/managed-settings.d"/*.json; do
     [ ! -f "$f" ] || printf '%s\n' "$f"
@@ -3997,6 +4004,60 @@ claude_save_triggers() {
     echo plugin
   fi
   return 0
+}
+
+# The directory of Grok's system-wide managed files, which its configuration
+# reference puts in /etc/grok. TMUX_AGENT_PANES_GROK_SYSTEM_DIR takes its
+# place, for the tests.
+grok_system_dir() { printf '%s\n' "${TMUX_AGENT_PANES_GROK_SYSTEM_DIR:-/etc/grok}"; }
+
+# The file that turns on Grok's allow_managed_hooks_only, or nothing, given
+# Grok's home directory as $1. With it on, Grok runs only the hooks in the
+# files an organization enforces, and skips every other hook: its hooks
+# directory, every TOML file in its home directory, a project's hooks and
+# Claude Code's and Cursor's files.
+#
+# Grok's hooks guide says requirements.toml or managed_config.toml, in its
+# home directory or /etc/grok, or Claude Code's managed-settings.json, can
+# turn it on, as allow_managed_hooks_only or allowManagedHooksOnly. A value
+# that isn't a Boolean turns it on too, and no file can turn it off again. In
+# TOML it is a key at the top, before the first table.
+#
+# Two sources aren't read. The requirements.toml in Grok's home directory is
+# a cache that Grok's deployment signs, and its settings apply only while its
+# signature verifies, which the guide doesn't say how to check. macOS device
+# management can turn the setting on too, and isn't a file here.
+grok_managed_only_file() {
+  local dir
+  dir="$(grok_system_dir)"
+  "$PY_BIN" -I - "$dir/requirements.toml" "$dir/managed_config.toml" "$1/managed_config.toml" \
+    "$(claude_managed_dir)/managed-settings.json" <<'PY'
+import json, re, sys
+KEYS = ("allow_managed_hooks_only", "allowManagedHooksOnly")
+*tomls, claude = sys.argv[1:]
+for path in tomls:
+    try:
+        lines = open(path, errors="replace").read().split("\n")
+    except OSError:
+        continue
+    for line in lines:
+        line = line.strip()
+        if line.startswith("["):
+            break
+        m = re.fullmatch(r"""["']?([A-Za-z_]+)["']?\s*=\s*(.*)""", line)
+        if not m or m.group(1) not in KEYS:
+            continue
+        value = re.fullmatch(r"(true|false)\s*(#.*)?", m.group(2))
+        if not value or value.group(1) == "true":
+            print(path)
+            sys.exit(0)
+try:
+    d = json.load(open(claude))
+except Exception:
+    d = None
+if isinstance(d, dict) and any(k in d and d[k] is not False for k in KEYS):
+    print(claude)
+PY
 }
 
 # True when Grok's compatibility with $1, claude or cursor, is off for hooks,
@@ -4641,18 +4702,25 @@ cmd_doctor() {
   # isn't on the page: doctor reads the user's ~/.cursor/hooks.json and a
   # project's .cursor/hooks.json, which Cursor's hooks page puts at the
   # project's root. A project is taken to be this directory, and the root of
-  # its git checkout. Grok's hooks guide also reads hooks from
-  # managed_config.toml and requirements.toml, in $GROK_HOME or /etc/grok,
-  # where an organization can set allow_managed_hooks_only to run only those.
-  # doctor reads neither, so under that policy it counts a hook Grok skips.
+  # its git checkout.
+  #
+  # Grok's hooks guide also reads hooks from the files an organization
+  # manages. Grok always runs the ones in /etc/grok, in managed_config.toml
+  # and requirements.toml. The managed_config.toml in Grok's home directory
+  # is your own to turn off, so a save trigger there counts as one in
+  # config.toml does. With allow_managed_hooks_only, Grok runs only the hooks
+  # in /etc/grok, and those in the signed requirements.toml in its home
+  # directory, which doctor doesn't read, as grok_managed_only_file says.
   # Only asked about on a machine that has Grok at all.
   # hook_grok and hook_agy are for --json: whether a save trigger runs for a
   # session of that kind, Grok's own or the one in Claude Code's settings.
-  local grok_dir grok_hook="" grok_project="" grok_cursor="" hook_grok=0 hook_agy=0
+  local grok_dir grok_hook="" grok_project="" grok_cursor="" grok_enforced="" grok_pin="" hook_grok=0 hook_agy=0
   grok_dir="$(grok_home)"
   if [ -d "$grok_dir" ]; then
+    grok_enforced="$(save_trigger_in toml "$(grok_system_dir)/requirements.toml" "$(grok_system_dir)/managed_config.toml" || true)"
+    grok_pin="$(grok_managed_only_file "$grok_dir" || true)"
     grok_hook="$(save_trigger_in hooks-json "$grok_dir"/hooks/*.json || true)"
-    [ -n "$grok_hook" ] || grok_hook="$(save_trigger_in toml "$grok_dir/config.toml" || true)"
+    [ -n "$grok_hook" ] || grok_hook="$(save_trigger_in toml "$grok_dir/config.toml" "$grok_dir/managed_config.toml" || true)"
     local grok_project_files=("$PWD"/.grok/hooks/*.json)
     [ -z "$top" ] || grok_project_files+=("$top"/.grok/hooks/*.json)
     [ -n "$grok_hook" ] ||
@@ -4660,7 +4728,12 @@ cmd_doctor() {
     if [ -z "$grok_hook" ] && [ -z "$grok_project" ] && ! grok_compat_off cursor "$grok_dir/config.toml"; then
       grok_cursor="$(save_trigger_in cursor-json "$HOME/.cursor/hooks.json" "$PWD/.cursor/hooks.json" ${top:+"$top/.cursor/hooks.json"} || true)"
     fi
-    if [ -n "$grok_hook" ]; then
+    if [ -n "$grok_enforced" ]; then
+      hook_grok=1
+      say_ok "Grok save trigger installed in $grok_enforced, a file your organization manages"
+    elif [ -n "$grok_pin" ]; then
+      say_info grok_hooks_managed_only "Grok runs only the hooks your organization manages, because allow_managed_hooks_only is set in ${grok_pin/#$HOME/$tilde}, and none in $(grok_system_dir) is a save trigger — a grok pane is then snapshotted only by the timer"
+    elif [ -n "$grok_hook" ]; then
       hook_grok=1
       say_ok "Grok save trigger installed in ${grok_hook/#$HOME/$tilde}"
     elif [ -n "$grok_project" ]; then

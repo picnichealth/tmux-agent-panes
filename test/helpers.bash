@@ -59,6 +59,8 @@ isolate() {
   # Claude Code's managed settings live in a system directory, which a
   # developer's machine can have. doctor reads them from an empty one.
   export TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR="$BATS_TEST_TMPDIR/managed"
+  # The same for Grok's managed files in /etc/grok.
+  export TMUX_AGENT_PANES_GROK_SYSTEM_DIR="$BATS_TEST_TMPDIR/grok-system"
   export SHELL=/bin/bash
   export TAP_TEST=1
   # PATH is cut down to the stubs, a directory of links to the commands the
