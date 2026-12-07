@@ -297,8 +297,8 @@ PY
   mkdir -p "$d"
   write_transcript "$a" "$d"
   # tmux prints a window name given with -n with its tabs, as it does a
-  # directory. tmux 3.8 refuses such a name, so there only the directory is
-  # checked.
+  # directory. tmux 3.7 and later refuse such a name, so there only the
+  # directory is checked.
   wname="ta b bed"
   pane="$(tx new-window -d -P -F '#{pane_id}' -t work -n "ta"$'\t'"b"$'\t'"bed" -c "$d" "claude --resume $a" 2>/dev/null)" ||
     { wname="tabbed"; pane="$(tx new-window -d -P -F '#{pane_id}' -t work -n tabbed -c "$d" "claude --resume $a")"; }

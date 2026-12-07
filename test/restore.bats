@@ -492,6 +492,26 @@ PY2
   done
 }
 
+@test "a window name that tmux escapes comes back unchanged after each save and restore" {
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  win="$(tx new-window -d -P -F '#{window_id}' -t work -n plain -c "$HOME" "claude --resume $A")"
+  wait_until 10 claude_running "$A"
+  # Named as a person names a window, with rename-window, which stores the
+  # name escaped on tmux 3.0 and later. tmux 3.7 and later also escape the
+  # name new-window -n gives, so there restore has to undo the escapes.
+  tx rename-window -t "$win" 'a\b\\c'
+  name="$(tx display-message -p -t "$win" '#{window_name}')"
+  for round in 1 2; do
+    tap save >/dev/null
+    tx kill-server
+    run tap restore
+    [ "$status" -eq 0 ]
+    [ "$(tx list-windows -a -F '#{window_name}')" = "$name" ]
+    wait_until 10 claude_running "$A"
+    clear_settling
+  done
+}
+
 @test "a saved name with an escaped tab and control character comes back, as saved where tmux refuses them" {
   A="$(new_uuid)"; write_transcript "$A" "$HOME"
   tx new-session -d -s plain -c "$HOME" "claude --resume $A"
@@ -688,7 +708,8 @@ PY
 @test "restore's messages print no control character from a saved name or directory" {
   # A session id with no transcript, so restore warns, naming the pane, and a
   # directory that is gone, beside a checkout that isn't. The session's own
-  # name is plain, because tmux 3.8 refuses one with a control character.
+  # name is plain, because tmux 3.7 and later refuse one with a control
+  # character.
   make_checkout
   write_snapshot_with_escapes "$(new_uuid)"
   python3 - "$(snapshot)" "$CHECKOUT" <<'PY'
@@ -708,8 +729,8 @@ PY
 }
 
 @test "restore writes each control character in a saved name as a space, as save does" {
-  # tmux 3.8 refuses a session name with a control character, so restore
-  # builds the session under the name save would have recorded.
+  # tmux 3.7 and later refuse a session name with a control character, so
+  # restore builds the session under the name save would have recorded.
   write_snapshot_with_escapes "$(new_uuid)"
   tx kill-server
 

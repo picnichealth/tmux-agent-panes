@@ -2695,15 +2695,16 @@ tmux_arg() {
 # back to one #. A final ; is escaped too, as tmux_arg says.
 tmux_literal() { tmux_arg "${1//\#/##}"; }
 
-# Session name $1, as tmux reports it, with tmux's escapes undone. tmux 3.2
-# and later escape a session name when they store it, as vis(3) does with
-# C-style escapes and octal: a backslash becomes \\, a tab \t, and a byte that
-# isn't printable, or isn't part of a UTF-8 character, \ooo. The name tmux
-# reports, which save records, is that escaped form, and new-session would
-# escape it again. A backslash that starts none of those escapes is left as it
-# is. Prints the name and then an x, so a caller's $(...) keeps a final
-# newline, and the caller removes the x.
-session_name_unescaped() {
+# Session or window name $1, as tmux reports it, with tmux's escapes undone.
+# tmux 3.2 and later escape a session name when they store it, as vis(3) does
+# with C-style escapes and octal: a backslash becomes \\, a tab \t, and a byte
+# that isn't printable, or isn't part of a UTF-8 character, \ooo. So does
+# rename-window, and, from tmux 3.7, new-window -n. The name tmux reports,
+# which save records, is that escaped form, and new-session would escape it
+# again. A backslash that starts none of those escapes is left as it is.
+# Prints the name and then an x, so a caller's $(...) keeps a final newline,
+# and the caller removes the x.
+name_unescaped() {
   "$PY_BIN" -I - "$1" <<'PY'
 import os, re, sys
 name = os.fsencode(sys.argv[1])
@@ -2828,6 +2829,24 @@ restore_one_window() {
   fi
   where="${target#*$'\t'}"
   target="${target%%$'\t'*}"
+  # The window's name as save recorded it. tmux 3.7 and later escape the name
+  # new-window -n gives, as rename-window does, so a name that tmux stored
+  # escaped gains a backslash for each one on every restore. Earlier versions
+  # store the name new-window -n gives as it is. So when the name tmux reports
+  # differs, the window is renamed to the name with its escapes undone, which
+  # tmux escapes back to the saved one. tmux 3.7 and later refuse a tab or a
+  # control character in a name, which an escape in a name saved under an
+  # earlier tmux can stand for, and the window then keeps the name tmux gave.
+  case "$wname" in
+    *\\*)
+      local got given
+      got="$(tmux_cmd display-message -p -t "$target" '#{window_name}' 2>/dev/null || true)"
+      if [ -n "$got" ] && [ "$got" != "$wname" ]; then
+        given="$(name_unescaped "$wname")"; given="${given%x}"
+        tmux_cmd rename-window -t "$target" "$(tmux_literal "$given")" 2>/dev/null || true
+      fi
+      ;;
+  esac
   panes+=("$(tmux_cmd list-panes -t "$target" -F '#{pane_id}' | head -1)")
   # Build at the size the window was saved at, which a saved layout starts
   # with ("cdd3,178x47,..."). A restore after the server died runs in a
@@ -3187,7 +3206,7 @@ cmd_restore() {
         # session name and a duplicate session, are retried. Any other failure
         # stops the restore, because tmux 3.2 to 3.6 would escape the saved
         # name again and double its backslashes.
-        given="$(session_name_unescaped "$sess")"; given="${given%x}"
+        given="$(name_unescaped "$sess")"; given="${given%x}"
         if ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$given")" 2>&1)"; then
           case "$made" in *"invalid session name"* | *"duplicate session"*) ;; *) given="$sess" ;; esac
           if [ "$given" = "$sess" ] ||
