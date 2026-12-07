@@ -3986,8 +3986,10 @@ cmd_doctor() {
   #     directory. Versions of Claude Code before 2.1.211 kept it there, and
   #     later ones still read it.
   #   - the local project file at the root of the git checkout, or in a linked
-  #     worktree at the root of the main checkout. Outside git, and when that
-  #     root is $HOME, the local file is read from this directory only.
+  #     worktree at the root of the main checkout. Only Claude Code 2.1.211
+  #     and later read it there. doctor doesn't check the version, so it reads
+  #     the file either way. Outside git, and when that root is $HOME, the
+  #     local file is read from this directory only.
   # The page also keeps the local file in the starting directory when the
   # root, or its .git or .claude entry, belongs to another user. doctor
   # doesn't check that.
