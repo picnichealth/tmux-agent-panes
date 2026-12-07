@@ -567,6 +567,79 @@ PY
   assert_warning grok_hook_via_claude
 }
 
+@test "doctor reads Grok's Claude compatibility switch from its managed files and /etc/grok's requirements, in Grok's order" {
+  sys="$TMUX_AGENT_PANES_GROK_SYSTEM_DIR"
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)" "$sys"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.claude/settings.json"
+  # Grok's configuration reference merges /etc/grok's managed_config.toml,
+  # then the one in Grok's home directory, then config.toml, then
+  # requirements.toml, a later file winning.
+  printf '[compat.claude]\nhooks = false\n' > "$sys/managed_config.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
+
+  printf '[compat.claude]\nhooks = true\n' > "$HOME/.grok/managed_config.toml"
+  doctor_json
+  assert_warning grok_hook_via_claude
+  rm "$sys/managed_config.toml"
+  printf '[compat]\nclaude.hooks = false\n' > "$HOME/.grok/managed_config.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+
+  printf '[compat.claude]\nhooks = true # turned back on\n' > "$HOME/.grok/config.toml"
+  doctor_json
+  assert_warning grok_hook_via_claude
+
+  printf '[[hooks.Stop]]\nhooks = []\n\n[compat.claude]\nhooks = false\n' > "$sys/requirements.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+  printf 'compat.claude.hooks = true\n' > "$sys/requirements.toml"
+  printf 'compat.claude.hooks = false\n' > "$HOME/.grok/config.toml"
+  doctor_json
+  assert_warning grok_hook_via_claude
+
+  # A key under an array of tables belongs to that table, so it isn't the switch.
+  printf '[[hooks.Stop]]\ncompat.claude.hooks = true\n' > "$sys/requirements.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+}
+
+@test "GROK_CLAUDE_HOOKS_ENABLED and GROK_CURSOR_HOOKS_ENABLED win over every file, read as Grok reads them" {
+  sys="$TMUX_AGENT_PANES_GROK_SYSTEM_DIR"
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)" "$sys" "$HOME/.cursor"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.claude/settings.json"
+  printf 'compat.claude.hooks = false\n' > "$HOME/.grok/config.toml"
+  GROK_CLAUDE_HOOKS_ENABLED=1 doctor_json
+  assert_warning grok_hook_via_claude
+  rm "$HOME/.grok/config.toml"
+
+  printf '[compat.claude]\nhooks = false\n' > "$sys/requirements.toml"
+  GROK_CLAUDE_HOOKS_ENABLED=Yes doctor_json
+  assert_warning grok_hook_via_claude
+  # Grok leaves a value it doesn't read as a Boolean to the files.
+  GROK_CLAUDE_HOOKS_ENABLED=maybe doctor_json
+  assert_warning grok_hook_missing
+  rm "$sys/requirements.toml"
+  GROK_CLAUDE_HOOKS_ENABLED=' off ' doctor_json
+  assert_warning grok_hook_missing
+  GROK_CLAUDE_HOOKS_ENABLED=disabled doctor_json
+  assert_warning grok_hook_missing
+
+  rm "$HOME/.claude/settings.json"
+  printf '{"version":1,"hooks":{"sessionStart":[{"command":"%s save"}]}}\n' "$TOOL" > "$HOME/.cursor/hooks.json"
+  printf '[compat.cursor]\nhooks = false\n' > "$sys/requirements.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+  GROK_CURSOR_HOOKS_ENABLED=on doctor_json
+  assert_warning grok_hook_via_cursor
+  rm "$sys/requirements.toml"
+  GROK_CURSOR_HOOKS_ENABLED=no doctor_json
+  assert_warning grok_hook_missing
+}
+
 # A save trigger in Grok's TOML shape.
 grok_toml_trigger() {
   printf '[[hooks.SessionStart]]\nhooks = [{ type = "command", command = "%s save" }]\n' "$TOOL"

@@ -4061,35 +4061,59 @@ PY
 }
 
 # True when Grok's compatibility with $1, claude or cursor, is off for hooks,
-# so Grok doesn't run the hooks in that CLI's files. Grok's settings reference
-# says `hooks = false` under [compat.claude] or [compat.cursor] in Grok's
-# config.toml, $2, turns it off, and so does GROK_CLAUDE_HOOKS_ENABLED or
-# GROK_CURSOR_HOOKS_ENABLED set to false or 0. The page doesn't say which wins
-# when both are set, so either one turning it off counts. The variable is read
-# from doctor's own environment, which is the one Grok gets only when you start
-# both from the same shell.
+# so Grok doesn't run the hooks in that CLI's files, given Grok's home
+# directory as $2. `hooks = false` under [compat.claude] or [compat.cursor]
+# turns it off, and so does GROK_CLAUDE_HOOKS_ENABLED or
+# GROK_CURSOR_HOOKS_ENABLED. With none of them set, it is on.
+#
+# Grok's configuration reference merges its files in this order, a later file
+# winning: managed_config.toml in /etc/grok, then the one in its home
+# directory, then config.toml, then requirements.toml. The variable wins over
+# every file. Grok's source, compat.rs and config_layers.rs in
+# xai-org/grok-build, resolves the switch the same way. It reads the variable
+# as it reads its other switches: 1, true, yes, on or enabled turns it on, 0,
+# false, no, off or disabled turns it off, and any other value leaves the
+# files to decide.
+#
+# The variable is read from doctor's own environment, which is the one Grok
+# gets only when you start both from the same shell. Three sources aren't
+# read. The requirements.toml in Grok's home directory is left out, as
+# grok_managed_only_file leaves it out, though Grok's source merges it below
+# /etc/grok's and above config.toml without checking its signature. macOS
+# device management is not a file here. And a value that Grok's deployment
+# sends decides only when no file and no variable sets the switch.
 grok_compat_off() {
-  "$PY_BIN" -I - "$1" "$2" <<'PY'
+  local sys_dir
+  sys_dir="$(grok_system_dir)"
+  "$PY_BIN" -I - "$1" "$sys_dir/requirements.toml" "$2/config.toml" "$2/managed_config.toml" \
+    "$sys_dir/managed_config.toml" <<'PY'
 import os, re, sys
-which, path = sys.argv[1:3]
-if os.environ.get(f"GROK_{which.upper()}_HOOKS_ENABLED", "").strip().lower() in ("0", "false"):
+which, *paths = sys.argv[1:]
+value = os.environ.get(f"GROK_{which.upper()}_HOOKS_ENABLED", "").strip().lower()
+if value in ("0", "false", "no", "off", "disabled"):
     sys.exit(0)
-try:
-    lines = open(path, errors="replace").read().split("\n")
-except OSError:
+if value in ("1", "true", "yes", "on", "enabled"):
     sys.exit(1)
-table = ""
-for line in lines:
-    line = line.strip()
-    header = re.fullmatch(r"\[([^\[\]]*)\](\s*#.*)?", line)
-    if header:
-        table = re.sub(r"[\s\"']", "", header.group(1))
+# The files come in the order they win, so the first that sets the switch
+# decides.
+for path in paths:
+    try:
+        lines = open(path, errors="replace").read().split("\n")
+    except OSError:
         continue
-    m = re.fullmatch(r"([A-Za-z0-9_.\"' -]+?)\s*=\s*(true|false)(\s*#.*)?", line)
-    if m:
-        key = re.sub(r"[\s\"']", "", m.group(1))
-        if (table + "." + key if table else key) == f"compat.{which}.hooks":
-            sys.exit(0 if m.group(2) == "false" else 1)
+    table = ""
+    for line in lines:
+        line = line.strip()
+        # A [[...]] header starts an array of tables, and its keys are its own.
+        header = re.fullmatch(r"\[\[?([^\[\]]*)\]\]?(\s*#.*)?", line)
+        if header:
+            table = re.sub(r"[\s\"']", "", header.group(1))
+            continue
+        m = re.fullmatch(r"([A-Za-z0-9_.\"' -]+?)\s*=\s*(true|false)(\s*#.*)?", line)
+        if m:
+            key = re.sub(r"[\s\"']", "", m.group(1))
+            if (table + "." + key if table else key) == f"compat.{which}.hooks":
+                sys.exit(0 if m.group(2) == "false" else 1)
 sys.exit(1)
 PY
 }
@@ -4725,7 +4749,7 @@ cmd_doctor() {
     [ -z "$top" ] || grok_project_files+=("$top"/.grok/hooks/*.json)
     [ -n "$grok_hook" ] ||
       grok_project="$(save_trigger_in hooks-json "${grok_project_files[@]}" || true)"
-    if [ -z "$grok_hook" ] && [ -z "$grok_project" ] && ! grok_compat_off cursor "$grok_dir/config.toml"; then
+    if [ -z "$grok_hook" ] && [ -z "$grok_project" ] && ! grok_compat_off cursor "$grok_dir"; then
       grok_cursor="$(save_trigger_in cursor-json "$HOME/.cursor/hooks.json" "$PWD/.cursor/hooks.json" ${top:+"$top/.cursor/hooks.json"} || true)"
     fi
     if [ -n "$grok_enforced" ]; then
@@ -4742,7 +4766,7 @@ cmd_doctor() {
     elif [ -n "$grok_cursor" ]; then
       hook_grok=1
       say_info grok_hook_via_cursor "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in ${grok_cursor/#$HOME/$tilde}, Cursor's hooks file"
-    elif [ "$settings_hook" -eq 1 ] && ! grok_compat_off claude "$grok_dir/config.toml"; then
+    elif [ "$settings_hook" -eq 1 ] && ! grok_compat_off claude "$grok_dir"; then
       hook_grok=1
       say_info grok_hook_via_claude "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings"
     else
