@@ -346,6 +346,7 @@ The warning codes:
 | `no_save_hook` | no Claude Code save trigger is installed |
 | `hooks_disabled` | `disableAllHooks` in a Claude Code settings file turns off the save hook in settings files and the plugin's |
 | `save_hook_matcher_narrow` | the save hooks in the Claude Code settings files a session loads all have matchers that leave out the same one of `clear`, `compact`, `resume` and `fork`, and the plugin's hook isn't running, so no save runs on that kind of session start |
+| `save_hook_has_if` | a Claude Code save hook has an `if` field, which Claude Code evaluates only on tool events, so on `SessionStart` the hook doesn't run |
 | `config_dirs_line_unneeded` | a line of the config directories list names the default directory or repeats another, so it is ignored |
 | `config_dir_no_save_hook` | a listed config directory has no save hook or plugin, so its panes are saved only by the timer |
 | `config_dirs_share_sessions_told_apart` | on Linux, two config directories share one sessions folder, and a pane's environment tells which one it runs under |

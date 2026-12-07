@@ -26,6 +26,7 @@
 #     snapshot_unlisted_config_dir snapshot_check_failed leftover_locks
 #   warning codes: not_on_path path_identical_copy plugin_disabled
 #     plugin_other_project no_save_hook hooks_disabled save_hook_matcher_narrow
+#     save_hook_has_if
 #     config_dirs_line_unneeded config_dir_no_save_hook
 #     config_dirs_share_sessions_told_apart codex_hook_missing grok_hook_missing
 #     antigravity_hook_missing grok_hook_via_claude timer_not_running opted_out
@@ -3453,6 +3454,9 @@ PY
 # tab-separated line each:
 #   hook <file>                 a settings file whose SessionStart hooks run
 #                               tmux-agent-panes
+#   conditional <file>          a settings file with a SessionStart hook that
+#                               runs tmux-agent-panes and has an `if` field,
+#                               which stops it running
 #   narrow <file> <matchers> <left out>  a file whose save hooks' matchers
 #                               leave out clear, compact, resume or fork, which
 #                               <left out> names, when every other file's do too
@@ -3479,10 +3483,15 @@ import json, os, re, sys
 # What a SessionStart group runs: the command of each of its command hooks,
 # and the args of one in exec form, which Claude Code's hooks page describes.
 # A matcher, a status message or a prompt that names this tool runs nothing.
-def commands(group):
+# The page also says `if` is evaluated only on tool events, and that on any
+# other event a hook with `if` set doesn't run. So a hook with `if` counts
+# only when conditional is true, which asks for those hooks alone.
+def commands(group, conditional=False):
     hooks = group.get("hooks")
     for h in hooks if isinstance(hooks, list) else []:
         if not isinstance(h, dict) or h.get("type") != "command":
+            continue
+        if (h.get("if") is not None) != conditional:
             continue
         if isinstance(h.get("command"), str):
             yield h["command"]
@@ -3545,6 +3554,10 @@ for f in files:
     if first and ours_groups:
         print(f"hook\t{f}")
         saving.append((f, ours_groups))
+    if first and isinstance(groups, list) and any(
+            isinstance(g, dict) and any("tmux-agent-panes" in s for s in commands(g, True))
+            for g in groups):
+        print(f"conditional\t{f}")
     # Claude Code applies the value left after settings precedence, so a
     # later file's value is reported too, as for the plugin's setting below.
     if isinstance(d.get("disableAllHooks"), bool):
@@ -3998,7 +4011,7 @@ cmd_doctor() {
   # matcher leaves out a session start, and disableAllHooks as the last file
   # that sets it leaves it. They are reported once every file is read, because
   # a later file can turn every hook off.
-  local hook_files="" narrow_hooks="" hooks_off="" hooks_off_in="" settings_hook=0
+  local hook_files="" narrow_hooks="" conditional_hooks="" hooks_off="" hooks_off_in="" settings_hook=0
   local git_out top="" common="" main_root="" local_root="$PWD" projects
   local settings_files=("$HOME/.claude/settings.json" "$PWD/.claude/settings.json" "$PWD/.claude/settings.local.json")
   # git prints the checkout's top, then its shared git directory, relative to
@@ -4020,6 +4033,7 @@ cmd_doctor() {
     case "$kind" in
       hook) hook_files+="$a"$'\n' ;;
       narrow) narrow_hooks+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
+      conditional) conditional_hooks+="$a"$'\n' ;;
       disable) hooks_off="$b"; hooks_off_in="$a" ;;
       unreadable) say_warn settings_unreadable "${a/#$HOME/$tilde} is not valid JSON — its hooks and plugin settings can't be checked, and Claude Code may not apply them" ;;
       # Later files take precedence, as they do in Claude Code: local over
@@ -4054,6 +4068,12 @@ cmd_doctor() {
   fi
   if [ "$plugin_on" -eq 1 ] && [ "$hook_found" -eq 1 ]; then
     say_warn duplicate_save_hooks "both the plugin and a save hook in a settings file are installed — every session start saves twice; remove the hook from the settings file"
+  fi
+  if [ "$hooks_off" != true ]; then
+    while IFS= read -r a; do
+      [ -n "$a" ] || continue
+      say_info save_hook_has_if "the save hook in ${a/#$HOME/$tilde} has an \`if\` field, so it doesn't run — Claude Code evaluates \`if\` only on tool events, and on any other event it skips a hook that has one"
+    done <<<"$conditional_hooks"
   fi
   # The plugin's hook has no matcher, so with the plugin on, every start saves.
   if [ "$hooks_off" != true ] && [ "$plugin_on" -eq 0 ]; then

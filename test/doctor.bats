@@ -188,6 +188,37 @@ PY
   refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
 }
 
+@test "doctor doesn't count a save hook that has an if field, and says why" {
+  # Claude Code's hooks page says `if` is evaluated only on tool events, and
+  # that on other events a hook with `if` set doesn't run.
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY2'
+import json, sys
+path, tool = sys.argv[1:3]
+json.dump({"hooks": {"SessionStart": [{"hooks": [
+    {"type": "command", "command": tool + " save", "if": "Bash(*)"}]}]}}, open(path, "w"))
+PY2
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_warning no_save_hook
+  assert_warning save_hook_has_if
+  assert_contains "$(jmessage warnings save_hook_has_if)" "the save hook in ~/.claude/settings.json has an \`if\` field, so it doesn't run"
+  run tap doctor
+  refute_contains "$output" "save hook installed"
+
+  # A save hook beside it that has no `if` runs, and the warning stays.
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY2'
+import json, sys
+path, tool = sys.argv[1:3]
+json.dump({"hooks": {"SessionStart": [{"hooks": [
+    {"type": "command", "command": tool + " save", "if": "Bash(*)"},
+    {"type": "command", "command": tool + " save"}]}]}}, open(path, "w"))
+PY2
+  doctor_json
+  [ "$(jget hooks.claude)" = '["settings"]' ]
+  assert_warning save_hook_has_if
+  refute_contains " $(jcodes warnings) " " no_save_hook "
+}
+
 @test "doctor judges the save hooks of every settings file together, and none with the plugin on" {
   # A user hook on startup and clear, and a project hook on compact, resume
   # and fork, cover clear, compact, resume and fork between them.
