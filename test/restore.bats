@@ -172,8 +172,9 @@ PY
 
 @test "restore doesn't resume a Claude session whose process outlives the tmux server it ran in and keeps running" {
   [ "$(uname)" = Linux ] || skip "restore reads a process's environment only on Linux"
-  A="$(new_uuid)"; B="$(new_uuid)"; D="$(new_uuid)"
-  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"; write_transcript "$D" "$HOME"
+  A="$(new_uuid)"; B="$(new_uuid)"; D="$(new_uuid)"; E="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  write_transcript "$D" "$HOME"; write_transcript "$E" "$HOME"
   # A's and D's processes ignore the hangup when their terminal closes, and
   # keep running, as an agent started with nohup does. A is the pane's own
   # process. D is the child of the pane's shell.
@@ -182,23 +183,33 @@ PY
   tx new-window -d -t work -n four -c "$HOME" "bash -c \"trap '' HUP; exec claude --resume $D\"; true"
   wait_until 10 claude_running "$D"
   claude_window two "$B"
+  claude_window five "$E"
   tap save >/dev/null
   tx kill-server
   claude_running "$A"
   claude_running "$D"
+  # E runs again, started with setsid from a pane of another server, so it has
+  # no terminal. That server then dies, and E keeps running.
+  tmux -L tap-other new-session -d -s elsewhere -c "$HOME" "setsid -f claude --resume $E; exec sleep 300"
+  wait_until 10 claude_running "$E"
+  tmux -L tap-other kill-server
+  claude_running "$E"
   : > "$HOME/stub-launches.log"
 
   run tap restore
   [ "$status" -eq 0 ]
-  assert_contains "$output" "(2 session(s) already running)"
+  assert_contains "$output" "(3 session(s) already running)"
   assert_contains "$output" "claude session 'session-${A%%-*}' ($A)"
   assert_contains "$output" "claude session 'session-${D%%-*}' ($D)"
+  assert_contains "$output" "claude session 'session-${E%%-*}' ($E)"
   assert_contains "$output" "If one of them was still exiting, run tmux-agent-panes restore again to resume it."
   refute_contains "$(launches)" "--resume $A"
   assert_contains "$(launches)" "--resume $B"
   refute_contains "$(launches)" "--resume $D"
+  refute_contains "$(launches)" "--resume $E"
   claude_running "$A"
   claude_running "$D"
+  claude_running "$E"
 }
 
 @test "restore resumes a Claude session whose process has exited but not been reaped" {
