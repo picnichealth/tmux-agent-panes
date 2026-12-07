@@ -690,12 +690,11 @@ PY
 
 @test "doctor counts a project's install from a subdirectory of its checkout" {
   project="$BATS_TEST_TMPDIR/project"
-  mkdir -p "$project/.claude" "$project/sub"
+  mkdir -p "$project/sub"
   git -C "$project" init -q
   mkdir -p "$HOME/.claude/plugins"
   printf '{"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "project", "projectPath": "%s", "version": "0.1.0"}]}}\n' \
     "$project" > "$HOME/.claude/plugins/installed_plugins.json"
-  plugin_settings true > "$project/.claude/settings.json"
   cd "$project/sub"
   run tap doctor
   assert_contains "$output" "Claude Code plugin installed (tmux-agent-panes@picnicai 0.1.0, project scope) — it saves"
