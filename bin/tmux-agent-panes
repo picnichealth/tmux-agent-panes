@@ -4757,9 +4757,14 @@ cmd_doctor() {
   # manages. Grok always runs the ones in /etc/grok, in managed_config.toml
   # and requirements.toml. The managed_config.toml in Grok's home directory
   # is your own to turn off, so a save trigger there counts as one in
-  # config.toml does. With allow_managed_hooks_only, Grok runs only the hooks
-  # in /etc/grok, and those in the signed requirements.toml in its home
-  # directory, whose hooks doctor doesn't read.
+  # config.toml does. Grok's deployment writes the requirements.toml in
+  # Grok's home directory and signs it. hook_config_layers_at in Grok's
+  # loader.rs loads that file's hooks whether or not the signature verifies,
+  # as the user's own when it doesn't, so a save trigger there counts too.
+  # With allow_managed_hooks_only, Grok runs only the hooks in /etc/grok, and
+  # those in that requirements.toml while it matches its signature. doctor
+  # can't check the signature, so it then counts only a save trigger in
+  # /etc/grok, and says when that requirements.toml holds one.
   # Only asked about on a machine that has Grok at all.
   # hook_grok and hook_agy are for --json: whether a save trigger runs for a
   # session of that kind, Grok's own or the one in Claude Code's settings.
@@ -4769,7 +4774,8 @@ cmd_doctor() {
     grok_enforced="$(save_trigger_in toml "$(grok_system_dir)/requirements.toml" "$(grok_system_dir)/managed_config.toml" || true)"
     grok_pin="$(grok_managed_only_file "$grok_dir" || true)"
     grok_hook="$(save_trigger_in hooks-json "$grok_dir"/hooks/*.json || true)"
-    [ -n "$grok_hook" ] || grok_hook="$(save_trigger_in toml "$grok_dir/config.toml" "$grok_dir/managed_config.toml" || true)"
+    [ -n "$grok_hook" ] ||
+      grok_hook="$(save_trigger_in toml "$grok_dir/config.toml" "$grok_dir/managed_config.toml" "$grok_dir/requirements.toml" || true)"
     local grok_project_files=("$PWD"/.grok/hooks/*.json)
     [ -z "$top" ] || grok_project_files+=("$top"/.grok/hooks/*.json)
     [ -n "$grok_hook" ] ||
@@ -4781,7 +4787,15 @@ cmd_doctor() {
       hook_grok=1
       say_ok "Grok save trigger installed in $grok_enforced, a file your organization manages"
     elif [ -n "$grok_pin" ]; then
-      say_info grok_hooks_managed_only "Grok runs only the hooks your organization manages, because allow_managed_hooks_only is set in ${grok_pin/#$HOME/$tilde}, and none in $(grok_system_dir) is a save trigger — a grok pane is then snapshotted only by the timer"
+      local grok_pin_msg grok_signed
+      grok_pin_msg="Grok runs only the hooks your organization manages, because allow_managed_hooks_only is set in ${grok_pin/#$HOME/$tilde}, and none in $(grok_system_dir) is a save trigger"
+      grok_signed="$(save_trigger_in toml "$grok_dir/requirements.toml" || true)"
+      if [ -n "$grok_signed" ]; then
+        grok_pin_msg="$grok_pin_msg. The save trigger in ${grok_signed/#$HOME/$tilde} runs only while that file matches the signature that Grok's deployment sent, which doctor can't check — without that, a grok pane is snapshotted only by the timer"
+      else
+        grok_pin_msg="$grok_pin_msg — a grok pane is then snapshotted only by the timer"
+      fi
+      say_info grok_hooks_managed_only "$grok_pin_msg"
     elif [ -n "$grok_hook" ]; then
       hook_grok=1
       say_ok "Grok save trigger installed in ${grok_hook/#$HOME/$tilde}"

@@ -795,3 +795,40 @@ grok_toml_trigger() {
   doctor_json
   assert_contains "$(jmessage warnings grok_hooks_managed_only)" "allow_managed_hooks_only is set in $sys/managed_config.toml"
 }
+
+@test "doctor counts a Grok save trigger in the requirements.toml in Grok's home directory, but not under allow_managed_hooks_only" {
+  sys="$TMUX_AGENT_PANES_GROK_SYSTEM_DIR"
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)" "$sys"
+  # Without allow_managed_hooks_only, Grok runs this file's hooks whether or
+  # not the file matches the signature that Grok's deployment sent. There is
+  # no signature here.
+  grok_toml_trigger > "$HOME/.grok/requirements.toml"
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger installed in ~/.grok/requirements.toml"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+  refute_contains " $(jcodes warnings) " " grok_hook_missing "
+
+  # With it on, Grok runs them only while the file matches its signature,
+  # which doctor can't check, so doctor doesn't count the trigger and says
+  # why. The setting in /etc/grok:
+  printf 'allow_managed_hooks_only = true\n' > "$sys/requirements.toml"
+  doctor_json
+  assert_warning grok_hooks_managed_only
+  [ "$(jget hooks.grok)" = false ]
+  assert_contains "$(jmessage warnings grok_hooks_managed_only)" "The save trigger in ~/.grok/requirements.toml runs only while that file matches the signature that Grok's deployment sent, which doctor can't check — without that, a grok pane is snapshotted only by the timer"
+
+  # The setting in the same file as the trigger:
+  rm "$sys/requirements.toml"
+  { printf 'allow_managed_hooks_only = true\n'; grok_toml_trigger; } > "$HOME/.grok/requirements.toml"
+  doctor_json
+  assert_warning grok_hooks_managed_only
+  [ "$(jget hooks.grok)" = false ]
+  assert_contains "$(jmessage warnings grok_hooks_managed_only)" "allow_managed_hooks_only is set in ~/.grok/requirements.toml, and none in $sys is a save trigger. The save trigger in ~/.grok/requirements.toml runs only while"
+
+  # Without a trigger there, the message says the timer alone saves.
+  printf 'allow_managed_hooks_only = true\n' > "$HOME/.grok/requirements.toml"
+  doctor_json
+  refute_contains "$(jmessage warnings grok_hooks_managed_only)" "signature"
+  assert_contains "$(jmessage warnings grok_hooks_managed_only)" "is a save trigger — a grok pane is then snapshotted only by the timer"
+}
