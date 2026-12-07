@@ -11,8 +11,9 @@ permissions:
 
 jobs:
   # A release has to be a commit on main whose script and plugin manifest both
-  # report the tag's version, and whose marketplace installs the plugin from
-  # the tag, unless the tag is a pre-release. Otherwise `tmux-agent-panes --version` or the version Claude Code
+  # report the tag's version, whose CHANGELOG.md has a section for it, and
+  # whose marketplace installs the plugin from the tag, unless the tag is a
+  # pre-release. Otherwise `tmux-agent-panes --version` or the version Claude Code
   # installs would disagree with the release it came from, the marketplace
   # would keep serving the previous release, or the release would hold code
   # that was never merged.
@@ -23,7 +24,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check the tag against the script, the plugin manifest, the marketplace and main
+      - name: Check the tag against the script, the plugin manifest, CHANGELOG.md, the marketplace and main
         run: |
           tag="$GITHUB_REF_NAME"
           reported="$(bin/tmux-agent-panes --version)"
@@ -34,6 +35,11 @@ jobs:
           manifest="$(python3 -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')"
           if [ "$manifest" != "${tag#v}" ]; then
             echo "::error::tag $tag, but .claude-plugin/plugin.json has version $manifest"
+            exit 1
+          fi
+          # A pre-release with no section of its own uses the Unreleased one.
+          if ! .github/scripts/changelog-section "${tag#v}" > /dev/null; then
+            echo "::error::tag $tag, but CHANGELOG.md has no section for ${tag#v}"
             exit 1
           fi
           # A pre-release leaves the marketplace on the last full release.
@@ -94,11 +100,14 @@ jobs:
           subject-path: dist/*.tar.gz
 
       # A tag with a hyphen, such as v0.2.0-rc.1, is published as a pre-release.
+      # gh puts the notes given with --notes above the ones --generate-notes
+      # writes, which list the merged pull requests.
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           prerelease=""
           case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
+          notes="$(.github/scripts/changelog-section "${GITHUB_REF_NAME#v}")"
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
-            --title "$GITHUB_REF_NAME" $prerelease
+            --notes "$notes" --title "$GITHUB_REF_NAME" $prerelease

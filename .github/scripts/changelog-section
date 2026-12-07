@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Print the section of CHANGELOG.md for one version, without its heading and
+# without blank lines at either end. The release workflow puts it above a
+# release's generated notes, and a test checks that the version in
+# bin/tmux-agent-panes has one.
+#
+# Usage: changelog-section <version> [changelog file]
+#
+# The version is written without the tag's v, such as 0.4.0. A section starts
+# at a heading "## <version>", which may go on with the date, and ends at the
+# next "## " heading. A pre-release, a version with a hyphen such as
+# 0.5.0-rc.1, that has no section of its own gets the "## Unreleased"
+# section instead. Exits 1, printing nothing, when there is no section.
+set -euo pipefail
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+  esac
+done
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] && [ -n "$1" ] || {
+  echo "usage: changelog-section <version> [changelog file]" >&2
+  exit 2
+}
+version="$1"
+file="${2:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/CHANGELOG.md}"
+[ -f "$file" ] || { echo "changelog-section: no $file" >&2; exit 1; }
+
+# The section under heading $1, trimmed, or nothing.
+section() {
+  awk -v want="$1" '
+    /^## / {
+      if (found) exit
+      if ($2 == want) found = 1
+      next
+    }
+    found { lines[++n] = $0 }
+    END {
+      first = 1; last = n
+      while (first <= last && lines[first] ~ /^[ \t]*$/) first++
+      while (last >= first && lines[last] ~ /^[ \t]*$/) last--
+      for (i = first; i <= last; i++) print lines[i]
+    }
+  ' "$file"
+}
+
+out="$(section "$version")"
+if [ -z "$out" ]; then
+  case "$version" in *-*) out="$(section Unreleased)" ;; esac
+fi
+[ -n "$out" ] || exit 1
+printf '%s\n' "$out"

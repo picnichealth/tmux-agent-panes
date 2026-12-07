@@ -97,6 +97,27 @@ print(s["ref"])' "$REPO/.claude-plugin/marketplace.json"
   esac
 }
 
+@test "CHANGELOG.md has a section for the script's version, which the release workflow's script prints" {
+  script="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$REPO/bin/tmux-agent-panes")"
+  run "$REPO/.github/scripts/changelog-section" "$script"
+  [ "$status" -eq 0 ]
+  [ -n "$output" ]
+
+  # A section ends at the next heading, and has no blank lines at either end.
+  # A pre-release with no section of its own gets the Unreleased one.
+  printf '# Changelog\n\n## Unreleased\n\n- next\n\n## 1.2.0 (2026-01-01)\n\n- one\n- two\n\n## 1.1.0\n\n- old\n' \
+    > "$BATS_TEST_TMPDIR/CHANGELOG.md"
+  run "$REPO/.github/scripts/changelog-section" 1.2.0 "$BATS_TEST_TMPDIR/CHANGELOG.md"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'- one\n- two' ]
+  run "$REPO/.github/scripts/changelog-section" 1.3.0-rc.1 "$BATS_TEST_TMPDIR/CHANGELOG.md"
+  [ "$status" -eq 0 ]
+  [ "$output" = "- next" ]
+  run "$REPO/.github/scripts/changelog-section" 1.3.0 "$BATS_TEST_TMPDIR/CHANGELOG.md"
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+}
+
 @test "hooks.json has one SessionStart entry, with no matcher" {
   run python3 -c '
 import json, sys
