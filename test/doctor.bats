@@ -1308,6 +1308,40 @@ ROWS
   assert_contains "$output" "or they run in another tmux server, which doctor can't tell on macOS"
 }
 
+@test "doctor doesn't count a session whose process has exited but not been reaped" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  start_zombie_session "$b"
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+  refute_contains "$output" "${b:0:8}"
+}
+
+@test "doctor doesn't count a session whose process exits after its tmux server died, and counts one whose process keeps running (Linux)" {
+  [ "$(uname)" = Linux ] || skip "doctor reads a process's environment only on Linux"
+  a="$(new_uuid)"; b="$(new_uuid)"; e="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"; write_transcript "$e" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  # b's and e's processes run in panes of another server, and ignore the
+  # hangup when it dies. b's then exits while doctor waits for it. e's keeps
+  # running, as an agent started with nohup does.
+  tmux -L tap-other new-session -d -s other -c "$HOME" "trap '' HUP; exec claude --resume $b"
+  tmux -L tap-other new-window -d -t other -c "$HOME" "trap '' HUP; exec claude --resume $e"
+  wait_until 10 claude_running "$b"
+  wait_until 10 claude_running "$e"
+  tmux -L tap-other kill-server
+  claude_running "$b"
+  claude_running "$e"
+  kill_later 2 "$(session_pid "$b")"
+  run tap doctor
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "${e:0:8}"
+  refute_contains "$output" "${b:0:8}"
+}
+
 @test "doctor --json prints JSON for a snapshot whose format is NaN, Infinity or true, and no counts for one it can't read" {
   mkdir -p "$(SNAPSHOT_DIR)"
   for v in NaN Infinity 1e400 true; do

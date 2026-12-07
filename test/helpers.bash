@@ -342,6 +342,48 @@ registry_file() {
   grep -l "\"$1\"" "${CLAUDE_DIR:-$HOME/.claude}"/sessions/*.json | head -1
 }
 
+# The pid of the running claude whose registry entry holds session $1. An
+# earlier process of the session can have left an entry of its own.
+session_pid() {
+  local f pid
+  for f in "${CLAUDE_DIR:-$HOME/.claude}"/sessions/*.json; do
+    [ -f "$f" ] || continue
+    grep -q "\"$1\"" "$f" || continue
+    pid="$(basename "$f" .json)"
+    [ "$(ps -p "$pid" -o comm= 2>/dev/null | sed 's|.*/||')" = claude ] && { echo "$pid"; return 0; }
+  done
+  return 1
+}
+
+# kill_later <seconds> <pid>... — after the delay, add the line $KILLED to the
+# launch log, then kill each pid with SIGKILL. It runs in the background, with
+# fd 3, which bats reads, closed. The line is written before the kill, so a
+# launch logged after it came after the kill.
+KILLED="-- the test killed a process here --"
+kill_later() {
+  local delay="$1"; shift
+  ( sleep "$delay"; echo "$KILLED" >> "$HOME/stub-launches.log"; kill -9 "$@" 2>/dev/null ) 3>&- &
+}
+
+# The number of the first line of the launch log that holds $1, or nothing.
+launch_line() { grep -n -F -- "$1" "$HOME/stub-launches.log" | head -1 | cut -d: -f1; }
+
+# Start Claude session $1 outside tmux, under a parent that never reaps it, as
+# an init process in a container may not, then kill it and wait until it is a
+# zombie. The registry entry it wrote still names it, with the right start
+# time. Sets STANDIN to the parent, which cleanup kills.
+start_zombie_session() {
+  local pid
+  ( cd "$HOME" && exec python3 -c 'import subprocess, sys, time; subprocess.Popen(sys.argv[1:]); time.sleep(300)' \
+      claude --resume "$1" >/dev/null 2>&1 3>&- ) &
+  STANDIN=$!
+  wait_until 10 claude_running "$1" || return 1
+  pid="$(session_pid "$1")"
+  [ -n "$pid" ] || return 1
+  kill -9 "$pid"
+  wait_until 5 bash -c "ps -p $pid -o stat= | grep -q '^ *Z'"
+}
+
 # Change one field of a session's registry entry.
 set_registry_field() {
   python3 - "$(registry_file "$1")" "$2" "$3" <<'PY'

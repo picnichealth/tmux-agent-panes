@@ -476,25 +476,37 @@ PY
   refute_contains "$(launches)" "--resume $a"
 }
 
-@test "restore resumes a Grok session whose process outlives the tmux server it ran in" {
+@test "restore resumes a Grok session whose process exits while restore waits for it, and not one whose process keeps running" {
   [ "$(uname)" = Linux ] || skip "restore reads a process's environment only on Linux"
-  a="$(new_uuid)"; b="$(new_uuid)"
-  write_grok_session "$a" "$HOME"; write_grok_session "$b" "$HOME"
-  # a's process ignores the hangup when its terminal closes, and keeps its
-  # entry in active_sessions.json, as a Grok process still exiting does.
+  a="$(new_uuid)"; b="$(new_uuid)"; c="$(new_uuid)"
+  write_grok_session "$a" "$HOME"; write_grok_session "$b" "$HOME"; write_grok_session "$c" "$HOME"
+  # a's and c's processes ignore the hangup when their terminal closes, and
+  # keep their entries in active_sessions.json. a's then exits while restore
+  # waits for it, as a Grok process still exiting does. c's keeps running, as
+  # a Grok started with nohup does.
   tx new-window -d -t work -n one -c "$HOME" "bash -c \"trap '' HUP; exec grok --resume $a\"; true"
   wait_until 10 grok_running "$a"
+  tx new-window -d -t work -n three -c "$HOME" "bash -c \"trap '' HUP; exec grok --resume $c\"; true"
+  wait_until 10 grok_running "$c"
   grok_window two "$b"
   tap save >/dev/null
   tx kill-server
   grok_running "$a"
+  grok_running "$c"
   : > "$HOME/stub-launches.log"
+  kill_later 2 "$(grok_pid "$a")"
 
   run tap restore
   [ "$status" -eq 0 ]
-  refute_contains "$output" "already running"
+  assert_contains "$output" "(1 session(s) already running)"
+  assert_contains "$output" "grok session"
+  assert_contains "$output" "($c)"
   assert_contains "$(launches)" "--resume $a"
   assert_contains "$(launches)" "--resume $b"
+  refute_contains "$(launches)" "--resume $c"
+  wait_until 5 grep -qF -- "$KILLED" "$HOME/stub-launches.log"
+  [ "$(launch_line "$KILLED")" -lt "$(launch_line "--resume $a")" ]
+  grok_running "$c"
 }
 
 @test "doctor finds a Grok save trigger in a project's hooks, and in Cursor's hooks file" {

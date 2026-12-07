@@ -126,15 +126,16 @@ PY
   wait_until 10 claude_running "$B"
 }
 
-@test "restore resumes a Claude session whose process outlives the tmux server it ran in" {
+@test "restore resumes a Claude session whose process exits while restore waits for it" {
   [ "$(uname)" = Linux ] || skip "restore reads a process's environment only on Linux"
   A="$(new_uuid)"; B="$(new_uuid)"; C="$(new_uuid)"; D="$(new_uuid)"
   write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
   write_transcript "$C" "$HOME"; write_transcript "$D" "$HOME"
-  # A's and D's processes ignore the hangup when their terminal closes, as a
-  # real Claude Code process still shutting down after the server dies is
-  # still running. A is the pane's own process. D is the child of the pane's
-  # shell, which exits on the hangup, as when claude is typed at a prompt.
+  # A's and D's processes ignore the hangup when their terminal closes, so
+  # they are still running when restore starts, as a real Claude Code process
+  # may be while it shuts down after the server dies. A is the pane's own
+  # process. D is the child of the pane's shell, which exits on the hangup,
+  # as when claude is typed at a prompt.
   tx new-window -d -t work -n one -c "$HOME" "trap '' HUP; exec claude --resume $A"
   wait_until 10 claude_running "$A"
   tx new-window -d -t work -n four -c "$HOME" "bash -c \"trap '' HUP; exec claude --resume $D\"; true"
@@ -152,14 +153,52 @@ PY
   tmux -L tap-other new-session -d -s elsewhere -c "$HOME" "setsid -f claude --resume $C; exec sleep 300"
   wait_until 10 claude_running "$C"
   : > "$HOME/stub-launches.log"
+  # A and D exit while restore waits for them.
+  kill_later 2 "$(session_pid "$A")" "$(session_pid "$D")"
 
   run tap restore
   [ "$status" -eq 0 ]
   assert_contains "$output" "(1 session(s) already running)"
+  assert_contains "$output" "claude session 'session-${C%%-*}' ($C)"
   assert_contains "$(launches)" "--resume $A"
   assert_contains "$(launches)" "--resume $B"
   refute_contains "$(launches)" "--resume $C"
   assert_contains "$(launches)" "--resume $D"
+  # restore resumed A and D only after their first processes were killed.
+  wait_until 5 grep -qF -- "$KILLED" "$HOME/stub-launches.log"
+  [ "$(launch_line "$KILLED")" -lt "$(launch_line "--resume $A")" ]
+  [ "$(launch_line "$KILLED")" -lt "$(launch_line "--resume $D")" ]
+}
+
+@test "restore doesn't resume a Claude session whose process outlives the tmux server it ran in and keeps running" {
+  [ "$(uname)" = Linux ] || skip "restore reads a process's environment only on Linux"
+  A="$(new_uuid)"; B="$(new_uuid)"; D="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"; write_transcript "$D" "$HOME"
+  # A's and D's processes ignore the hangup when their terminal closes, and
+  # keep running, as an agent started with nohup does. A is the pane's own
+  # process. D is the child of the pane's shell.
+  tx new-window -d -t work -n one -c "$HOME" "trap '' HUP; exec claude --resume $A"
+  wait_until 10 claude_running "$A"
+  tx new-window -d -t work -n four -c "$HOME" "bash -c \"trap '' HUP; exec claude --resume $D\"; true"
+  wait_until 10 claude_running "$D"
+  claude_window two "$B"
+  tap save >/dev/null
+  tx kill-server
+  claude_running "$A"
+  claude_running "$D"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "(2 session(s) already running)"
+  assert_contains "$output" "claude session 'session-${A%%-*}' ($A)"
+  assert_contains "$output" "claude session 'session-${D%%-*}' ($D)"
+  assert_contains "$output" "If one of them was still exiting, run tmux-agent-panes restore again to resume it."
+  refute_contains "$(launches)" "--resume $A"
+  assert_contains "$(launches)" "--resume $B"
+  refute_contains "$(launches)" "--resume $D"
+  claude_running "$A"
+  claude_running "$D"
 }
 
 @test "restore resumes a Claude session whose process has exited but not been reaped" {
@@ -169,20 +208,7 @@ PY
   claude_window two "$B"
   tap save >/dev/null
   tx kill-server
-  # A runs outside tmux under a parent that never reaps it, as an init process
-  # in a container may not. Once it is killed, it stays a zombie, and the
-  # registry entry it wrote names it with the right start time.
-  ( cd "$HOME" && exec python3 -c 'import subprocess, sys, time; subprocess.Popen(sys.argv[1:]); time.sleep(300)' \
-      claude --resume "$A" >/dev/null 2>&1 3>&- ) &
-  STANDIN=$!
-  wait_until 10 claude_running "$A"
-  local f pid=""
-  for f in "$HOME"/.claude/sessions/*.json; do
-    grep -q "\"$A\"" "$f" && pid="$(basename "$f" .json)"
-  done
-  [ -n "$pid" ]
-  kill -9 "$pid"
-  wait_until 5 bash -c "ps -p $pid -o stat= | grep -q '^ *Z'"
+  start_zombie_session "$A"
   : > "$HOME/stub-launches.log"
 
   run tap restore

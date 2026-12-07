@@ -403,39 +403,49 @@ tmux_socket_of_pid() {
   printf '%s\n' "${value%%,*}"
 }
 
-# True when process $1 is on its way out, though it still has its pid and
-# start time, so a registry entry still describes it. restore resumes the
-# session of such a process rather than counting it as running. Two cases:
-#
-# - The process has exited, and its parent hasn't reaped it. An init process
-#   in a container may never do that.
-# - On Linux, the process started in a pane of a tmux server that is gone, and
-#   it has no terminal. When a tmux server dies, it closes each pane's
-#   terminal, and the kernel takes that terminal away from every process that
-#   had it. A Claude Code process can then take a few seconds to exit, and a
-#   restore run right after the server died would otherwise skip its session.
-#   The server is gone when no process has the pid that the TMUX in the
-#   process's environment names, or when the process that has it is a zombie
-#   or started later, because the pid went to another process. A process that
-#   still has a terminal counts as running whatever TMUX says, such as a
-#   session in an editor's terminal that inherited TMUX from a server that has
-#   since gone. So does a process with no terminal whose server still runs.
-#
-# On macOS a process's environment can't be read, so only the first case is
-# seen there, and restore skips the session of a process that is still exiting.
-process_leaving() {
-  local stat state tty start envfile value server sstate sstart
+# True when process $1 has exited and its parent hasn't reaped it, so it still
+# has its pid and start time, and a registry entry still describes it. An init
+# process in a container may never reap it.
+process_exited() {
+  local state
   if [ "$UNAME" = "Darwin" ]; then
     state="$(ps -p "$1" -o stat= 2>/dev/null || true)"
     case "${state#"${state%%[! ]*}"}" in Z*) return 0 ;; esac
     return 1
   fi
-  stat="$(cat /proc/"$1"/stat 2>/dev/null)" || return 1
+  state="$(cat /proc/"$1"/stat 2>/dev/null)" || return 1
   # Counted from after the last `)`, as proc_start_of does: the state is the
-  # 1st field, the terminal's device number the 5th, and the start time the
-  # 20th. The device number is 0 for a process with no terminal.
-  read -r state tty start <<<"$(printf '%s\n' "${stat##*) }" | awk '{print $1, $5, $20}')"
+  # 1st field.
+  state="$(printf '%s\n' "${state##*) }" | awk '{print $1}')"
   case "$state" in Z | X) return 0 ;; esac
+  return 1
+}
+
+# True when process $1 looks like it is on its way out: on Linux, it started
+# in a pane of a tmux server that is gone, and it has no terminal. When a tmux
+# server dies, it closes each pane's terminal, and the kernel takes that
+# terminal away from every process that had it. A process that the hangup
+# ends can still be running while it exits. A process that ignores the hangup,
+# such as an agent started with nohup or setsid, looks the same and keeps
+# running. So pids_running waits for such a process before it decides.
+#
+# The server is gone when no process has the pid that the TMUX in the
+# process's environment names, or when the process that has it is a zombie or
+# started later, because the pid went to another process. A process that still
+# has a terminal isn't leaving, whatever TMUX says, such as a session in an
+# editor's terminal that inherited TMUX from a server that has since gone. Nor
+# is a process with no terminal whose server still runs.
+#
+# On macOS a process's environment can't be read, so this is false there, and
+# restore skips the session of a process that is still exiting.
+process_leaving() {
+  local stat tty start envfile value server sstate sstart
+  [ "$UNAME" != "Darwin" ] || return 1
+  stat="$(cat /proc/"$1"/stat 2>/dev/null)" || return 1
+  # Counted from after the last `)`, as proc_start_of does: the terminal's
+  # device number is the 5th field, and the start time the 20th. The device
+  # number is 0 for a process with no terminal.
+  read -r tty start <<<"$(printf '%s\n' "${stat##*) }" | awk '{print $5, $20}')"
   [ "$tty" = 0 ] || return 1
   envfile="/proc/$1/environ"
   [ -r "$envfile" ] || return 1
@@ -451,6 +461,66 @@ process_leaving() {
   case "$sstate" in Z | X) return 0 ;; esac
   case "$sstart$start" in *[!0-9]*) return 1 ;; esac
   [ "$sstart" -gt "$start" ]
+}
+
+# How long pids_running waits for the processes that process_leaving says look
+# like they are on their way out, in polls 0.2 seconds apart: 5 seconds.
+#
+# The length is a choice, not a measurement, because how long Claude Code or
+# Grok takes to exit after the hangup hasn't been measured. The wait ends as
+# soon as each such process is gone, so after a crash it lasts only as long as
+# the slowest one takes to exit. It lasts the whole 5 seconds only while such a
+# process keeps running, such as an agent started with nohup, and then on each
+# restore and doctor until that process ends. A process that takes longer to
+# exit counts as running, and restore names its session and says to run it
+# again.
+LEAVING_WAIT_POLLS=25
+
+# True while process $1 is the process that started at $2, and hasn't exited.
+pid_runs_as() { [ "$(proc_start_of "$1")" = "$2" ] && ! process_exited "$1"; }
+
+# Read pids from stdin, one on each line, and print each one whose process
+# still runs, so its session counts as running. A process that has exited and
+# hasn't been reaped is left out. One that process_leaving says looks like it
+# is on its way out is waited for, all of them together, for up to
+# LEAVING_WAIT_POLLS polls. It is left out if it is gone by then, as a process
+# that the hangup ended is. It is printed if it still runs, as an agent
+# started with nohup does, because its session is still in use. restore and
+# doctor both ask this, so they agree on which sessions run.
+pids_running() {
+  local pid start polls=0 waiting i
+  local leaving=() starts=()
+  while IFS= read -r pid; do
+    case "$pid" in '' | *[!0-9]*) continue ;; esac
+    start="$(proc_start_of "$pid")"
+    [ -n "$start" ] || continue
+    ! process_exited "$pid" || continue
+    if process_leaving "$pid"; then
+      leaving+=("$pid"); starts+=("$start")
+    else
+      printf '%s\n' "$pid"
+    fi
+  done
+  [ "${#leaving[@]}" -gt 0 ] || return 0
+  while [ "$polls" -lt "$LEAVING_WAIT_POLLS" ]; do
+    waiting=0
+    for ((i = 0; i < ${#leaving[@]}; i++)); do
+      ! pid_runs_as "${leaving[$i]}" "${starts[$i]}" || { waiting=1; break; }
+    done
+    [ "$waiting" -eq 1 ] || return 0
+    sleep 0.2
+    polls=$((polls + 1))
+  done
+  for ((i = 0; i < ${#leaving[@]}; i++)); do
+    ! pid_runs_as "${leaving[$i]}" "${starts[$i]}" || printf '%s\n' "${leaving[$i]}"
+  done
+  return 0
+}
+
+# True when registry file $1 is a background session's entry, such as a
+# /fork's, or can't be read.
+registry_entry_is_bg() {
+  ! "$PY_BIN" -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("kind") == "bg")' "$1" 2>/dev/null
 }
 
 # The extra Claude config directories, read from CONFIG_DIRS_FILE by
@@ -2828,12 +2898,13 @@ live_agent_panes() {
 # one. Grok keeps one for each session in active_sessions.json. An entry counts
 # only when it describes a live process, by its pid and its start time, so an
 # entry left by a process that was killed doesn't count, even after its pid
-# goes to another process. Nor does the entry of a process on its way out, as
-# process_leaving says: one that exited and wasn't reaped, or one still
-# exiting after the tmux server it ran in died. Codex and Antigravity keep no
-# registry of running sessions, so a session of theirs outside this tmux
-# server's panes isn't seen. Nor is a Claude session on a config directory
-# that isn't listed, whose registry isn't known here.
+# goes to another process. Nor does the entry of a process that exited and
+# wasn't reaped, or of one that exits while pids_running waits for it after
+# the tmux server it ran in died. pids_running has the rule, which doctor
+# follows too. Codex and Antigravity keep no registry of running sessions, so
+# a session of theirs outside this tmux server's panes isn't seen. Nor is a
+# Claude session on a config directory that isn't listed, whose registry isn't
+# known here.
 #
 # A background session, such as a /fork, is left out: restore attaches a
 # client to one that is still running, as agent_claude_plan_launch says, and
@@ -2841,7 +2912,10 @@ live_agent_panes() {
 # of a client whose conversation was moved into a background session, because
 # its session id is the one from before the move.
 registry_live_sessions() {
-  local cdir rdir rf pid start info file
+  local cdir rdir rf pid start info file sid rows="" running
+  # Each line of rows is a pid and a session id that its entry names, joined
+  # by a tab. Which pids still run is asked once, after every registry is
+  # read, so the processes on their way out are waited for together.
   for cdir in "" ${EXTRA_DIRS[@]+"${EXTRA_DIRS[@]}"}; do
     rdir="$REGISTRY_DIR"
     [ -z "$cdir" ] || rdir="$cdir/sessions"
@@ -2851,18 +2925,18 @@ registry_live_sessions() {
       case "$pid" in '' | *[!0-9]*) continue ;; esac
       start="$(proc_start_of "$pid")"
       [ -n "$start" ] || continue
-      ! process_leaving "$pid" || continue
       info="$(registry_entry_info "$rf" "$pid" "$start" 2>/dev/null)" || continue
       # The second line names the background job of a moved conversation.
       case "$info" in *$'\n'?*) continue ;; esac
-      "$PY_BIN" -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("kind") == "bg")' "$rf" 2>/dev/null || continue
+      ! registry_entry_is_bg "$rf" || continue
       info="${info%%$'\n'*}"
-      [ -z "${info%%$'\x1f'*}" ] || printf '%s\n' "${info%%$'\x1f'*}"
+      sid="${info%%$'\x1f'*}"
+      [ -z "$sid" ] || rows="$rows$pid	$sid"$'\n'
     done
   done
   file="$(grok_home)/active_sessions.json"
-  [ -f "$file" ] || return 0
-  for pid in $("$PY_BIN" -I -c '
+  if [ -f "$file" ]; then
+    for pid in $("$PY_BIN" -I -c '
 import json, sys
 try:
     entries = json.load(open(sys.argv[1]))
@@ -2873,11 +2947,17 @@ if not isinstance(entries, list):
 pids = {str(e.get("pid")) for e in entries if isinstance(e, dict)}
 print("\n".join(p for p in sorted(pids) if p.isdigit()))
 ' "$file" 2>/dev/null || true); do
-    ! process_leaving "$pid" || continue
-    while IFS= read -r info; do
-      [ -z "${info%%$'\x1f'*}" ] || printf '%s\n' "${info%%$'\x1f'*}"
-    done < <(grok_sessions_for_pid "$pid" || true)
-  done
+      while IFS= read -r info; do
+        sid="${info%%$'\x1f'*}"
+        [ -z "$sid" ] || rows="$rows$pid	$sid"$'\n'
+      done < <(grok_sessions_for_pid "$pid" || true)
+    done
+  fi
+  [ -n "$rows" ] || return 0
+  running=" $(printf '%s' "$rows" | cut -f1 | sort -u | pids_running | tr '\n' ' ') "
+  while IFS=$'\t' read -r pid sid; do
+    case "$running" in *" $pid "*) printf '%s\n' "$sid" ;; esac
+  done <<<"${rows%$'\n'}"
   return 0
 }
 
@@ -4773,7 +4853,13 @@ cmd_doctor() {
     # /proc check, so a registry file left behind by a process that has exited,
     # whether or not its PID was since reused, is not counted as live — the same
     # guard `save` already relies on. A workspace restart leaves one such file
-    # for every Claude that was running.
+    # for every Claude that was running. Nor is a process that has exited and
+    # wasn't reaped, or one that exits while pids_running waits for it after
+    # its tmux server died. That is the rule restore follows. A background
+    # session's process, such as a /fork's, runs under the Claude daemon,
+    # outside every pane, and can outlive the tmux server that started it. So
+    # its having no terminal says nothing about it. Only whether it has exited
+    # is asked, which spares doctor the wait while such a session runs.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
     # The socket of the tmux server doctor checks. A live session whose own
@@ -4781,9 +4867,11 @@ cmd_doctor() {
     local doctor_socket live_elsewhere="" pid_socket
     doctor_socket="$(tmux_cmd list-panes -a -F '#{socket_path}' 2>/dev/null | sed -n 1p || true)"
     local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 unidentified_other="" rf pid info sid name cxpane_id cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
-    local clpane clagent clpid cltool clrc rdir cdir
+    local clpane clagent clpid cltool clrc rdir cdir live_rows="" live_pids bg
     # The default registry, then the registry of each listed config directory.
-    # The guard on the array is for bash 3.2, as in cmd_list.
+    # The guard on the array is for bash 3.2, as in cmd_list. Each line of
+    # live_rows is a pid, 1 for a background session's entry or else 0, the
+    # session id and its name, joined by tabs.
     for cdir in "" ${EXTRA_DIRS[@]+"${EXTRA_DIRS[@]}"}; do
       rdir="$REGISTRY_DIR"
       [ -z "$cdir" ] || rdir="$cdir/sessions"
@@ -4795,17 +4883,29 @@ cmd_doctor() {
         sid="${info%%$'\x1f'*}"
         [ -n "$sid" ] || continue
         name="${info#*$'\x1f'}"; name="${name%%$'\x1f'*}"
-        if pid_in_tmux "$pid"; then
-          live_in_tmux="${live_in_tmux}${sid}	${name:-(unnamed)}"$'\n'
-          pid_socket="$(tmux_socket_of_pid "$pid")"
-          if [ -n "$pid_socket" ] && [ -n "$doctor_socket" ] && [ "$pid_socket" != "$doctor_socket" ]; then
-            live_elsewhere="${live_elsewhere}${sid}"$'\n'
-          fi
-        else
-          live_outside="${live_outside}${sid}	${name:-(unnamed)}"$'\n'
-        fi
+        bg=0
+        ! registry_entry_is_bg "$rf" || bg=1
+        live_rows="${live_rows}${pid}	${bg}	${sid}	${name:-(unnamed)}"$'\n'
       done
     done
+    live_pids=" $(printf '%s' "$live_rows" | awk -F '\t' '$2 == 0 { print $1 }' | sort -u | pids_running | tr '\n' ' ') "
+    while IFS=$'\t' read -r pid bg sid name; do
+      [ -n "$pid" ] || continue
+      if [ "$bg" = 1 ]; then
+        ! process_exited "$pid" || continue
+      else
+        case "$live_pids" in *" $pid "*) ;; *) continue ;; esac
+      fi
+      if pid_in_tmux "$pid"; then
+        live_in_tmux="${live_in_tmux}${sid}	${name:-(unnamed)}"$'\n'
+        pid_socket="$(tmux_socket_of_pid "$pid")"
+        if [ -n "$pid_socket" ] && [ -n "$doctor_socket" ] && [ "$pid_socket" != "$doctor_socket" ]; then
+          live_elsewhere="${live_elsewhere}${sid}"$'\n'
+        fi
+      else
+        live_outside="${live_outside}${sid}	${name:-(unnamed)}"$'\n'
+      fi
+    done <<<"$live_rows"
 
     # Codex sessions, which have no registry to enumerate, so the panes of this
     # tmux server are the index. That also leaves out a codex in a plain shell,
