@@ -4981,10 +4981,16 @@ cmd_doctor() {
     # for every Claude that was running. Nor is a process that has exited and
     # wasn't reaped, or one that exits while pids_running waits for it after
     # its tmux server died. That is the rule restore follows. A background
-    # session's process, such as a /fork's, runs under the Claude daemon,
-    # outside every pane, and can outlive the tmux server that started it. So
-    # its having no terminal says nothing about it. Only whether it has exited
-    # is asked, which spares doctor the wait while such a session runs.
+    # session's process, such as a /fork's, runs under Claude Code's
+    # background service, outside every pane, and can outlive the tmux server
+    # that started it. So neither its terminal nor that server says anything
+    # about it, and only whether it has exited is asked. The code bundled in
+    # Claude Code 2.1.337 starts such a process without TMUX in its
+    # environment. That was read in the code, not seen on a running session.
+    # So process_leaving is false for it, and doctor wouldn't wait for it
+    # anyway. This rule keeps doctor from waiting should a release pass TMUX
+    # on. A test gives such a process the TMUX of a server that died, and
+    # checks that doctor counts it without waiting.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
     # The socket of the tmux server doctor checks. A live session whose own

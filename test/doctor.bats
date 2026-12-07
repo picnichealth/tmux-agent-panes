@@ -1342,6 +1342,30 @@ ROWS
   refute_contains "$output" "${b:0:8}"
 }
 
+@test "doctor counts a background session's process without waiting for it, though it has no terminal and its tmux server died (Linux)" {
+  [ "$(uname)" = Linux ] || skip "doctor reads a process's environment only on Linux"
+  a="$(new_uuid)"; f="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$f" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  # f is a background session, such as a /fork's. Its process was started
+  # with setsid from a pane of another server, so it has no terminal and its
+  # TMUX names that server, which then dies.
+  tmux -L tap-other new-session -d -s other -c "$HOME" "setsid -f claude --resume $f; exec sleep 300"
+  wait_until 10 claude_running "$f"
+  set_registry_field "$f" kind bg
+  tmux -L tap-other kill-server
+  pid="$(session_pid "$f")"
+  # doctor waits for any other process that looks like this one.
+  bash -c 'source "$1"; process_leaving "$2"' _ "$TOOL" "$pid"
+  # The process exits 4 seconds from now, inside the 5 seconds that doctor
+  # waits for such a process, so doctor counts it only if it doesn't wait.
+  kill_later 4 "$pid"
+  run tap doctor
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "${f:0:8}"
+}
+
 @test "doctor --json prints JSON for a snapshot whose format is NaN, Infinity or true, and no counts for one it can't read" {
   mkdir -p "$(SNAPSHOT_DIR)"
   for v in NaN Infinity 1e400 true; do
