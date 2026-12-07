@@ -4989,15 +4989,13 @@ cmd_doctor() {
     # session's process, such as a /fork's, runs under Claude Code's
     # background service, outside every pane, and can outlive the tmux server
     # that started it. So neither its terminal nor that server says anything
-    # about it, and only whether it has exited is asked. No run has shown such
-    # a process that process_leaving would wait for. In the code bundled in
-    # Claude Code 2.1.337, the service starts it on a pseudo-terminal of its
-    # own. On the paths of that code that were read, it also leaves TMUX out
-    # of the process's environment. The missing TMUX would keep
-    # process_leaving false for it, and so would the terminal, if it is the
-    # process's controlling terminal. This rule keeps doctor from waiting
-    # should a release change that. A test gives such a process no terminal and the TMUX of a server
-    # that died, and checks that doctor counts it without waiting.
+    # about it, and only whether it has exited is asked. Such a process may
+    # have a controlling terminal of the service's own, and may start without
+    # TMUX in its environment. Either one would keep process_leaving false for
+    # it, so doctor wouldn't wait for it even without this rule. Neither is
+    # verified, so the rule exempts the process from the wait. A test gives
+    # such a process no terminal and the TMUX of a server that died, and
+    # checks that doctor counts it without waiting.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
     # The socket of the tmux server doctor checks. A live session whose own
