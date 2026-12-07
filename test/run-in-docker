@@ -6,6 +6,11 @@
 # The container runs Ubuntu 24.04. Set UBUNTU_VERSION to use another release,
 # for example `UBUNTU_VERSION=26.04 test/run-in-docker`, which runs the suite
 # against the Rust rewrite of coreutils that 26.04 ships.
+#
+# The container has the release's own tmux. Set TMUX_VERSION to build another
+# one from its release on GitHub instead, for example
+# `TMUX_VERSION=3.8 test/run-in-docker`. test/Dockerfile checks the release
+# against its SHA-256 digest, which it has for tmux 3.6b, 3.7 and 3.8.
 set -euo pipefail
 for arg in "$@"; do
   case "$arg" in
@@ -14,7 +19,8 @@ for arg in "$@"; do
 done
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="${UBUNTU_VERSION:-24.04}"
-image="tmux-agent-panes-test:$version"
-docker build --quiet --build-arg "UBUNTU_VERSION=$version" --tag "$image" \
-  --file "$repo/test/Dockerfile" "$repo/test" >/dev/null
+tmux_version="${TMUX_VERSION:-}"
+image="tmux-agent-panes-test:$version${tmux_version:+-tmux$tmux_version}"
+docker build --quiet --build-arg "UBUNTU_VERSION=$version" --build-arg "TMUX_VERSION=$tmux_version" \
+  --tag "$image" --file "$repo/test/Dockerfile" "$repo/test" >/dev/null
 exec docker run --rm --volume "$repo:/src:ro" "$image" "${@:-test/}"

@@ -15,11 +15,12 @@ env:
   BATS_COMMIT: eb7f42f8d608ac693d7a4b67474f6714ea68cfc5
 
 jobs:
-  # Four jobs, each running the suite once. Each job's name is its check's
+  # Five jobs, each running the suite once. Each job's name is its check's
   # name, which a ruleset can require, so keep the names stable.
   # - macOS under Homebrew's bash 5, and under the system's bash 3.2, which
   #   the scripts promise to work under.
   # - Ubuntu 24.04, and Ubuntu 26.04, whose coreutils are the Rust rewrite.
+  # - Ubuntu 24.04 with tmux 3.8, in the job below this one.
   test:
     name: ${{ matrix.name }}
     strategy:
@@ -92,3 +93,20 @@ jobs:
 
       - name: Run the suite
         run: bats --print-output-on-failure --timing test/
+
+  # The suite on a tmux built from its release, in the container that
+  # test/run-in-docker builds. test/Dockerfile checks the release's tarball
+  # against its SHA-256 digest. The other Linux jobs run their release's own
+  # tmux, which is older.
+  test-tmux:
+    name: test (ubuntu-24.04, tmux 3.8)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run the suite in Ubuntu 24.04 with tmux 3.8
+        env:
+          UBUNTU_VERSION: '24.04'
+          TMUX_VERSION: '3.8'
+        run: test/run-in-docker --timing test/
