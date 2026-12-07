@@ -37,6 +37,10 @@ isolate() {
   for var in $(compgen -v | grep -E '^GIT_'); do unset "$var"; done
   # The plugin hook's root, and where doctor finds Claude Code's plugin record.
   unset CODEX_HOME GROK_HOME CLAUDE_CONFIG_DIR CLAUDE_PLUGIN_ROOT CLAUDE_CODE_PLUGIN_CACHE_DIR
+  # Grok's switches for reading Claude Code's and Cursor's hooks, which doctor
+  # reads from its own environment. A test that sets one sets it in front of
+  # its own call.
+  unset GROK_CLAUDE_HOOKS_ENABLED GROK_CURSOR_HOOKS_ENABLED
   # The config directory the fixture helpers below write to, which a test sets
   # in front of a single call.
   unset CLAUDE_DIR

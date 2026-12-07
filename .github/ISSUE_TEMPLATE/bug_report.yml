@@ -24,7 +24,7 @@ body:
     id: doctor
     attributes:
       label: Output of `tmux-agent-panes doctor --json`
-      description: Run it from the directory you start your agent CLI in. Remove directory names and pane titles first.
+      description: Run it from the directory you start your agent CLI in. Remove directory names, session and window names, and pane titles first.
       render: json
     validations:
       required: true
