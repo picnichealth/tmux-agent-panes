@@ -699,6 +699,19 @@ open_paths_of() {
   fi
 }
 
+# The pid of each process of this user whose name is $1, one on each line.
+# macOS's ps can give the name as a path, so the name is compared after its
+# last /.
+user_pids_named() {
+  ps -A -o uid= -o pid= -o comm= 2>/dev/null | awk -v uid="$(id -u)" -v name="$1" '
+    $1 == uid {
+      comm = $0
+      sub(/^ *[0-9]+ +[0-9]+ +/, "", comm)
+      sub(/.*\//, "", comm)
+      if (comm == name) print $2
+    }' || true
+}
+
 # Full argv as a single space-separated string.
 cmdline_of() {
   if [ "$UNAME" = "Darwin" ]; then
@@ -2888,10 +2901,10 @@ live_agent_panes() {
   return 0
 }
 
-# The id of each session that a registry says a live process runs, wherever
-# the process runs: in a pane of another tmux server, or in a plain terminal.
-# One on each line. restore subtracts these too, because a session that runs
-# anywhere must not be resumed a second time.
+# The id of each session that a registry, or a lock, says a live process
+# runs, wherever the process runs: in a pane of another tmux server, or in a
+# plain terminal. One on each line. restore subtracts these too, because a
+# session that runs anywhere must not be resumed a second time.
 #
 # Claude Code keeps an entry for each of its processes in the registry of its
 # config directory, which is read for the default directory and each listed
@@ -2901,10 +2914,20 @@ live_agent_panes() {
 # goes to another process. Nor does the entry of a process that exited and
 # wasn't reaped, or of one that exits while pids_running waits for it after
 # the tmux server it ran in died. pids_running has the rule, which doctor
-# follows too. Codex and Antigravity keep no registry of running sessions, so
-# a session of theirs outside this tmux server's panes isn't seen. Nor is a
-# Claude session on a config directory that isn't listed, whose registry isn't
-# known here.
+# follows too.
+#
+# Antigravity keeps no registry, but an agy process holds a lock file open
+# for each conversation it runs, ~/.gemini/antigravity-cli/presence/<id>.lock,
+# which agy_conversations_for_pid reads. So each agy process of this user is
+# read, and every conversation it holds counts, a sub-agent's included, as in
+# a pane. A lock file can stay on disk after its process exits, so only a file
+# that a live process holds open counts. On macOS that is read with lsof, and
+# without lsof nothing is found. Antigravity has no background sessions that
+# restore attaches to, so none is left out.
+#
+# Codex keeps no registry of running sessions, so a Codex session outside this
+# tmux server's panes isn't seen. Nor is a Claude session on a config
+# directory that isn't listed, whose registry isn't known here.
 #
 # A background session, such as a /fork, is left out: restore attaches a
 # client to one that is still running, as agent_claude_plan_launch says, and
@@ -2953,6 +2976,11 @@ print("\n".join(p for p in sorted(pids) if p.isdigit()))
       done < <(grok_sessions_for_pid "$pid" || true)
     done
   fi
+  for pid in $(user_pids_named agy); do
+    while IFS= read -r sid; do
+      [ -z "$sid" ] || rows="$rows$pid	$sid"$'\n'
+    done < <(agy_conversations_for_pid "$pid")
+  done
   [ -n "$rows" ] || return 0
   running=" $(printf '%s' "$rows" | cut -f1 | sort -u | pids_running | tr '\n' ' ') "
   while IFS=$'\t' read -r pid sid; do

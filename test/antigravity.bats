@@ -67,6 +67,52 @@ prompted_claude_pane() {
   [ ! -s "$HOME/stub-launches.log" ]
 }
 
+# True once a process named agy holds conversation $1's lock open.
+agy_holds() {
+  local pid
+  for pid in $(pgrep -x agy 2>/dev/null); do
+    if [ "$(uname)" = Darwin ]; then
+      lsof -p "$pid" -Fn 2>/dev/null | grep -qF "presence/$1.lock" && return 0
+    else
+      ls -l /proc/"$pid"/fd 2>/dev/null | grep -qF "presence/$1.lock" && return 0
+    fi
+  done
+  return 1
+}
+
+@test "restore doesn't resume an Antigravity conversation that runs outside tmux, or on another tmux server" {
+  a="$(new_uuid)"; b="$(new_uuid)"; c="$(new_uuid)"; d="$(new_uuid)"
+  write_agy_conversation "$a" "$HOME" prompted "In a terminal"
+  write_agy_conversation "$b" "$HOME" prompted "On another server"
+  write_agy_conversation "$c" "$HOME" prompted "Here"
+  write_agy_conversation "$d" "$HOME" prompted "Ended"
+  agy_window one "$a"
+  agy_window two "$b"
+  agy_window three "$c"
+  agy_window four "$d"
+  tap save >/dev/null
+  tx kill-server
+  # a runs in a plain terminal, and b on another tmux server, each holding its
+  # conversation's lock. d's process ended with the server, and its lock file
+  # stays on disk, which doesn't make it running.
+  ( cd "$HOME" && agy --conversation "$a" >/dev/null 2>&1 3>&- & )
+  tmux -L tap-other new-session -d -s elsewhere -c "$HOME" "agy --conversation $b"
+  wait_until 10 agy_holds "$a"
+  wait_until 10 agy_holds "$b"
+  [ -f "$(agy_dir)/presence/$d.lock" ]
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "(2 session(s) already running)"
+  assert_contains "$output" "antigravity session 'In a terminal' ($a)"
+  assert_contains "$output" "antigravity session 'On another server' ($b)"
+  refute_contains "$(launches)" "agy --conversation $a"
+  refute_contains "$(launches)" "agy --conversation $b"
+  assert_contains "$(launches)" "agy --conversation $c"
+  assert_contains "$(launches)" "agy --conversation $d"
+}
+
 @test "a fresh agy has no conversation: its pane is saved with no id and comes back as a fresh agy" {
   prompted_claude_pane
   tx new-window -d -t work -n fresh -c "$HOME" "agy"
