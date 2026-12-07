@@ -754,3 +754,19 @@ EOF
     assert_contains "$(jmessage warnings config_dirs_share_sessions_told_apart)" "config directory ~/.claude-second: it shares one sessions folder with ~/.claude-work"
   fi
 }
+
+@test "restore doesn't resume a session that runs outside tmux on a listed config directory" {
+  list_config_dirs "$WORK"
+  A="$(new_uuid)"; CLAUDE_DIR="$WORK" write_transcript "$A" "$HOME"
+  claude_window_on "$WORK" one "$A"
+  tap save >/dev/null
+  tx kill-server
+  ( cd "$HOME" && CLAUDE_CONFIG_DIR="$WORK" claude --resume "$A" >/dev/null 2>&1 3>&- & )
+  CLAUDE_DIR="$WORK" wait_until 10 claude_running "$A"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "already restored — all 1 session(s) in the snapshot are running"
+  refute_contains "$(launches)" "--resume $A"
+}

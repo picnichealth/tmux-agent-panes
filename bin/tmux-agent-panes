@@ -47,11 +47,12 @@
 # prints the first 8 characters of each id, and the snapshot file holds the
 # whole id.
 #
-# A session that already has a live Claude in this tmux server is never resumed
-# twice. restore subtracts, by session id, every session already running in a
-# pane of the server: all of a window already up means the window is skipped,
-# and some of it up means the missing panes are built in a NEW window rather
-# than beside the survivors —
+# A session that is already running is never resumed twice. restore
+# subtracts, by session id, every session already running in a pane of the
+# server, and every Claude or Grok session that a live process holds in its
+# registry, wherever it runs: all of a window already up means the window is
+# skipped, and some of it up means the missing panes are built in a NEW window
+# rather than beside the survivors —
 # see README.md for why that is deliberate.
 #
 # Snapshots live in ~/.claude/tmux-snapshots — machine-local on purpose, NOT
@@ -2766,6 +2767,65 @@ live_agent_panes() {
   return 0
 }
 
+# The id of each session that a registry says a live process runs, wherever
+# the process runs: in a pane of another tmux server, or in a plain terminal.
+# One on each line. restore subtracts these too, because a session that runs
+# anywhere must not be resumed a second time.
+#
+# Claude Code keeps an entry for each of its processes in the registry of its
+# config directory, which is read for the default directory and each listed
+# one. Grok keeps one for each session in active_sessions.json. An entry counts
+# only when it describes a live process, by its pid and its start time, so an
+# entry left by a process that was killed doesn't count, even after its pid
+# goes to another process. Codex and Antigravity keep no registry of running
+# sessions, so a session of theirs outside this tmux server's panes isn't
+# seen. Nor is a Claude session on a config directory that isn't listed,
+# whose registry isn't known here.
+#
+# A background session, such as a /fork, is left out: restore attaches a
+# client to one that is still running, as agent_claude_plan_launch says, and
+# a second client doesn't write the transcript a second time. So is the entry
+# of a client whose conversation was moved into a background session, because
+# its session id is the one from before the move.
+registry_live_sessions() {
+  local cdir rdir rf pid start info file
+  for cdir in "" ${EXTRA_DIRS[@]+"${EXTRA_DIRS[@]}"}; do
+    rdir="$REGISTRY_DIR"
+    [ -z "$cdir" ] || rdir="$cdir/sessions"
+    for rf in "$rdir"/*.json; do
+      [ -f "$rf" ] || continue
+      pid="$(basename "$rf" .json)"
+      case "$pid" in '' | *[!0-9]*) continue ;; esac
+      start="$(proc_start_of "$pid")"
+      [ -n "$start" ] || continue
+      info="$(registry_entry_info "$rf" "$pid" "$start" 2>/dev/null)" || continue
+      # The second line names the background job of a moved conversation.
+      case "$info" in *$'\n'?*) continue ;; esac
+      "$PY_BIN" -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("kind") == "bg")' "$rf" 2>/dev/null || continue
+      info="${info%%$'\n'*}"
+      [ -z "${info%%$'\x1f'*}" ] || printf '%s\n' "${info%%$'\x1f'*}"
+    done
+  done
+  file="$(grok_home)/active_sessions.json"
+  [ -f "$file" ] || return 0
+  for pid in $("$PY_BIN" -I -c '
+import json, sys
+try:
+    entries = json.load(open(sys.argv[1]))
+except Exception:
+    entries = []
+if not isinstance(entries, list):
+    entries = []
+pids = {str(e.get("pid")) for e in entries if isinstance(e, dict)}
+print("\n".join(p for p in sorted(pids) if p.isdigit()))
+' "$file" 2>/dev/null || true); do
+    while IFS= read -r info; do
+      [ -z "${info%%$'\x1f'*}" ] || printf '%s\n' "${info%%$'\x1f'*}"
+    done < <(grok_sessions_for_pid "$pid" || true)
+  done
+  return 0
+}
+
 # restore_one_window <continue-busy> <session id> <window-name> <layout> <saved-panes> <pane-row>...
 # — build one window and launch its panes. <continue-busy> is 1 to give a pane
 # saved as busy CONTINUE_PROMPT, 0 otherwise. <session id> is tmux's id for the
@@ -3133,7 +3193,11 @@ cmd_restore() {
   load_config_dirs
   local listed="" i
   for ((i = 0; i < ${#EXTRA_DIRS[@]}; i++)); do listed+="${EXTRA_DIRS[$i]}"$'\n'; done
-  local live_map; live_map="$(live_agent_panes)"
+  # The sessions running in this server's panes, then those a registry says
+  # run anywhere else, which have no window here.
+  local live_map sid
+  live_map="$(live_agent_panes
+    registry_live_sessions | while IFS= read -r sid; do printf '%s\t\n' "$sid"; done)"
   local plan
   plan="$(restore_plan "$file" "$live_map" "$only_session" "$listed")"
   local skipped unlisted unknown left_note=""

@@ -56,6 +56,66 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
 }
 
+# Run the Claude stub with the arguments given outside tmux, as in a plain
+# terminal, with no output, and with fd 3, which bats reads, closed.
+claude_outside_tmux() {
+  ( cd "$HOME" && claude "$@" >/dev/null 2>&1 3>&- & )
+}
+
+@test "restore doesn't resume a Claude session that runs outside tmux, or on another tmux server" {
+  A="$(new_uuid)"; B="$(new_uuid)"; C="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"; write_transcript "$C" "$HOME"
+  claude_window one "$A"
+  claude_window two "$B"
+  claude_window three "$C"
+  tap save >/dev/null
+  tx kill-server
+  # A runs in a plain terminal, and B on another tmux server. Each registers
+  # itself in the registry, as Claude Code does wherever it runs.
+  claude_outside_tmux --resume "$A"
+  tmux -L tap-other new-session -d -s elsewhere -c "$HOME" "claude --resume $B"
+  wait_until 10 claude_running "$A"
+  wait_until 10 claude_running "$B"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "(2 session(s) already running)"
+  wait_until 10 claude_running "$C"
+  assert_contains "$(cat "$HOME/stub-launches.log")" "--resume $C"
+  refute_contains "$(cat "$HOME/stub-launches.log")" "--resume $A"
+  refute_contains "$(cat "$HOME/stub-launches.log")" "--resume $B"
+}
+
+@test "a registry entry that no live process matches doesn't stop a resume" {
+  A="$(new_uuid)"; B="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  claude_window one "$A"
+  claude_window two "$B"
+  tap save >/dev/null
+  tx kill-server
+  # A's entry names a process that has exited. B's names a live process that
+  # started at another time, as when the pid went to a new process.
+  sleep 0 & gone=$!
+  wait "$gone"
+  sleep 300 3>&- & live=$!
+  python3 - "$HOME/.claude/sessions" "$gone" "$A" "$live" "$B" <<'PY'
+import json, os, sys
+d, gone, a, live, b = sys.argv[1:6]
+for pid, sid in ((gone, a), (live, b)):
+    json.dump({"pid": int(pid), "sessionId": sid, "name": "stale", "cwd": "",
+               "procStart": "1"}, open(os.path.join(d, pid + ".json"), "w"))
+PY
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  kill "$live" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "already running"
+  wait_until 10 claude_running "$A"
+  wait_until 10 claude_running "$B"
+}
+
 # Start a process that looks like a running restore, a script named
 # tmux-agent-panes run with `restore`, and set holder to its pid. It sleeps a
 # second at a time, so that no child outlives it once it is killed, and fd 3,

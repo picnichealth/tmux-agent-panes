@@ -453,3 +453,22 @@ PY
   assert_contains "$output" "tmux-agent-panes doctor"
   refute_contains "$output" "Grok"
 }
+
+@test "restore doesn't resume a Grok session that runs outside tmux" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_grok_session "$a" "$HOME"; write_grok_session "$b" "$HOME"
+  grok_window one "$a"
+  grok_window two "$b"
+  tap save >/dev/null
+  tx kill-server
+  # a runs in a plain terminal, where it registers itself as it does in tmux.
+  ( cd "$HOME" && grok --resume "$a" >/dev/null 2>&1 3>&- & )
+  wait_until 10 grok_running "$a"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "(1 session(s) already running)"
+  wait_until 10 grok_running "$b"
+  refute_contains "$(launches)" "--resume $a"
+}
