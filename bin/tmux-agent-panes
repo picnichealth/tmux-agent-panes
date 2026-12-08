@@ -3338,10 +3338,31 @@ PY
 # Print the sessions restore leaves out because they run, which restore_plan
 # described, one on each line of $1. A process that was still exiting when
 # restore looked counts as running, so a second restore resumes its session
-# once it has gone.
+# once it has gone, while the snapshot still holds it.
+#
+# $2 is the generation restore read, from --at, or empty for the snapshot.
+# A generation doesn't change, so the advice for one holds until the
+# generation is pruned. The snapshot is replaced by the next save that runs
+# after the restore settles, and it then holds only what runs in this
+# server. $3 is 1 when restore builds windows, which starts the settle time,
+# RESTORE_SETTLE_MINUTES, during which saves leave the snapshot alone. With
+# no window built, or no settle time, the next save can come at once.
 print_running_sessions() {
+  local settle="$RESTORE_SETTLE_MINUTES" unit=minutes
   printf '%s' "$1"
-  echo "If one of them was still exiting, run tmux-agent-panes restore again to resume it."
+  if [ -n "$2" ]; then
+    echo "If one of them was still exiting, run tmux-agent-panes restore --at $2 again to resume it."
+    return 0
+  fi
+  case "$settle" in '' | *[!0-9]*) settle=0 ;; *) settle="$((10#$settle))" ;; esac
+  if [ "$3" = 1 ] && [ "$settle" -gt 0 ]; then
+    [ "$settle" -ne 1 ] || unit=minute
+    echo "If one of them was still exiting, run tmux-agent-panes restore again within $settle $unit to resume it."
+    echo "After that, a save replaces the snapshot. Then use restore --at with the newest generation from before this restore, which list --all shows."
+  else
+    echo "If one of them was still exiting, run tmux-agent-panes restore again to resume it, before the next save."
+    echo "After that save, which replaces the snapshot, use restore --at with the newest generation from before this restore, which list --all shows."
+  fi
 }
 
 cmd_restore() {
@@ -3415,12 +3436,12 @@ cmd_restore() {
   if [ -z "$plan_rows" ]; then
     if [ "$skipped" -gt 0 ] && [ -n "$left_note" ]; then
       echo "already restored — $skipped session(s) in the snapshot are running ($left_note):"
-      print_running_sessions "$running"
+      print_running_sessions "$running" "$at" 0
       return 0
     fi
     if [ "$skipped" -gt 0 ]; then
       echo "already restored — all $skipped session(s) in the snapshot are running:"
-      print_running_sessions "$running"
+      print_running_sessions "$running" "$at" 0
       return 0
     fi
     [ "$unlisted" -eq 0 ] ||
@@ -3433,7 +3454,7 @@ cmd_restore() {
   # at the end and doesn't print its summary.
   if [ "$skipped" -gt 0 ]; then
     echo "already running, so not resumed:"
-    print_running_sessions "$running"
+    print_running_sessions "$running" "$at" 1
   fi
 
   # Mark the restore in flight so the saves the next few seconds will trigger —

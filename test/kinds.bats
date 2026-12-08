@@ -114,7 +114,8 @@ PY
   [ "$status" -eq 0 ]
   assert_contains "$output" "already restored — 1 session(s) in the snapshot are running (1 pane(s) skipped for an agent this copy doesn't know):
   claude session 'known' ($b)
-If one of them was still exiting, run tmux-agent-panes restore again to resume it."
+If one of them was still exiting, run tmux-agent-panes restore again to resume it, before the next save.
+After that save, which replaces the snapshot, use restore --at with the newest generation from before this restore, which list --all shows."
   [ ! -s "$HOME/stub-launches.log" ]
 }
 

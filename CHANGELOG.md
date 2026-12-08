@@ -12,7 +12,7 @@ Changes merged since the last release go under "Unreleased". A release renames t
 - `doctor` counts a save hook only when it runs: a `SessionStart` hook's command, not a status message or a comment that names the tool, and not a Claude Code hook with an `if` field or an Antigravity hook marked `"enabled": false`.
 - `doctor` reports four new warnings, `save_hook_has_if`, `hooks_managed_only`, `grok_hook_via_cursor` and `grok_hooks_managed_only`. `save_hook_matcher_narrow` now also warns about a matcher that leaves out `resume` or `fork`.
 - `doctor --json`'s `timer.count` counts only your own timers.
-- `restore` names each session it leaves out because it is already running, by its agent, its name and its id, below the line that counts them. It also says to run `restore` again if one of them was still exiting.
+- `restore` names each session it leaves out because it is already running, by its agent, its name and its id, below the line that counts them. It also says to run `restore` again if one of them was still exiting, and how long that works: within the settle time, `TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES`, 2 minutes by default, after a restore that builds windows, or before the next save after one that builds none. After that, `restore --at` with the newest generation from before the restore still has the session.
 - `doctor --json` keeps `schema` 1.
 
 **Fixes:**

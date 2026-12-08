@@ -55,7 +55,8 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$output" = "already restored — all 2 session(s) in the snapshot are running:
   claude session 'session-${A%%-*}' ($A)
   claude session 'session-${B%%-*}' ($B)
-If one of them was still exiting, run tmux-agent-panes restore again to resume it." ]
+If one of them was still exiting, run tmux-agent-panes restore again to resume it, before the next save.
+After that save, which replaces the snapshot, use restore --at with the newest generation from before this restore, which list --all shows." ]
   [ ! -s "$HOME/stub-launches.log" ]
   [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
 }
@@ -89,7 +90,8 @@ claude_outside_tmux() {
   assert_contains "$output" "already running, so not resumed:
   claude session 'session-${A%%-*}' ($A)
   claude session 'session-${B%%-*}' ($B)
-If one of them was still exiting, run tmux-agent-panes restore again to resume it.
+If one of them was still exiting, run tmux-agent-panes restore again within 2 minutes to resume it.
+After that, a save replaces the snapshot. Then use restore --at with the newest generation from before this restore, which list --all shows.
 "
   wait_until 10 claude_running "$C"
   assert_contains "$(cat "$HOME/stub-launches.log")" "--resume $C"
@@ -229,7 +231,8 @@ PY
   assert_contains "$output" "claude session 'session-${A%%-*}' ($A)"
   assert_contains "$output" "claude session 'session-${D%%-*}' ($D)"
   assert_contains "$output" "claude session 'session-${E%%-*}' ($E)"
-  assert_contains "$output" "If one of them was still exiting, run tmux-agent-panes restore again to resume it."
+  assert_contains "$output" "If one of them was still exiting, run tmux-agent-panes restore again within 2 minutes to resume it.
+After that, a save replaces the snapshot. Then use restore --at with the newest generation from before this restore, which list --all shows."
   refute_contains "$(launches)" "--resume $A"
   assert_contains "$(launches)" "--resume $B"
   refute_contains "$(launches)" "--resume $D"
@@ -990,6 +993,33 @@ PY
   run tap restore --at "$first"
   [ "$status" -eq 0 ]
   [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 2 ]
+}
+
+@test "restore's advice for a session that was still exiting follows the settle time, and names the generation it restored" {
+  save_pair
+  gen="$(ls "$(SNAPSHOT_DIR)" | grep '\.[0-9]\{8\}-[0-9]\{6\}\.json$' | head -1 | sed 's/^state\.//; s/\.json$//')"
+  tx kill-server
+  # B runs outside tmux, so restore leaves it out and builds A's window.
+  claude_outside_tmux --resume "$B"
+  wait_until 10 claude_running "$B"
+
+  run env TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES=5 "$TOOL" restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "If one of them was still exiting, run tmux-agent-panes restore again within 5 minutes to resume it."
+
+  tx kill-server
+  run tap restore --at "$gen"
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "  claude session 'session-${B%%-*}' ($B)
+If one of them was still exiting, run tmux-agent-panes restore --at $gen again to resume it."
+  refute_contains "$output" "within"
+
+  # With no settle time, saves don't wait, so the advice is the one for a
+  # restore that built no window.
+  tx kill-server
+  run env TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES=0 "$TOOL" restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "run tmux-agent-panes restore again to resume it, before the next save."
 }
 
 @test "a window of eight panes is restored whole into a fresh session" {
