@@ -694,10 +694,13 @@ claude_env_config_dir() {
 
 # Every path a process has open. The Codex kind finds a rollout file with it,
 # because Codex's argv carries no session id for a fresh launch, and the
-# Antigravity kind a lock file.
+# Antigravity kind a lock file. On macOS lsof reads them, with -n and -P so
+# that it doesn't look up a host name or a port name for each network
+# connection the process holds. Only file paths are wanted, and each lookup
+# can wait on a slow or unreachable resolver.
 open_paths_of() {
   if [ "$UNAME" = "Darwin" ]; then
-    lsof -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p' || true
+    lsof -n -P -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p' || true
   else
     local fd
     for fd in /proc/"$1"/fd/*; do

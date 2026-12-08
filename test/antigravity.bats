@@ -452,3 +452,19 @@ PY
   doctor_json
   [ "$(jget hooks.antigravity)" = true ]
 }
+
+@test "on macOS, the paths a process holds open are read with lsof, without looking up host names or port names" {
+  # A stand-in lsof, first on PATH, records its arguments and reports one
+  # file. -n and -P keep lsof from looking up a name for each network
+  # connection, which can stall on a slow resolver.
+  mkdir -p "$HOME/lsof-bin"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "$HOME/lsof-args"\nprintf "p4242\\nn/tmp/held.lock\\n"\n' > "$HOME/lsof-bin/lsof"
+  chmod +x "$HOME/lsof-bin/lsof"
+  run env PATH="$HOME/lsof-bin:$PATH" bash -c 'source "$1"; UNAME=Darwin; open_paths_of 4242' _ "$TOOL"
+  [ "$status" -eq 0 ]
+  [ "$output" = /tmp/held.lock ]
+  read -r -a args < "$HOME/lsof-args"
+  [[ " ${args[*]} " == *" -n "* ]] || return 1
+  [[ " ${args[*]} " == *" -P "* ]] || return 1
+  [[ " ${args[*]} " == *" -p 4242 "* ]] || return 1
+}
