@@ -5413,7 +5413,7 @@ cmd_doctor() {
   # matcher leaves out a session start, and disableAllHooks as the last file
   # that sets it leaves it. They are reported once every file is read, because
   # a later file can turn every hook off.
-  local hook_files="" narrow_hooks="" conditional_hooks="" hooks_off="" hooks_off_in="" settings_hook=0
+  local hook_files="" narrow_hooks="" conditional_hooks="" hooks_off="" hooks_off_in=""
   # The same for managed settings: the files whose save hooks run, whether
   # the disableAllHooks above comes from one, and the one that sets
   # allowManagedHooksOnly.
@@ -5466,7 +5466,6 @@ cmd_doctor() {
     [ "$hooks_off_managed" -eq 0 ] || all_off=1
   fi
   [ -z "$managed_only_in" ] || others_off=1
-  [ -z "$hook_files" ] || settings_hook=1
   if [ "$all_off" -eq 0 ]; then
     while IFS= read -r a; do
       [ -n "$a" ] || continue
