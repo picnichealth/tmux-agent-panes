@@ -1366,6 +1366,29 @@ ROWS
   assert_contains "$output" "${f:0:8}"
 }
 
+@test "doctor doesn't count a background session's process that exits while doctor waits for another one (Linux)" {
+  [ "$(uname)" = Linux ] || skip "doctor reads a process's environment only on Linux"
+  a="$(new_uuid)"; e="$(new_uuid)"; f="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$e" "$HOME"; write_transcript "$f" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  # e's process runs in a pane of another server and ignores the hangup when
+  # that server dies, so doctor waits the whole 5 seconds for it.
+  tmux -L tap-other new-session -d -s other -c "$HOME" "trap '' HUP; exec claude --resume $e"
+  wait_until 10 claude_running "$e"
+  tmux -L tap-other kill-server
+  claude_running "$e"
+  # f is a background session, such as a /fork's. Its process is reaped as
+  # soon as it exits, 2 seconds from now, inside doctor's wait.
+  start_reaped_session "$f"
+  set_registry_field "$f" kind bg
+  kill_later 2 "$(session_pid "$f")"
+  run tap doctor
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "${e:0:8}"
+  refute_contains "$output" "${f:0:8}"
+}
+
 @test "doctor --json prints JSON for a snapshot whose format is NaN, Infinity or true, and no counts for one it can't read" {
   mkdir -p "$(SNAPSHOT_DIR)"
   for v in NaN Infinity 1e400 true; do

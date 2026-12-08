@@ -170,6 +170,33 @@ PY
   [ "$(launch_line "$KILLED")" -lt "$(launch_line "--resume $D")" ]
 }
 
+@test "restore resumes a Claude session whose process exits while restore waits for another one" {
+  [ "$(uname)" = Linux ] || skip "restore reads a process's environment only on Linux"
+  A="$(new_uuid)"; B="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  # A's process ignores the hangup when its terminal closes, and keeps
+  # running, so restore waits the whole 5 seconds for it.
+  tx new-window -d -t work -n one -c "$HOME" "trap '' HUP; exec claude --resume $A"
+  wait_until 10 claude_running "$A"
+  claude_window two "$B"
+  tap save >/dev/null
+  tx kill-server
+  claude_running "$A"
+  # B runs again in a plain terminal, so it doesn't look like it is exiting,
+  # and it exits while restore waits for A.
+  start_reaped_session "$B"
+  : > "$HOME/stub-launches.log"
+  kill_later 2 "$(session_pid "$B")"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "(1 session(s) already running)"
+  assert_contains "$output" "claude session 'session-${A%%-*}' ($A)"
+  refute_contains "$output" "claude session 'session-${B%%-*}' ($B)"
+  refute_contains "$(launches)" "--resume $A"
+  assert_contains "$(launches)" "--resume $B"
+}
+
 @test "restore doesn't resume a Claude session whose process outlives the tmux server it ran in and keeps running" {
   [ "$(uname)" = Linux ] || skip "restore reads a process's environment only on Linux"
   A="$(new_uuid)"; B="$(new_uuid)"; D="$(new_uuid)"; E="$(new_uuid)"

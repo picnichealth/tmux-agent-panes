@@ -487,32 +487,40 @@ pid_runs_as() { [ "$(proc_start_of "$1")" = "$2" ] && ! process_exited "$1"; }
 # that the hangup ended is. It is printed if it still runs, as an agent
 # started with nohup does, because its session is still in use. restore and
 # doctor both ask this, so they agree on which sessions run.
+#
+# Each pid's start time is read first, and every pid is checked again after
+# the wait, by its pid and that start time. So a process that exits during
+# the wait isn't printed, though it didn't look like it was leaving, and
+# neither is a process that took its pid in the meantime.
 pids_running() {
   local pid start polls=0 waiting i
-  local leaving=() starts=()
+  local pids=() starts=() leaving=() leaving_starts=()
   while IFS= read -r pid; do
     case "$pid" in '' | *[!0-9]*) continue ;; esac
     start="$(proc_start_of "$pid")"
     [ -n "$start" ] || continue
     ! process_exited "$pid" || continue
+    pids+=("$pid"); starts+=("$start")
     if process_leaving "$pid"; then
-      leaving+=("$pid"); starts+=("$start")
-    else
-      printf '%s\n' "$pid"
+      leaving+=("$pid"); leaving_starts+=("$start")
     fi
   done
-  [ "${#leaving[@]}" -gt 0 ] || return 0
+  [ "${#pids[@]}" -gt 0 ] || return 0
+  if [ "${#leaving[@]}" -eq 0 ]; then
+    printf '%s\n' "${pids[@]}"
+    return 0
+  fi
   while [ "$polls" -lt "$LEAVING_WAIT_POLLS" ]; do
     waiting=0
     for ((i = 0; i < ${#leaving[@]}; i++)); do
-      ! pid_runs_as "${leaving[$i]}" "${starts[$i]}" || { waiting=1; break; }
+      ! pid_runs_as "${leaving[$i]}" "${leaving_starts[$i]}" || { waiting=1; break; }
     done
-    [ "$waiting" -eq 1 ] || return 0
+    [ "$waiting" -eq 1 ] || break
     sleep 0.2
     polls=$((polls + 1))
   done
-  for ((i = 0; i < ${#leaving[@]}; i++)); do
-    ! pid_runs_as "${leaving[$i]}" "${starts[$i]}" || printf '%s\n' "${leaving[$i]}"
+  for ((i = 0; i < ${#pids[@]}; i++)); do
+    ! pid_runs_as "${pids[$i]}" "${starts[$i]}" || printf '%s\n' "${pids[$i]}"
   done
   return 0
 }
@@ -5023,7 +5031,8 @@ cmd_doctor() {
     # session's process, such as a /fork's, runs under Claude Code's
     # background service, outside every pane, and can outlive the tmux server
     # that started it. So neither its terminal nor that server says anything
-    # about it, and only whether it has exited is asked. Such a process may
+    # about it, and only whether it still runs is asked, by its pid and start
+    # time, after pids_running's wait for the others. Such a process may
     # have a controlling terminal of the service's own, and may start without
     # TMUX in its environment. Either one would keep process_leaving false for
     # it, so doctor wouldn't wait for it even without this rule. Neither is
@@ -5037,11 +5046,11 @@ cmd_doctor() {
     local doctor_socket live_elsewhere="" pid_socket
     doctor_socket="$(tmux_cmd list-panes -a -F '#{socket_path}' 2>/dev/null | sed -n 1p || true)"
     local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 unidentified_other="" rf pid info sid name cxpane_id cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
-    local clpane clagent clpid cltool clrc rdir cdir live_rows="" live_pids bg
+    local clpane clagent clpid cltool clrc rdir cdir live_rows="" live_pids bg start
     # The default registry, then the registry of each listed config directory.
     # The guard on the array is for bash 3.2, as in cmd_list. Each line of
     # live_rows is a pid, 1 for a background session's entry or else 0, the
-    # session id and its name, joined by tabs.
+    # process's start time, the session id and its name, joined by tabs.
     for cdir in "" ${EXTRA_DIRS[@]+"${EXTRA_DIRS[@]}"}; do
       rdir="$REGISTRY_DIR"
       [ -z "$cdir" ] || rdir="$cdir/sessions"
@@ -5049,20 +5058,25 @@ cmd_doctor() {
         [ -f "$rf" ] || continue
         pid="$(basename "$rf" .json)"
         case "$pid" in *[!0-9]*) continue ;; esac
+        start="$(proc_start_of "$pid")"
+        [ -n "$start" ] || continue
         info="$(in_claude_dir "$cdir" registry_session_for_pid "$pid" 2>/dev/null)" || continue
         sid="${info%%$'\x1f'*}"
         [ -n "$sid" ] || continue
         name="${info#*$'\x1f'}"; name="${name%%$'\x1f'*}"
         bg=0
         ! registry_entry_is_bg "$rf" || bg=1
-        live_rows="${live_rows}${pid}	${bg}	${sid}	${name:-(unnamed)}"$'\n'
+        live_rows="${live_rows}${pid}	${bg}	${start}	${sid}	${name:-(unnamed)}"$'\n'
       done
     done
     live_pids=" $(printf '%s' "$live_rows" | awk -F '\t' '$2 == 0 { print $1 }' | sort -u | pids_running | tr '\n' ' ') "
-    while IFS=$'\t' read -r pid bg sid name; do
+    while IFS=$'\t' read -r pid bg start sid name; do
       [ -n "$pid" ] || continue
       if [ "$bg" = 1 ]; then
-        ! process_exited "$pid" || continue
+        # Asked after pids_running's wait, by the start time read before it,
+        # so a process that exited or lost its pid during the wait doesn't
+        # count.
+        pid_runs_as "$pid" "$start" || continue
       else
         case "$live_pids" in *" $pid "*) ;; *) continue ;; esac
       fi

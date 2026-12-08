@@ -390,6 +390,16 @@ start_zombie_session() {
   wait_until 5 bash -c "ps -p $pid -o stat= | grep -q '^ *Z'"
 }
 
+# Start Claude session $1 outside tmux, under a parent that waits for it, so
+# that the process is reaped as soon as it exits, whatever reaps orphans on
+# this machine. Sets STANDIN to the parent, which cleanup kills.
+start_reaped_session() {
+  ( cd "$HOME" && exec python3 -c 'import subprocess, sys, time; subprocess.Popen(sys.argv[1:]).wait(); time.sleep(300)' \
+      claude --resume "$1" >/dev/null 2>&1 3>&- ) &
+  STANDIN=$!
+  wait_until 10 claude_running "$1"
+}
+
 # Change one field of a session's registry entry.
 set_registry_field() {
   python3 - "$(registry_file "$1")" "$2" "$3" <<'PY'
