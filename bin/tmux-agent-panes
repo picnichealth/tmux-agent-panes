@@ -4592,15 +4592,40 @@ def specs_of(found, prefix):
     return [out[spot] for spot in sorted(out)]
 
 
-def is_save(handler, plugin=None):
+def builds(handler):
+    """Whether Grok makes a hook of a handler: a command with its command, or
+    an http hook with its URL. build_one_spec drops any other, and the hook
+    after it keeps its position."""
+    kind = handler.get("type")
+    return (kind == "command" and isinstance(handler.get("command"), str)
+            or kind == "http" and isinstance(handler.get("url"), str))
+
+
+def is_save(handler, source_dir, plugin=None, root=None):
     """Whether a handler runs this tool's save: a command that names the
     tool, or the session-start script of this tool's own plugin. Grok runs
     the command alone, so a Claude Code hook whose args hold the rest of its
-    command line doesn't save under Grok."""
+    command line doesn't save under Grok.
+
+    Grok puts a plugin's root in place of ${CLAUDE_PLUGIN_ROOT} and
+    ${GROK_PLUGIN_ROOT} when it loads the hook. run_command_hook in
+    runner/command.rs then runs a command through sh -c only when it holds a
+    space, one of | & ; > < $, or starts with ~. Any other command is run as a
+    path, from the hook file's directory when it is relative, and fails when
+    that path doesn't exist. So the plugin's command,
+    "${CLAUDE_PLUGIN_ROOT}"/scripts/session-start, which becomes
+    "<root>"/scripts/session-start with its quotes, runs only from a root
+    that holds such a character."""
     command = handler.get("command")
     if handler.get("type") != "command" or not isinstance(command, str) or handler.get("args"):
         return False
-    return TOOL in command or (plugin == TOOL and "scripts/session-start" in command)
+    if not (TOOL in command or (plugin == TOOL and "scripts/session-start" in command)):
+        return False
+    if root is not None:
+        command = command.replace("${CLAUDE_PLUGIN_ROOT}", root).replace("${GROK_PLUGIN_ROOT}", root)
+    if any(c in command for c in " |&;><$") or command.startswith("~"):
+        return True
+    return os.path.exists(command if os.path.isabs(command) else os.path.join(source_dir, command))
 
 
 def stem(path):
@@ -4851,7 +4876,7 @@ def plugin_specs():
             continue
         found = session_start_groups(data["hooks"], strict=True)
         for spot_names, matcher, handler in specs_of(found or [], f"plugin/{name}/{stem(where)}"):
-            specs.append([spot_names, matcher, handler, "plugin", where, 1, False, name])
+            specs.append([spot_names, matcher, handler, "plugin", where, 1, False, name, root])
     return specs
 
 
@@ -4860,7 +4885,7 @@ def model(signed):
     category, path and plugin, given whether the requirements.toml in Grok's
     home directory matches its signature. Also the save hooks the
     disabled-hooks file turns off, as rows of category disabled."""
-    specs = []  # each: [names, matcher, handler, category, path, rank, policy, plugin]
+    specs = []  # each: [names, matcher, handler, category, path, rank, policy, plugin, plugin root]
     layers = [
         (os.path.join(system_dir, "requirements.toml"), "enforced", "requirements/system", 6, True),
         (os.path.join(grok_home, "requirements.toml"), "own",
@@ -4877,7 +4902,7 @@ def model(signed):
             continue
         found = session_start_groups(table["hooks"], strict=False)
         for names, matcher, handler in specs_of(found or [], label):
-            specs.append([names, matcher, handler, category, path, rank, policy, None])
+            specs.append([names, matcher, handler, category, path, rank, policy, None, None])
     sources = file_sources(os.path.join(grok_home, "hooks"), "own", "global")
     for path in configured_paths():
         if path != os.path.join(grok_home, "hooks"):
@@ -4901,12 +4926,12 @@ def model(signed):
             continue
         found = session_start_groups(data["hooks"], strict=True)
         for names, matcher, handler in specs_of(found or [], prefix):
-            specs.append([names, matcher, handler, category, path, 1, False, None])
+            specs.append([names, matcher, handler, category, path, 1, False, None, None])
     # Grok keeps one copy of a hook that has the same command, URL and
     # matcher as one before it: the first, unless a later copy comes from a
     # tier that ranks higher. registry_from_specs_deduped does this.
     kept, where = [], {}
-    for spec in specs:
+    for spec in (s for s in specs if builds(s[2])):
         handler = spec[2]
         key = (handler.get("command") or "", handler.get("url") or "", spec[1])
         if key not in where:
@@ -4917,8 +4942,8 @@ def model(signed):
     kept += plugin_specs()
     disabled = disabled_names()
     rows = []
-    for names, matcher, handler, category, path, rank, policy, plugin in kept:
-        if not is_save(handler, plugin):
+    for names, matcher, handler, category, path, rank, policy, plugin, root in kept:
+        if not builds(handler) or not is_save(handler, os.path.dirname(path), plugin, root):
             continue
         if not policy and names & disabled:
             rows.append(("disabled", path, ""))
@@ -4942,7 +4967,7 @@ requirements = os.path.join(grok_home, "requirements.toml")
 table = read_toml(requirements) if os.path.isfile(requirements) else None
 if table is not None and "hooks" in table:
     found = session_start_groups(table["hooks"], strict=False)
-    if any(is_save(h) for _, _, h in specs_of(found or [], "requirements/user")):
+    if any(is_save(h, grok_home) for _, _, h in specs_of(found or [], "requirements/user")):
         print(f"signed\t{requirements}\t")
 PY
 }

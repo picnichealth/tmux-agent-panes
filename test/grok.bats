@@ -978,24 +978,35 @@ PY
   [ "$(jget hooks.grok)" = true ]
 }
 
-# Install this repository as a Claude Code plugin, as Claude Code records an
-# install from the picnicai marketplace, and enable it in Claude Code's
-# settings. Sets PLUGIN to the directory it is installed in.
+# Install this repository as a Claude Code plugin, in directory $PLUGIN, as
+# Claude Code records an install from the picnicai marketplace, and enable it
+# in Claude Code's settings, or set it to $1.
 install_claude_plugin() {
-  PLUGIN="$HOME/.claude/plugins/cache/picnicai/tmux-agent-panes/0.4.0"
   mkdir -p "$PLUGIN/.claude-plugin" "$PLUGIN/hooks"
   cp "$REPO/.claude-plugin/plugin.json" "$PLUGIN/.claude-plugin/"
   cp "$REPO/hooks/hooks.json" "$PLUGIN/hooks/"
-  printf '{"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "user", "installPath": "%s", "version": "0.4.0"}]}}\n' \
-    "$PLUGIN" > "$HOME/.claude/plugins/installed_plugins.json"
+  python3 -c 'import json, sys; json.dump({"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "user", "installPath": sys.argv[1], "version": "0.4.0"}]}}, open(sys.argv[2], "w"))' \
+    "$PLUGIN" "$HOME/.claude/plugins/installed_plugins.json"
   printf '{"enabledPlugins": {"tmux-agent-panes@picnicai": %s}}\n' "${1:-true}" > "$HOME/.claude/settings.json"
 }
 
-@test "doctor counts the Claude Code plugin's save hook for Grok, which runs the plugins Claude Code enables" {
+@test "doctor counts the Claude Code plugin's save hook for Grok only where Grok can run its command" {
   mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
+  # Grok runs the plugins Claude Code enables. It runs the plugin's command,
+  # "<root>"/scripts/session-start, as a path rather than through a shell,
+  # because the command holds no space, and no file has that path.
+  PLUGIN="$HOME/.claude/plugins/cache/picnicai/tmux-agent-panes/0.4.0"
+  install_claude_plugin
+  doctor_json
+  assert_warning grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
+
+  # From a directory whose path holds a space, Grok runs it through a shell.
+  rm -r "$HOME/.claude/plugins/cache"
+  PLUGIN="$HOME/.claude/plugins/cache/pic nic/tmux-agent-panes/0.4.0"
   install_claude_plugin
   run tap doctor
-  assert_contains "$output" "ok    Grok save trigger installed in the tmux-agent-panes plugin (~/.claude/plugins/cache/picnicai/tmux-agent-panes/0.4.0/hooks/hooks.json)"
+  assert_contains "$output" "ok    Grok save trigger installed in the tmux-agent-panes plugin (~/.claude/plugins/cache/pic nic/tmux-agent-panes/0.4.0/hooks/hooks.json)"
   doctor_json
   [ "$(jget hooks.grok)" = true ]
 
