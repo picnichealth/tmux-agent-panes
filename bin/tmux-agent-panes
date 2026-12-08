@@ -4175,18 +4175,588 @@ sys.exit(1)
 PY
 }
 
+# The save hooks Grok would run for a session started in this directory, read
+# as Grok's own code at xai-org/grok-build 2bdd1d6a63 reads them, one on each
+# line: a category, a tab, the file, a tab, and a plugin's name or nothing.
+# $1 is Grok's home directory, $2 its system directory, $3 the root of this
+# directory's git checkout or nothing, and $4 and $5 are 1 when Grok reads
+# Claude Code's and Cursor's hook files, as grok_compat_off says.
+#
+# The categories:
+#   enforced  a file in /etc/grok, whose hooks Grok always runs
+#   own       Grok's own files: its config files, its hooks directory, and
+#             each file or directory its hooks-paths file names, which Grok's
+#             /hooks command adds
+#   plugin    an installed plugin's hooks
+#   project   a project's .grok/hooks
+#   cursor    Cursor's hooks file, the user's or a project's
+#   claude    Claude Code's settings.json or settings.local.json, the user's
+#             or a project's
+#   disabled  a save hook that Grok would run but that ~/.grok/disabled-hooks
+#             turns off
+#   signed    the requirements.toml in Grok's home directory holds a save
+#             hook, whether or not it runs
+#
+# What it follows, from discovery.rs, config.rs and trust.rs in Grok's hooks
+# crate, and loader.rs and global_hook_sources.rs in its config crate:
+#   - The files, in Grok's order: the config files, highest authority first,
+#     then the hooks directory, the hooks-paths entries, Claude Code's and
+#     Cursor's files in the home directory, and the project's files. Grok
+#     reads a project's files only at the root of its git checkout, and none
+#     outside one. It reads them only once the project is trusted, which
+#     doctor doesn't check.
+#   - Claude Code's files only while Grok hasn't imported Claude Code's
+#     settings, which sets imported under [claude_compat] in config.toml.
+#     Grok reads only their hooks, so disableAllHooks and a hook's if field
+#     don't change what it runs.
+#   - Grok's parser. A group needs a list of handlers under hooks, and a
+#     handler a string type. In a JSON file, one malformed event that Grok
+#     knows drops the whole file. In a config file it drops only that event.
+#     Cursor's own flat entries have no inner list, so Grok loads nothing from
+#     such a file, though its hooks guide says Cursor's file loads unchanged.
+#   - One copy of a hook found in several files: the first, unless a later
+#     copy comes from a tier that ranks higher.
+#   - The disabled-hooks file, which names a hook by its source, its file's
+#     name, the event, and the positions of its group and of the hook. Grok
+#     numbers the groups under every spelling of SessionStart together, in
+#     the order of a hash map, so when one file uses two spellings, every
+#     order gives a name that turns the hook off. A hook in /etc/grok, or in
+#     a requirements.toml that matches its signature, can't be turned off.
+grok_save_triggers() {
+  "$PY_BIN" -I - "$@" <<'PY'
+import hashlib, itertools, json, os, re, sys
+
+grok_home, system_dir, top, claude_on, cursor_on = sys.argv[1:6]
+home = os.environ.get("HOME", "")
+cwd = os.getcwd()
+TOOL = "tmux-agent-panes"
+
+
+class Bad(Exception):
+    pass
+
+
+class Other:
+    """A TOML value that is neither a string, an integer, a Boolean, an
+    array nor a table, such as a float or a date."""
+
+
+# A reader for the TOML that Grok's files hold. Python reads TOML only from
+# 3.11 on. It reads tables, arrays of tables, dotted and quoted keys, the four
+# kinds of string, arrays and inline tables over several lines, and Booleans
+# and integers. Any other value is read as an Other. It raises Bad where the
+# file isn't TOML, and Grok then skips the file, as Grok does.
+class Toml:
+    BARE = re.compile(r"[A-Za-z0-9_-]+")
+    SCALAR = re.compile(r"[0-9A-Za-z_:.+-]+(?: [0-9][0-9:.+Z-]*)?")
+    ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\", "e": "\x1b"}
+
+    def __init__(self, text):
+        self.s, self.i = text, 0
+
+    def peek(self):
+        return self.s[self.i:self.i + 1]
+
+    def ws(self):
+        while self.peek() in (" ", "\t"):
+            self.i += 1
+
+    def ws_comment(self):
+        self.ws()
+        if self.peek() == "#":
+            j = self.s.find("\n", self.i)
+            self.i = len(self.s) if j < 0 else j
+
+    def ws_lines(self):
+        while True:
+            self.ws_comment()
+            if self.peek() not in ("\n", "\r"):
+                return
+            self.i += 1
+
+    def key(self):
+        parts = []
+        while True:
+            self.ws()
+            c = self.peek()
+            if c == '"':
+                parts.append(self.basic())
+            elif c == "'":
+                parts.append(self.literal())
+            else:
+                m = self.BARE.match(self.s, self.i)
+                if not m:
+                    raise Bad
+                parts.append(m.group())
+                self.i = m.end()
+            self.ws()
+            if self.peek() != ".":
+                return parts
+            self.i += 1
+
+    def escape(self):
+        e = self.s[self.i + 1:self.i + 2]
+        if e in self.ESCAPES:
+            self.i += 2
+            return self.ESCAPES[e]
+        n = {"u": 4, "U": 8, "x": 2}.get(e)
+        digits = self.s[self.i + 2:self.i + 2 + (n or 0)]
+        if not n or not re.fullmatch(r"[0-9A-Fa-f]{%d}" % n, digits):
+            raise Bad
+        self.i += 2 + n
+        try:
+            return chr(int(digits, 16))
+        except (ValueError, OverflowError):
+            raise Bad
+
+    def closing(self, quote):
+        """Past a closing triple quote, with up to two more quotes that
+        belong to the string."""
+        j, extra = self.i + 3, 0
+        while extra < 2 and self.s.startswith(quote, j):
+            j, extra = j + 1, extra + 1
+        self.i = j
+        return quote * extra
+
+    def basic(self):
+        out = []
+        if self.s.startswith('"""', self.i):
+            self.i += 3
+            self.i += 2 if self.s.startswith("\r\n", self.i) else self.s.startswith("\n", self.i)
+            while True:
+                if self.i >= len(self.s):
+                    raise Bad
+                if self.s.startswith('"""', self.i):
+                    out.append(self.closing('"'))
+                    return "".join(out)
+                c = self.s[self.i]
+                if c == "\\" and self.s[self.i + 1:self.i + 2] in (" ", "\t", "\r", "\n"):
+                    self.i += 1
+                    while self.peek() in (" ", "\t", "\r", "\n"):
+                        self.i += 1
+                elif c == "\\":
+                    out.append(self.escape())
+                else:
+                    out.append(c)
+                    self.i += 1
+        self.i += 1
+        while True:
+            c = self.peek()
+            if c in ("", "\n"):
+                raise Bad
+            if c == '"':
+                self.i += 1
+                return "".join(out)
+            if c == "\\":
+                out.append(self.escape())
+            else:
+                out.append(c)
+                self.i += 1
+
+    def literal(self):
+        if self.s.startswith("'''", self.i):
+            self.i += 3
+            self.i += 2 if self.s.startswith("\r\n", self.i) else self.s.startswith("\n", self.i)
+            j = self.s.find("'''", self.i)
+            if j < 0:
+                raise Bad
+            body, self.i = self.s[self.i:j], j
+            return body + self.closing("'")
+        self.i += 1
+        j = self.s.find("'", self.i)
+        if j < 0 or "\n" in self.s[self.i:j]:
+            raise Bad
+        body, self.i = self.s[self.i:j], j + 1
+        return body
+
+    def value(self):
+        c = self.peek()
+        if c == '"':
+            return self.basic()
+        if c == "'":
+            return self.literal()
+        if c == "[":
+            self.i += 1
+            out = []
+            while True:
+                self.ws_lines()
+                if self.peek() == "]":
+                    self.i += 1
+                    return out
+                out.append(self.value())
+                self.ws_lines()
+                if self.peek() == ",":
+                    self.i += 1
+                elif self.peek() == "]":
+                    self.i += 1
+                    return out
+                else:
+                    raise Bad
+        if c == "{":
+            self.i += 1
+            out = {}
+            while True:
+                self.ws_lines()
+                if self.peek() == "}":
+                    self.i += 1
+                    return out
+                k = self.key()
+                if self.peek() != "=":
+                    raise Bad
+                self.i += 1
+                self.ws()
+                self.assign(out, k, self.value())
+                self.ws_lines()
+                if self.peek() == ",":
+                    self.i += 1
+                elif self.peek() == "}":
+                    self.i += 1
+                    return out
+                else:
+                    raise Bad
+        m = self.SCALAR.match(self.s, self.i)
+        if not m:
+            raise Bad
+        self.i = m.end()
+        word = m.group().rstrip()
+        if word in ("true", "false"):
+            return word == "true"
+        if re.fullmatch(r"[+-]?(0|[1-9](_?[0-9])*)", word):
+            return int(word.replace("_", ""))
+        return Other()
+
+    def walk(self, table, keys):
+        for k in keys:
+            v = table.setdefault(k, {})
+            if isinstance(v, list):
+                if not v or not isinstance(v[-1], dict):
+                    raise Bad
+                v = v[-1]
+            if not isinstance(v, dict):
+                raise Bad
+            table = v
+        return table
+
+    def assign(self, table, keys, value):
+        table = self.walk(table, keys[:-1])
+        if keys[-1] in table:
+            raise Bad
+        table[keys[-1]] = value
+
+    def parse(self):
+        root = current = {}
+        while True:
+            self.ws_lines()
+            if self.i >= len(self.s):
+                return root
+            if self.s.startswith("[[", self.i):
+                self.i += 2
+                k = self.key()
+                if not self.s.startswith("]]", self.i):
+                    raise Bad
+                self.i += 2
+                parent = self.walk(root, k[:-1])
+                tables = parent.setdefault(k[-1], [])
+                if not isinstance(tables, list):
+                    raise Bad
+                current = {}
+                tables.append(current)
+            elif self.peek() == "[":
+                self.i += 1
+                k = self.key()
+                if self.peek() != "]":
+                    raise Bad
+                self.i += 1
+                current = self.walk(root, k)
+            else:
+                k = self.key()
+                if self.peek() != "=":
+                    raise Bad
+                self.i += 1
+                self.ws()
+                self.assign(current, k, self.value())
+            self.ws_comment()
+            if self.peek() not in ("", "\n", "\r"):
+                raise Bad
+
+
+def read_toml(path):
+    """The table in TOML file path, or None when it is missing or isn't
+    TOML."""
+    try:
+        return Toml(open(path, errors="replace").read()).parse()
+    except (OSError, Bad, RecursionError):
+        return None
+
+
+def read_json(path):
+    try:
+        return json.load(open(path))
+    except Exception:
+        return None
+
+
+# The names Grok accepts for each event, from event.rs. A key that isn't one
+# of them is skipped.
+SESSION_START = ("SessionStart", "session_start", "sessionStart")
+EVENTS = set(SESSION_START) | {
+    "UserPromptSubmit", "user_prompt_submit", "beforeSubmitPrompt",
+    "PreToolUse", "pre_tool_use", "preToolUse", "beforeShellExecution", "beforeMCPExecution", "beforeReadFile",
+    "PostToolUse", "post_tool_use", "postToolUse", "afterShellExecution", "afterMCPExecution",
+    "afterFileEdit", "afterAgentResponse", "afterAgentThought",
+    "PostToolUseFailure", "post_tool_use_failure", "postToolUseFailure",
+    "PermissionDenied", "permission_denied", "permissionDenied", "Stop", "stop",
+    "StopFailure", "stop_failure", "stopFailure", "StopCancelled", "stop_cancelled", "stopCancelled",
+    "Notification", "notification", "SubagentStart", "subagent_start", "subagentStart",
+    "SubagentStop", "subagent_stop", "subagentStop", "SubagentEnd", "subagent_end", "subagentEnd",
+    "PreCompact", "pre_compact", "preCompact", "PostCompact", "post_compact", "postCompact",
+    "SessionEnd", "session_end", "sessionEnd",
+}
+
+
+def groups_of(value):
+    """The matcher groups of one event, checked as Grok's MatcherGroup and
+    RawHandler types are: a group is a table with a list of handlers under
+    hooks, and a handler has a string type. Raises Bad otherwise."""
+    if not isinstance(value, list):
+        raise Bad
+    out = []
+    for group in value:
+        if not isinstance(group, dict):
+            raise Bad
+        matcher = group.get("matcher")
+        handlers = group.get("hooks")
+        if matcher is not None and not isinstance(matcher, str) or not isinstance(handlers, list):
+            raise Bad
+        for h in handlers:
+            if not isinstance(h, dict) or not isinstance(h.get("type"), str):
+                raise Bad
+            if any(h.get(f) is not None and not isinstance(h.get(f), str) for f in ("command", "url")):
+                raise Bad
+            timeout = h.get("timeout")
+            if timeout is not None and not (type(timeout) is int and timeout >= 0):
+                raise Bad
+            env = h.get("env")
+            if env is not None and not (isinstance(env, dict) and all(isinstance(v, str) for v in env.values())):
+                raise Bad
+        out.append((matcher or "", handlers))
+    return out
+
+
+def session_start_groups(hooks, strict):
+    """The SessionStart groups of a hooks table, by the name each is under, or
+    None when Grok loads nothing from it. A JSON file is strict: one
+    malformed event drops the whole file. A TOML file drops only that event."""
+    if not isinstance(hooks, dict):
+        return None
+    found = []
+    for key, value in hooks.items():
+        if key not in EVENTS:
+            continue
+        try:
+            groups = groups_of(value)
+        except Bad:
+            if strict:
+                return None
+            continue
+        if key in SESSION_START:
+            found.append((key, groups))
+    return found
+
+
+def specs_of(found, prefix):
+    """Each SessionStart handler of found as (name candidates, matcher,
+    handler). Grok numbers the groups of all the event's names together, in
+    the order of a hash map, so with two names in one file each order is a
+    candidate."""
+    out = {}
+    for order in itertools.permutations(range(len(found))):
+        g = 0
+        for index in order:
+            key, groups = found[index]
+            for local, (matcher, handlers) in enumerate(groups):
+                for h_index, handler in enumerate(handlers):
+                    spot = (index, local, h_index)
+                    names = out.setdefault(spot, (set(), matcher, handler))[0]
+                    names.add(f"{prefix}:session_start[{g}].hooks[{h_index}]")
+                g += 1
+    return [out[spot] for spot in sorted(out)]
+
+
+def is_save(handler, plugin=None):
+    """Whether a handler runs this tool's save: a command that names the
+    tool, or the session-start script of this tool's own plugin. Grok runs
+    the command alone, so a Claude Code hook whose args hold the rest of its
+    command line doesn't save under Grok."""
+    command = handler.get("command")
+    if handler.get("type") != "command" or not isinstance(command, str) or handler.get("args"):
+        return False
+    return TOOL in command or (plugin == TOOL and "scripts/session-start" in command)
+
+
+def stem(path):
+    name = os.path.basename(path)
+    return name[:-len(".json")] if name.endswith(".json") else os.path.splitext(name)[0]
+
+
+def hook_file_names(directory):
+    """The hook files Grok reads from a directory: its *.json files, not
+    hidden, not an editor's backup, sorted."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    keep = [n for n in names if n.endswith(".json") and len(n) > 5 and not n.startswith(".")
+            and not n.endswith(("~", ".swp", ".swo")) and os.path.isfile(os.path.join(directory, n))]
+    return [os.path.join(directory, n) for n in sorted(keep)]
+
+
+# A source is a file, the category doctor reports it under, its name prefix,
+# its rank when Grok keeps one copy of a hook it finds twice, and whether
+# Grok runs its hooks whatever the disabled-hooks file says.
+def file_sources(path, category, scope):
+    if os.path.isdir(path):
+        files = hook_file_names(path)
+    else:
+        files = [path]
+    return [(f, category, f"{scope}/{stem(f)}") for f in files]
+
+
+def configured_paths():
+    """The absolute paths in Grok's hooks-paths file, as
+    resolve_global_hook_sources reads them."""
+    try:
+        lines = open(os.path.join(grok_home, "hooks-paths"), errors="replace").read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        line = line.strip()
+        if line and os.path.isabs(line) and line not in out:
+            out.append(line)
+    return out
+
+
+def claude_imported():
+    config = read_toml(os.path.join(grok_home, "config.toml")) or {}
+    compat = config.get("claude_compat")
+    return isinstance(compat, dict) and compat.get("imported") is True
+
+
+def disabled_names():
+    try:
+        lines = open(os.path.join(grok_home, "disabled-hooks"), errors="replace").read().splitlines()
+    except OSError:
+        return set()
+    return {l.strip() for l in lines if l.strip() and not l.strip().startswith("#")}
+
+
+def plugin_specs():
+    return []
+
+
+def model(signed):
+    """The SessionStart save hooks Grok would run, in its order, as rows of
+    category, path and plugin, given whether the requirements.toml in Grok's
+    home directory matches its signature. Also the save hooks the
+    disabled-hooks file turns off, as rows of category disabled."""
+    specs = []  # each: [names, matcher, handler, category, path, rank, policy, plugin]
+    layers = [
+        (os.path.join(system_dir, "requirements.toml"), "enforced", "requirements/system", 6, True),
+        (os.path.join(grok_home, "requirements.toml"), "own",
+         "requirements/signed" if signed else "requirements/user", 5 if signed else 3, signed),
+        (os.path.join(grok_home, "config.toml"), "own", "user", 2, False),
+        (os.path.join(grok_home, "managed_config.toml"), "own", "managed", 4, False),
+        (os.path.join(system_dir, "managed_config.toml"), "enforced", "system_managed", 7, True),
+    ]
+    for path, category, label, rank, policy in layers:
+        if not os.path.isfile(path):
+            continue
+        table = read_toml(path)
+        if table is None or "hooks" not in table:
+            continue
+        found = session_start_groups(table["hooks"], strict=False)
+        for names, matcher, handler in specs_of(found or [], label):
+            specs.append([names, matcher, handler, category, path, rank, policy, None])
+    sources = file_sources(os.path.join(grok_home, "hooks"), "own", "global")
+    for path in configured_paths():
+        if path != os.path.join(grok_home, "hooks"):
+            sources += file_sources(path, "own", "global")
+    imported = claude_imported()
+    if claude_on == "1" and not imported:
+        sources += [(os.path.join(home, ".claude", n), "claude", f"global/{stem(n)}")
+                    for n in ("settings.json", "settings.local.json")]
+    if cursor_on == "1":
+        sources.append((os.path.join(home, ".cursor", "hooks.json"), "cursor", "global/hooks"))
+    if top:
+        if claude_on == "1" and not imported:
+            sources += [(os.path.join(top, ".claude", n), "claude", f"project/{stem(n)}")
+                        for n in ("settings.json", "settings.local.json")]
+        sources += file_sources(os.path.join(top, ".grok", "hooks"), "project", "project")
+        if cursor_on == "1":
+            sources.append((os.path.join(top, ".cursor", "hooks.json"), "cursor", "project/hooks"))
+    for path, category, prefix in sources:
+        data = read_json(path)
+        if not isinstance(data, dict) or "hooks" not in data:
+            continue
+        found = session_start_groups(data["hooks"], strict=True)
+        for names, matcher, handler in specs_of(found or [], prefix):
+            specs.append([names, matcher, handler, category, path, 1, False, None])
+    # Grok keeps one copy of a hook that has the same command, URL and
+    # matcher as one before it: the first, unless a later copy comes from a
+    # tier that ranks higher. registry_from_specs_deduped does this.
+    kept, where = [], {}
+    for spec in specs:
+        handler = spec[2]
+        key = (handler.get("command") or "", handler.get("url") or "", spec[1])
+        if key not in where:
+            where[key] = len(kept)
+            kept.append(spec)
+        elif spec[5] > kept[where[key]][5]:
+            kept[where[key]] = spec
+    kept += plugin_specs()
+    disabled = disabled_names()
+    rows = []
+    for names, matcher, handler, category, path, rank, policy, plugin in kept:
+        if not is_save(handler, plugin):
+            continue
+        if not policy and names & disabled:
+            rows.append(("disabled", path, ""))
+        else:
+            rows.append((category, path, plugin or ""))
+    return rows
+
+
+# Grok's deployment signs the requirements.toml in Grok's home directory,
+# which doctor can't check. Its hooks can be turned off and rank low when the
+# file doesn't match the signature, and neither when it does, so a save hook
+# counts as running only when both readings say so.
+unsigned, signed = model(False), model(True)
+for row in unsigned:
+    if row[0] != "disabled" and row in signed:
+        print("\t".join(row))
+for row in unsigned + signed:
+    if row[0] == "disabled":
+        print("\t".join(row))
+requirements = os.path.join(grok_home, "requirements.toml")
+table = read_toml(requirements) if os.path.isfile(requirements) else None
+if table is not None and "hooks" in table:
+    found = session_start_groups(table["hooks"], strict=False)
+    if any(is_save(h) for _, _, h in specs_of(found or [], "requirements/user")):
+        print(f"signed\t{requirements}\t")
+PY
+}
+
 # The first of files $2… that holds a SessionStart hook naming tmux-agent-panes,
 # for a CLI other than Claude Code, or nothing. $1 says how to read them:
 #   hooks-json   a hooks file in Claude Code's shape, {"hooks": {"SessionStart":
-#                [...]}}, as Codex and Grok read
-#   cursor-json  Cursor's hooks file, {"hooks": {"sessionStart": [...]}}, which
-#                Grok reads with Cursor's names for the events
+#                [...]}}, as Codex reads
 #   agy-json     Antigravity's hooks file, {"<name>": {"SessionStart": [...]}}.
 #                A named hook with "enabled": false doesn't run, as
 #                Antigravity's hooks page says, so it isn't a trigger.
 #   toml         a config.toml with hooks under [[hooks.SessionStart]], as
-#                Codex and Grok read. It is read line by line, because Python
-#                reads TOML only from 3.11 on.
+#                Codex reads. It is read line by line, because Python reads
+#                TOML only from 3.11 on.
 #   scripts      the files under directory $2 that a SessionStart command in
 #                files $3… runs, Codex's hooks/ directory. A script there
 #                names this tool, and the hook's command runs the script, by
@@ -4201,7 +4771,7 @@ how, files = sys.argv[1], sys.argv[2:]
 
 def handlers(entries):
     """The hooks in a list of SessionStart entries. In Claude Code's shape,
-    which Codex and Grok read, they are in each entry's hooks list. In
+    which Codex reads, they are in each entry's hooks list. In
     Antigravity's, the entries are the hooks."""
     for e in entries if isinstance(entries, list) else []:
         if isinstance(e, dict) and isinstance(e.get("hooks"), list):
@@ -4220,9 +4790,6 @@ def json_entries(path):
     if how == "agy-json":
         lists = [v.get("SessionStart") for v in d.values()
                  if isinstance(v, dict) and v.get("enabled") is not False]
-    elif how == "cursor-json":
-        hooks = d.get("hooks")
-        lists = [hooks.get(k) for k in ("sessionStart", "SessionStart")] if isinstance(hooks, dict) else []
     else:
         hooks = d.get("hooks")
         lists = [hooks.get("SessionStart")] if isinstance(hooks, dict) else []
@@ -4856,53 +5423,50 @@ cmd_doctor() {
     fi
   fi
 
-  # Grok runs a SessionStart hook from a file in its hooks directory or from
-  # its config file, and a project's own hooks from .grok/hooks once you trust
-  # the project. Its hooks page says it also reads Cursor's .cursor/hooks.json
-  # and Claude Code's settings files, unless that compatibility is turned off,
-  # so a save hook found above can serve Grok too. Which Cursor files it reads
-  # isn't on the page: doctor reads the user's ~/.cursor/hooks.json and a
-  # project's .cursor/hooks.json, which Cursor's hooks page puts at the
-  # project's root. A project is taken to be this directory, and the root of
-  # its git checkout.
+  # Grok runs SessionStart hooks from its config files, its hooks directory,
+  # the files its hooks-paths file names, Claude Code's and Cursor's hook
+  # files unless that compatibility is off, a project's own files once you
+  # trust the project, and its plugins. grok_save_triggers reads them as
+  # Grok does, and says which of them hold a save hook that Grok runs.
   #
-  # Grok's hooks guide also reads hooks from the files an organization
-  # manages. Grok always runs the ones in /etc/grok, in managed_config.toml
-  # and requirements.toml. The managed_config.toml in Grok's home directory
-  # is your own to turn off, so a save trigger there counts as one in
-  # config.toml does. Grok's deployment writes the requirements.toml in
-  # Grok's home directory and signs it. hook_config_layers_at in Grok's
-  # loader.rs loads that file's hooks whether or not the signature verifies,
-  # as the user's own when it doesn't, so a save trigger there counts too.
-  # With allow_managed_hooks_only, Grok runs only the hooks in /etc/grok, and
+  # Grok always runs the hooks in /etc/grok. Grok's deployment writes the
+  # requirements.toml in Grok's home directory and signs it, and Grok loads
+  # its hooks whether or not the signature verifies. With
+  # allow_managed_hooks_only, Grok runs only the hooks in /etc/grok, and
   # those in that requirements.toml while it matches its signature. doctor
   # can't check the signature, so it then counts only a save trigger in
   # /etc/grok, and says when that requirements.toml holds one.
   # Only asked about on a machine that has Grok at all.
   # hook_grok and hook_agy are for --json: whether a save trigger runs for a
-  # session of that kind, Grok's own or the one in Claude Code's settings.
-  local grok_dir grok_hook="" grok_project="" grok_cursor="" grok_enforced="" grok_pin="" hook_grok=0 hook_agy=0
+  # session of that kind.
+  local grok_dir grok_rows="" grok_enforced="" grok_signed="" grok_hook="" grok_plugin="" grok_plugin_name=""
+  local grok_project="" grok_cursor="" grok_claude="" grok_disabled="" grok_pin="" grok_claude_on=1 grok_cursor_on=1
+  local hook_grok=0 hook_agy=0 grok_kind grok_file grok_name
   grok_dir="$(grok_home)"
   if [ -d "$grok_dir" ]; then
-    grok_enforced="$(save_trigger_in toml "$(grok_system_dir)/requirements.toml" "$(grok_system_dir)/managed_config.toml" || true)"
     grok_pin="$(grok_managed_only_file "$grok_dir" || true)"
-    grok_hook="$(save_trigger_in hooks-json "$grok_dir"/hooks/*.json || true)"
-    [ -n "$grok_hook" ] ||
-      grok_hook="$(save_trigger_in toml "$grok_dir/config.toml" "$grok_dir/managed_config.toml" "$grok_dir/requirements.toml" || true)"
-    local grok_project_files=("$PWD"/.grok/hooks/*.json)
-    [ -z "$top" ] || grok_project_files+=("$top"/.grok/hooks/*.json)
-    [ -n "$grok_hook" ] ||
-      grok_project="$(save_trigger_in hooks-json "${grok_project_files[@]}" || true)"
-    if [ -z "$grok_hook" ] && [ -z "$grok_project" ] && ! grok_compat_off cursor "$grok_dir"; then
-      grok_cursor="$(save_trigger_in cursor-json "$HOME/.cursor/hooks.json" "$PWD/.cursor/hooks.json" ${top:+"$top/.cursor/hooks.json"} || true)"
-    fi
+    ! grok_compat_off claude "$grok_dir" || grok_claude_on=0
+    ! grok_compat_off cursor "$grok_dir" || grok_cursor_on=0
+    grok_rows="$(grok_save_triggers "$grok_dir" "$(grok_system_dir)" "$top" "$grok_claude_on" "$grok_cursor_on" || true)"
+    # The first file of each category.
+    while IFS=$'\t' read -r grok_kind grok_file grok_name; do
+      case "$grok_kind" in
+        enforced) [ -n "$grok_enforced" ] || grok_enforced="$grok_file" ;;
+        signed) grok_signed="$grok_file" ;;
+        own) [ -n "$grok_hook" ] || grok_hook="$grok_file" ;;
+        plugin) [ -n "$grok_plugin" ] || { grok_plugin="$grok_file"; grok_plugin_name="$grok_name"; } ;;
+        project) [ -n "$grok_project" ] || grok_project="$grok_file" ;;
+        cursor) [ -n "$grok_cursor" ] || grok_cursor="$grok_file" ;;
+        claude) [ -n "$grok_claude" ] || grok_claude="$grok_file" ;;
+        disabled) [ -n "$grok_disabled" ] || grok_disabled="$grok_file" ;;
+      esac
+    done <<<"$grok_rows"
     if [ -n "$grok_enforced" ]; then
       hook_grok=1
       say_ok "Grok save trigger installed in $grok_enforced, a file your organization manages"
     elif [ -n "$grok_pin" ]; then
-      local grok_pin_msg grok_signed
+      local grok_pin_msg
       grok_pin_msg="Grok runs only the hooks your organization manages, because allow_managed_hooks_only is set in ${grok_pin/#$HOME/$tilde}, and none in $(grok_system_dir) is a save trigger"
-      grok_signed="$(save_trigger_in toml "$grok_dir/requirements.toml" || true)"
       if [ -n "$grok_signed" ]; then
         grok_pin_msg="$grok_pin_msg. The save trigger in ${grok_signed/#$HOME/$tilde} runs only while that file matches the signature that Grok's deployment sent, which doctor can't check — without that, a grok pane is snapshotted only by the timer"
       else
@@ -4912,15 +5476,20 @@ cmd_doctor() {
     elif [ -n "$grok_hook" ]; then
       hook_grok=1
       say_ok "Grok save trigger installed in ${grok_hook/#$HOME/$tilde}"
+    elif [ -n "$grok_plugin" ]; then
+      hook_grok=1
+      say_ok "Grok save trigger installed in the $grok_plugin_name plugin (${grok_plugin/#$HOME/$tilde})"
     elif [ -n "$grok_project" ]; then
       hook_grok=1
       say_ok "Grok save trigger found in ${grok_project/#$HOME/$tilde}, a project's hooks — Grok runs them once you trust the project, with /hooks-trust"
     elif [ -n "$grok_cursor" ]; then
       hook_grok=1
       say_info grok_hook_via_cursor "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in ${grok_cursor/#$HOME/$tilde}, Cursor's hooks file"
-    elif [ "$settings_hook" -eq 1 ] && ! grok_compat_off claude "$grok_dir"; then
+    elif [ -n "$grok_claude" ]; then
       hook_grok=1
-      say_info grok_hook_via_claude "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings"
+      say_info grok_hook_via_claude "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings, in ${grok_claude/#$HOME/$tilde}"
+    elif [ -n "$grok_disabled" ]; then
+      say_info grok_hook_missing "Grok SessionStart save trigger not installed (${grok_dir/#$HOME/$tilde}/hooks) — the one in ${grok_disabled/#$HOME/$tilde} is turned off in ${grok_dir/#$HOME/$tilde}/disabled-hooks, so a grok pane is snapshotted only by the timer"
     else
       say_info grok_hook_missing "Grok SessionStart save trigger not installed (${grok_dir/#$HOME/$tilde}/hooks) — a grok pane is then snapshotted only by the timer"
     fi

@@ -432,7 +432,7 @@ PY
   # doctor reads the hooks under [[hooks.SessionStart]], so a mention of the
   # tool elsewhere in the file isn't a trigger.
   mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
-  printf '[[hooks.SessionStart]]\ncommand = "%s save"\n' "$TOOL" > "$HOME/.grok/config.toml"
+  grok_toml_trigger > "$HOME/.grok/config.toml"
 
   run tap doctor
   assert_contains "$output" "ok    Grok save trigger installed in ~/.grok/config.toml"
@@ -512,17 +512,19 @@ PY
 
 @test "doctor finds a Grok save trigger in a project's hooks, and in Cursor's hooks file" {
   mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)" .grok/hooks
+  # Grok reads a project's hooks at the root of its git checkout.
+  git init -q
   printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
     "$TOOL" > .grok/hooks/save.json
   run tap doctor
-  assert_contains "$output" "ok    Grok save trigger found in $PWD/.grok/hooks/save.json, a project's hooks"
+  assert_contains "$output" "ok    Grok save trigger found in $(pwd -P)/.grok/hooks/save.json, a project's hooks"
   doctor_json
   [ "$(jget hooks.grok)" = true ]
 
   # Cursor's file, with Cursor's name for the event.
   rm .grok/hooks/save.json
   mkdir -p "$HOME/.cursor"
-  printf '{"version":1,"hooks":{"sessionStart":[{"command":"%s save"}]}}\n' "$TOOL" > "$HOME/.cursor/hooks.json"
+  printf '{"version":1,"hooks":{"sessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' "$TOOL" > "$HOME/.cursor/hooks.json"
   doctor_json
   assert_warning grok_hook_via_cursor
   [ "$(jget hooks.grok)" = true ]
@@ -544,7 +546,7 @@ PY
   # temporary directory is under /var, a link to /private/var.
   project="$(cd "$project" && pwd -P)"
   git -C "$project" init -q
-  printf '{"version":1,"hooks":{"sessionStart":[{"command":"%s save"}]}}\n' "$TOOL" > "$project/.cursor/hooks.json"
+  printf '{"version":1,"hooks":{"sessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' "$TOOL" > "$project/.cursor/hooks.json"
   cd "$project/sub"
   doctor_json
   assert_warning grok_hook_via_cursor
@@ -647,7 +649,7 @@ PY
   # Cursor's switch is read from it too.
   rm "$HOME/.claude/settings.json" "$HOME/.grok/config.toml"
   mkdir -p "$HOME/.cursor"
-  printf '{"version":1,"hooks":{"sessionStart":[{"command":"%s save"}]}}\n' "$TOOL" > "$HOME/.cursor/hooks.json"
+  printf '{"version":1,"hooks":{"sessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' "$TOOL" > "$HOME/.cursor/hooks.json"
   doctor_json
   assert_warning grok_hook_via_cursor
   printf '[compat.cursor]\nhooks = false\n' > "$HOME/.grok/requirements.toml"
@@ -678,7 +680,7 @@ PY
   assert_warning grok_hook_missing
 
   rm "$HOME/.claude/settings.json"
-  printf '{"version":1,"hooks":{"sessionStart":[{"command":"%s save"}]}}\n' "$TOOL" > "$HOME/.cursor/hooks.json"
+  printf '{"version":1,"hooks":{"sessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' "$TOOL" > "$HOME/.cursor/hooks.json"
   printf '[compat.cursor]\nhooks = false\n' > "$sys/requirements.toml"
   doctor_json
   assert_warning grok_hook_missing
@@ -833,3 +835,146 @@ grok_toml_trigger() {
   refute_contains "$(jmessage warnings grok_hooks_managed_only)" "signature"
   assert_contains "$(jmessage warnings grok_hooks_managed_only)" "is a save trigger — a grok pane is then snapshotted only by the timer"
 }
+
+# A SessionStart hook that runs a save, in the JSON shape Grok reads.
+grok_json_trigger() {
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' "$TOOL"
+}
+
+@test "doctor counts a save hook in ~/.claude/settings.local.json for Grok, which reads only its hooks" {
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
+  # Grok reads the hooks of Claude Code's settings files, and neither
+  # disableAllHooks nor a hook's if field, which Claude Code follows.
+  python3 - "$HOME/.claude/settings.local.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+json.dump({"disableAllHooks": True, "hooks": {"SessionStart": [{"hooks": [
+    {"type": "command", "command": tool + " save", "if": "Bash(git *)"}]}]}}, open(path, "w"))
+PY
+  doctor_json
+  assert_warning grok_hook_via_claude
+  [ "$(jget hooks.grok)" = true ]
+  assert_contains "$(jmessage warnings grok_hook_via_claude)" "it runs the save hook in Claude Code's settings, in ~/.claude/settings.local.json"
+
+  # After Grok imports Claude Code's settings, it reads none of these files.
+  printf '[claude_compat]\nimported = true\n' > "$HOME/.grok/config.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
+}
+
+@test "doctor doesn't count Claude Code's managed settings, or settings outside the checkout's root, for Grok" {
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)" "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR"
+  # Claude Code runs a save hook in its managed settings. Grok doesn't read
+  # that file's hooks.
+  grok_json_trigger > "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.json"
+  run tap doctor
+  assert_contains "$output" "save hook installed in $TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.json"
+  doctor_json
+  assert_warning grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
+  rm "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.json"
+
+  # Claude Code reads the settings of the directory it starts in. Grok reads
+  # a project's files only at the root of its git checkout.
+  project="$BATS_TEST_TMPDIR/project"
+  mkdir -p "$project/sub/.claude" "$project/sub/.grok/hooks" "$project/.grok/hooks"
+  project="$(cd "$project" && pwd -P)"
+  grok_json_trigger > "$project/sub/.claude/settings.json"
+  grok_json_trigger > "$project/sub/.grok/hooks/save.json"
+  cd "$project/sub"
+  doctor_json
+  assert_warning grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
+  # Outside a git checkout there is no project.
+  cd "$project"
+  grok_json_trigger > "$project/.grok/hooks/save.json"
+  doctor_json
+  assert_warning grok_hook_missing
+  git -C "$project" init -q
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger found in $project/.grok/hooks/save.json, a project's hooks"
+}
+
+@test "doctor counts only a Grok hook file that Grok can parse, in the shape it parses" {
+  mkdir -p "$HOME/.grok/hooks" "$HOME/.cursor" "$(SNAPSHOT_DIR)"
+  # Cursor's own flat entries have no inner hooks list, which Grok's parser
+  # requires, so Grok loads nothing from the file.
+  printf '{"version":1,"hooks":{"sessionStart":[{"command":"%s save"}]}}\n' "$TOOL" > "$HOME/.cursor/hooks.json"
+  # One malformed group under an event Grok knows drops the whole file.
+  printf '{"hooks":{"Stop":[{"matcher":""}],"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.grok/hooks/broken.json"
+  # A handler needs a type.
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"command":"%s save"}]}]}}\n' "$TOOL" > "$HOME/.grok/hooks/untyped.json"
+  # In TOML, a group needs its inner hooks too.
+  printf '[[hooks.SessionStart]]\ncommand = "%s save"\n' "$TOOL" > "$HOME/.grok/config.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
+
+  # An event Grok doesn't know is skipped, and the rest of the file loads.
+  printf '{"hooks":{"FutureEvent":7,"sessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.cursor/hooks.json"
+  doctor_json
+  assert_warning grok_hook_via_cursor
+}
+
+@test "doctor finds a Grok save trigger in a hook directory or file that ~/.grok/hooks-paths names" {
+  mkdir -p "$HOME/.grok/custom" "$(SNAPSHOT_DIR)"
+  grok_json_trigger > "$HOME/.grok/custom/save.json"
+  # Grok reads each absolute path on its own line, and skips a relative one.
+  printf '  custom\n\n' > "$HOME/.grok/hooks-paths"
+  doctor_json
+  assert_warning grok_hook_missing
+  printf 'custom\n  %s/.grok/custom  \n' "$HOME" > "$HOME/.grok/hooks-paths"
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger installed in ~/.grok/custom/save.json"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+
+  # A path that names a file is read as a hook file.
+  mv "$HOME/.grok/custom/save.json" "$HOME/.grok/one.json"
+  printf '%s/.grok/one.json\n' "$HOME" > "$HOME/.grok/hooks-paths"
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger installed in ~/.grok/one.json"
+}
+
+@test "doctor doesn't count a Grok save trigger that ~/.grok/disabled-hooks turns off" {
+  sys="$TMUX_AGENT_PANES_GROK_SYSTEM_DIR"
+  mkdir -p "$HOME/.grok/hooks" "$(SNAPSHOT_DIR)" "$sys"
+  grok_json_trigger > "$HOME/.grok/hooks/tmux-agent-panes.json"
+  # Grok names a hook by its source, its file's name, the event, and the
+  # positions of its group and of the hook in that group.
+  printf '# a comment\nglobal/tmux-agent-panes:session_start[0].hooks[1]\n' > "$HOME/.grok/disabled-hooks"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+  printf '  global/tmux-agent-panes:session_start[0].hooks[0]  \n' > "$HOME/.grok/disabled-hooks"
+  run tap doctor
+  assert_contains "$output" "Grok SessionStart save trigger not installed (~/.grok/hooks) — the one in ~/.grok/hooks/tmux-agent-panes.json is turned off in ~/.grok/disabled-hooks"
+  doctor_json
+  assert_warning grok_hook_missing
+  [ "$(jget hooks.grok)" = false ]
+
+  # Grok loads one copy of a hook it finds in several files, the first, so the
+  # same hook in Claude Code's settings is turned off too.
+  grok_json_trigger > "$HOME/.claude/settings.json"
+  doctor_json
+  assert_warning grok_hook_missing
+
+  # A hook in Grok's config file is named after the file's tier.
+  rm "$HOME/.grok/hooks/tmux-agent-panes.json" "$HOME/.claude/settings.json"
+  grok_toml_trigger > "$HOME/.grok/config.toml"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+  printf 'user:session_start[0].hooks[0]\n' > "$HOME/.grok/disabled-hooks"
+  doctor_json
+  assert_warning grok_hook_missing
+
+  # A hook in /etc/grok can't be turned off.
+  rm "$HOME/.grok/config.toml"
+  grok_toml_trigger > "$sys/managed_config.toml"
+  printf 'system_managed:session_start[0].hooks[0]\n' > "$HOME/.grok/disabled-hooks"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+}
+
