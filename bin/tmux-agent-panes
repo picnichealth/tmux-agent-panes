@@ -4222,6 +4222,15 @@ PY
 #     the order of a hash map, so when one file uses two spellings, every
 #     order gives a name that turns the hook off. A hook in /etc/grok, or in
 #     a requirements.toml that matches its signature, can't be turned off.
+#   - The plugins Grok finds for the user, from discovery.rs, registry.rs and
+#     hooks_adapter.rs in its agent crate, and plugins.rs in its workspace
+#     crate: their directories, Grok's install registry and Claude Code's
+#     install record. A plugin's hooks run while a list enables it. Grok
+#     adds its plugin hooks after the others, without keeping one copy.
+#     The plugins of a project, of a marketplace's catalog, of
+#     [plugins].paths and of --plugin-dir aren't read, so a save hook there
+#     isn't counted, and a plugin there that has the name of one read here
+#     isn't seen to replace it.
 grok_save_triggers() {
   "$PY_BIN" -I - "$@" <<'PY'
 import hashlib, itertools, json, os, re, sys
@@ -4651,8 +4660,199 @@ def disabled_names():
     return {l.strip() for l in lines if l.strip() and not l.strip().startswith("#")}
 
 
+def merged_config():
+    """Grok's [plugins] settings, from its config files in the order Grok's
+    configuration reference merges them, a later file's value replacing an
+    earlier one's: /etc/grok's managed_config.toml, the one in Grok's home
+    directory, config.toml, the requirements.toml in Grok's home directory,
+    then /etc/grok's. When a file can't be read as TOML here, no plugin
+    counts, because that file's lists could disable one."""
+    merged = {}
+    for path in (os.path.join(system_dir, "managed_config.toml"), os.path.join(grok_home, "managed_config.toml"),
+                 os.path.join(grok_home, "config.toml"), os.path.join(grok_home, "requirements.toml"),
+                 os.path.join(system_dir, "requirements.toml")):
+        if not os.path.isfile(path):
+            continue
+        table = read_toml(path)
+        if table is None:
+            return None
+        plugins = table.get("plugins")
+        if isinstance(plugins, dict):
+            merged.update(plugins)
+    return merged
+
+
+def string_list(table, key):
+    value = table.get(key) if isinstance(table, dict) else None
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def plugin_lists(config):
+    """The names and ids that enable or disable a plugin, as
+    resolve_effective_plugins_config gathers them: Grok's lists, the disabled
+    lists of a project's .grok/config.toml files, and, until Grok imports
+    Claude Code's settings, the enabledPlugins in ~/.claude/settings.json
+    that Grok's lists don't name."""
+    enabled = string_list(config, "enabled")
+    disabled = string_list(config, "disabled")
+    directory = os.path.realpath(cwd)
+    while True:
+        path = os.path.join(directory, ".grok", "config.toml")
+        if os.path.isfile(path) and os.path.realpath(path) != os.path.realpath(os.path.join(grok_home, "config.toml")):
+            disabled += string_list((read_toml(path) or {}).get("plugins"), "disabled")
+        if not top or directory == os.path.realpath(top) or os.path.dirname(directory) == directory:
+            break
+        directory = os.path.dirname(directory)
+    if not claude_imported():
+        settings = read_json(os.path.join(home, ".claude", "settings.json"))
+        plugins = settings.get("enabledPlugins") if isinstance(settings, dict) else None
+        state = {}
+        for key, value in (plugins.items() if isinstance(plugins, dict) else []):
+            name = key.split("@")[0]
+            if name and isinstance(value, bool):
+                state[name] = state.get(name, True) and value
+        for name, on in state.items():
+            if name not in enabled and name not in disabled:
+                (enabled if on else disabled).append(name)
+    return set(enabled), set(disabled)
+
+
+PLUGIN_NAME = re.compile(r"[a-z0-9-]{1,64}")
+
+
+def valid_plugin_name(name):
+    return isinstance(name, str) and bool(PLUGIN_NAME.fullmatch(name)) and not name.startswith("-") and not name.endswith("-")
+
+
+def manifest_of(root):
+    """The plugin's manifest, as load_manifest reads it, a table with only a
+    name for a plugin found by its directories, or None when Grok skips the
+    directory."""
+    for rel in ("plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json"):
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path):
+            continue
+        m = read_json(path)
+        if not isinstance(m, dict) or not valid_plugin_name(m.get("name")):
+            return None
+        text = ("version", "description", "homepage", "repository", "license")
+        if any(m.get(k) is not None and not isinstance(m.get(k), str) for k in text):
+            return None
+        author = m.get("author")
+        if author is not None and not (isinstance(author, dict) and all(
+                author.get(k) is None or isinstance(author.get(k), str) for k in ("name", "email", "url"))):
+            return None
+        if "keywords" in m and not (isinstance(m["keywords"], list) and all(isinstance(k, str) for k in m["keywords"])):
+            return None
+        for k in ("skills", "commands", "agents"):
+            v = m.get(k)
+            if v is not None and not isinstance(v, str) and not (isinstance(v, list) and all(isinstance(p, str) for p in v)):
+                return None
+        return m
+    name = re.sub(r"[^a-z0-9-]", "-", os.path.basename(root.rstrip("/")).lower()).strip("-")
+    parts = (os.path.isdir(os.path.join(root, "skills")) or os.path.isdir(os.path.join(root, "commands"))
+             or os.path.isdir(os.path.join(root, "agents")) or os.path.isfile(os.path.join(root, ".mcp.json"))
+             or os.path.isfile(os.path.join(root, ".lsp.json")) or os.path.isfile(os.path.join(root, "hooks", "hooks.json")))
+    if not name or len(name) > 64 or not parts:
+        return None
+    return {"name": name}
+
+
+def plugin_roots(config):
+    """The directories of the plugins Grok finds for the user, in the order
+    discover_plugins finds them: the subdirectories of its own plugins
+    directory and of ~/.claude/plugins, then the plugins in its install
+    registry, then those in Claude Code's install record that are visible
+    from this directory. Each is (root, name from the install record or
+    None)."""
+    roots = []
+    for parent in (os.path.join(grok_home, "plugins"), os.path.join(home, ".claude", "plugins")):
+        try:
+            names = sorted(os.listdir(parent))
+        except OSError:
+            names = []
+        roots += [(os.path.join(parent, n), None) for n in names if os.path.isdir(os.path.join(parent, n))]
+    install_dir = config.get("install_dir") if isinstance(config, dict) else None
+    if isinstance(install_dir, str):
+        install_dir = os.path.join(home, install_dir[2:]) if install_dir.startswith("~/") else install_dir
+    else:
+        install_dir = os.path.join(grok_home, "installed-plugins")
+    registry = read_json(os.path.join(install_dir, "registry.json"))
+    repos = registry.get("repos") if isinstance(registry, dict) else None
+    for repo in (repos.values() if isinstance(repos, dict) else []):
+        if not isinstance(repo, dict) or not isinstance(repo.get("path"), str) or not isinstance(repo.get("plugins"), dict):
+            continue
+        for plugin in repo["plugins"].values():
+            subdir = plugin.get("subdir") if isinstance(plugin, dict) else None
+            if isinstance(subdir, str):
+                if os.path.isabs(subdir) or ".." in subdir.split("/"):
+                    continue
+                roots.append((os.path.join(repo["path"], subdir), None))
+            else:
+                roots.append((repo["path"], None))
+    record = read_json(os.path.join(home, ".claude", "plugins", "installed_plugins.json"))
+    plugins = record.get("plugins") if isinstance(record, dict) else None
+    entries = plugins.items() if isinstance(plugins, dict) else []
+    for key, installs in entries:
+        if not isinstance(installs, list):
+            continue
+        for install in installs:
+            if not isinstance(install, dict) or not isinstance(install.get("installPath"), str):
+                continue
+            scope, project = install.get("scope"), install.get("projectPath")
+            if scope in ("local", "project") or project:
+                if not isinstance(project, str) or not project:
+                    continue
+                here, there = os.path.realpath(cwd), os.path.realpath(project)
+                if here != there and not here.startswith(there.rstrip("/") + "/"):
+                    continue
+            roots.append((install["installPath"], key.split("@")[0]))
+    return roots
+
+
 def plugin_specs():
-    return []
+    """The SessionStart hooks of the plugins Grok runs for the user: each
+    plugin it finds whose name or id a list enables and none disables. The
+    first plugin of each name wins, as resolve_name_conflicts keeps it
+    among plugins of one scope."""
+    config = merged_config()
+    if config is None:
+        return []
+    enabled, disabled = plugin_lists(config)
+    seen, names, specs = set(), set(), []
+    for root, record_name in plugin_roots(config):
+        if not os.path.isdir(root):
+            continue
+        canonical = os.path.realpath(root)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        manifest = manifest_of(root)
+        if manifest is None:
+            continue
+        name = record_name or manifest["name"]
+        if name in names:
+            continue
+        names.add(name)
+        plugin_id = f"user/{hashlib.sha256(canonical.encode()).hexdigest()[:8]}/{name}"
+        if not (enabled & {name, plugin_id}) or disabled & {name, plugin_id}:
+            continue
+        hooks = manifest.get("hooks")
+        if isinstance(hooks, str):
+            path = os.path.join(root, hooks)
+            inside = os.path.realpath(path).startswith(canonical.rstrip("/") + "/")
+            data, where = (read_json(path) if inside and os.path.isfile(path) else None), path
+        elif hooks is not None:
+            data, where = hooks, os.path.join(root, "plugin.json")
+        else:
+            where = os.path.join(root, "hooks", "hooks.json")
+            data = read_json(where)
+        if not isinstance(data, dict) or "hooks" not in data:
+            continue
+        found = session_start_groups(data["hooks"], strict=True)
+        for spot_names, matcher, handler in specs_of(found or [], f"plugin/{name}/{stem(where)}"):
+            specs.append([spot_names, matcher, handler, "plugin", where, 1, False, name])
+    return specs
 
 
 def model(signed):

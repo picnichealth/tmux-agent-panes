@@ -978,3 +978,72 @@ PY
   [ "$(jget hooks.grok)" = true ]
 }
 
+# Install this repository as a Claude Code plugin, as Claude Code records an
+# install from the picnicai marketplace, and enable it in Claude Code's
+# settings. Sets PLUGIN to the directory it is installed in.
+install_claude_plugin() {
+  PLUGIN="$HOME/.claude/plugins/cache/picnicai/tmux-agent-panes/0.4.0"
+  mkdir -p "$PLUGIN/.claude-plugin" "$PLUGIN/hooks"
+  cp "$REPO/.claude-plugin/plugin.json" "$PLUGIN/.claude-plugin/"
+  cp "$REPO/hooks/hooks.json" "$PLUGIN/hooks/"
+  printf '{"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "user", "installPath": "%s", "version": "0.4.0"}]}}\n' \
+    "$PLUGIN" > "$HOME/.claude/plugins/installed_plugins.json"
+  printf '{"enabledPlugins": {"tmux-agent-panes@picnicai": %s}}\n' "${1:-true}" > "$HOME/.claude/settings.json"
+}
+
+@test "doctor counts the Claude Code plugin's save hook for Grok, which runs the plugins Claude Code enables" {
+  mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
+  install_claude_plugin
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger installed in the tmux-agent-panes plugin (~/.claude/plugins/cache/picnicai/tmux-agent-panes/0.4.0/hooks/hooks.json)"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+
+  # Grok's own list wins over Claude Code's settings.
+  printf '[plugins]\ndisabled = ["tmux-agent-panes"]\n' > "$HOME/.grok/config.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+  rm "$HOME/.grok/config.toml"
+
+  # A plugin Claude Code's settings turn off, or don't name, isn't enabled.
+  install_claude_plugin false
+  doctor_json
+  assert_warning grok_hook_missing
+  printf '{}\n' > "$HOME/.claude/settings.json"
+  doctor_json
+  assert_warning grok_hook_missing
+
+  # After Grok imports Claude Code's settings, it doesn't read their list.
+  install_claude_plugin
+  printf '[claude_compat]\nimported = true\n' > "$HOME/.grok/config.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+
+  # The disabled-hooks file names a plugin's hook by the plugin.
+  printf '[plugins]\nenabled = ["tmux-agent-panes"]\n' > "$HOME/.grok/config.toml"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+  printf 'plugin/tmux-agent-panes/hooks:session_start[0].hooks[0]\n' > "$HOME/.grok/disabled-hooks"
+  doctor_json
+  assert_warning grok_hook_missing
+}
+
+@test "doctor counts the save hook of a plugin installed with Grok once Grok's config enables it" {
+  mkdir -p "$HOME/.grok/installed-plugins/saver-1234abcd/hooks" "$(SNAPSHOT_DIR)"
+  repo="$HOME/.grok/installed-plugins/saver-1234abcd"
+  printf '{"name": "saver"}\n' > "$repo/plugin.json"
+  grok_json_trigger > "$repo/hooks/hooks.json"
+  printf '{"version": 1, "repos": {"saver-1234abcd": {"kind": {"type": "Local", "source_path": "/src/saver"}, "installed_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z", "path": "%s", "plugins": {"saver": {}}}}}\n' \
+    "$repo" > "$HOME/.grok/installed-plugins/registry.json"
+  # Grok discovers a plugin disabled until a list enables it.
+  doctor_json
+  assert_warning grok_hook_missing
+  printf '[plugins]\nenabled = [\n  "saver", # the save hook\n]\n' > "$HOME/.grok/config.toml"
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger installed in the saver plugin (~/.grok/installed-plugins/saver-1234abcd/hooks/hooks.json)"
+
+  # A later file's list replaces the earlier one's.
+  printf '[plugins]\nenabled = []\n' > "$HOME/.grok/requirements.toml"
+  doctor_json
+  assert_warning grok_hook_missing
+}
