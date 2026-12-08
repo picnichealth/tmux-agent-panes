@@ -61,6 +61,32 @@ PY
   assert_contains "$output" "Codex save trigger found in ~/.codex/config.toml"
 }
 
+@test "doctor counts a Codex hook script only when the hook's command runs it" {
+  mkdir -p "$HOME/.codex/hooks"
+  printf '#!/bin/sh\n%s save\n' "$TOOL" > "$HOME/.codex/hooks/save-panes.sh"
+  local cmd
+  # Each of these names the script without running it, or runs another one
+  # whose name contains it.
+  for cmd in 'echo save-panes.sh' 'true save-panes.sh' 'sh ~/bin/my-save-panes.sh' \
+      'cat ~/.codex/hooks/save-panes.sh' 'sh ~/.codex/hooks/save-panes.sh.bak' \
+      'echo ~/.codex/hooks/save-panes.sh; true' 'true # ~/.codex/hooks/save-panes.sh'; do
+    python3 -c 'import json, sys; json.dump({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": sys.argv[1]}]}]}}, open(sys.argv[2], "w"))' \
+      "$cmd" "$HOME/.codex/hooks.json"
+    run tap doctor
+    assert_contains "$output" "Codex SessionStart save trigger not installed" || { echo "counted: $cmd"; return 1; }
+  done
+  # Each of these runs it, as an install would.
+  for cmd in '~/.codex/hooks/save-panes.sh' '"$HOME/.codex/hooks/save-panes.sh"' \
+      'bash ~/.codex/hooks/save-panes.sh' '/usr/bin/env sh -e "${HOME}/.codex/hooks/save-panes.sh"' \
+      '[ -n "$TMUX" ] || exit 0; ( "$HOME/.codex/hooks/save-panes.sh" >/dev/null 2>&1 </dev/null & ); exit 0' \
+      "bash -c '~/.codex/hooks/save-panes.sh'" 'FOO=1 nohup sh ~/.codex/hooks/save-panes.sh'; do
+    python3 -c 'import json, sys; json.dump({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": sys.argv[1]}]}]}}, open(sys.argv[2], "w"))' \
+      "$cmd" "$HOME/.codex/hooks.json"
+    run tap doctor
+    assert_contains "$output" "Codex save trigger found in ~/.codex/hooks/save-panes.sh" || { echo "not counted: $cmd"; return 1; }
+  done
+}
+
 @test "doctor counts only a Claude Code SessionStart hook's command as a save trigger" {
   # The tool's name in a status message, or in a prompt hook, runs nothing.
   python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'
