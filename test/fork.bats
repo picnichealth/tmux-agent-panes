@@ -364,3 +364,30 @@ claude_outside_tmux() {
   run tap doctor
   refute_contains "$output" "background session(s) have no pane"
 }
+
+@test "restore resumes a background session whose process has exited and wasn't reaped, rather than attach to it" {
+  P="$(new_uuid)"; write_transcript "$P" "$HOME"
+  claude_window one "$P"
+  tap save >/dev/null
+  # Z's background process has exited, and its parent hasn't reaped it, so
+  # its entry still names a process with the right start time.
+  Z="$(new_uuid)"; write_transcript "$Z" "$HOME"
+  start_zombie_session "$Z"
+  set_registry_field "$Z" kind bg
+  set_registry_field "$Z" jobId "${Z:0:8}"
+  python3 - "$(snapshot)" "$Z" "$HOME" <<'PY'
+import json, sys
+path, sid, home = sys.argv[1:4]
+d = json.load(open(path))
+d["version"] = 4
+d["background"] = [{"session_id": sid, "job_id": sid[:8], "name": "zombie", "cwd": home}]
+json.dump(d, open(path, "w"))
+PY
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" "$HOME :: --resume $Z"
+  refute_contains "$(launches)" "attach"
+}

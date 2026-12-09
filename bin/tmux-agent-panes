@@ -1062,7 +1062,10 @@ live_bg_job_for_session() {
     [ -n "$pid" ] || continue
     # The entry itself has to describe the live process. session_info_for_pid
     # would also accept a client of another job that has since taken the pid.
+    # A process that has exited and wasn't reaped still matches the entry, and
+    # claude attach can't reach it, so its session is resumed instead.
     registry_session_for_pid "$pid" >/dev/null || continue
+    ! process_exited "$pid" || continue
     printf '%s' "$job"
     return 0
   done < <(bg_entries_for_session "$1")
