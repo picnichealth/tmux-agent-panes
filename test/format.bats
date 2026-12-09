@@ -75,19 +75,19 @@ snapshot_version() {
 }
 
 @test "restore refuses a snapshot in a newer format, and builds nothing" {
-  write_fixture "$(snapshot)" 4
+  write_fixture "$(snapshot)" 5
   windows_before="$(tx list-windows -a | wc -l | tr -d ' ')"
 
   run tap restore
   [ "$status" -ne 0 ]
-  assert_contains "$output" "written by a newer tmux-agent-panes (snapshot format 4; this copy reads up to 3) — update tmux-agent-panes"
+  assert_contains "$output" "written by a newer tmux-agent-panes (snapshot format 5; this copy reads up to 4) — update tmux-agent-panes"
   [ ! -s "$HOME/stub-launches.log" ]
   [ "$(tx list-windows -a | wc -l | tr -d ' ')" -eq "$windows_before" ]
 }
 
 @test "restore --at refuses a generation in a newer format" {
   write_fixture "$(snapshot)"
-  write_fixture "$(SNAPSHOT_DIR)/state.20261101-120000.json" 4
+  write_fixture "$(SNAPSHOT_DIR)/state.20261101-120000.json" 5
 
   run tap restore --at 20261101-120000
   [ "$status" -ne 0 ]
@@ -96,16 +96,16 @@ snapshot_version() {
 }
 
 @test "list refuses a snapshot in a newer format" {
-  write_fixture "$(snapshot)" 4
+  write_fixture "$(snapshot)" 5
   run tap list
   [ "$status" -ne 0 ]
-  assert_contains "$output" "written by a newer tmux-agent-panes (snapshot format 4"
+  assert_contains "$output" "written by a newer tmux-agent-panes (snapshot format 5"
   refute_contains "$output" "fixture-one"
 }
 
 @test "list --all marks a generation in a newer format, and lists the rest" {
   write_fixture "$(snapshot)"
-  write_fixture "$(SNAPSHOT_DIR)/state.20261101-120000.json" 4
+  write_fixture "$(SNAPSHOT_DIR)/state.20261101-120000.json" 5
 
   run tap list --all
   [ "$status" -eq 0 ]
@@ -121,7 +121,7 @@ snapshot_version() {
   a="$(new_uuid)"; write_transcript "$a" "$plain"
   claude_window plain "$a" "$plain"
 
-  for version in 1 4; do
+  for version in 1 5; do
     python3 - "$(snapshot)" "$a" "$plain" "$CHECKOUT" "$version" <<'PY'
 import json, os, sys
 path, sid, cwd, repo, version = sys.argv[1:6]
@@ -155,8 +155,30 @@ for s in json.load(open(sys.argv[1]))["sessions"]:
 }
 
 @test "doctor warns about a snapshot in a newer format" {
-  write_fixture "$(snapshot)" 4
+  write_fixture "$(snapshot)" 5
   run tap doctor
   [ "$status" -ne 0 ]
-  assert_contains "$output" "WARN  the snapshot is in format 4, written by a newer tmux-agent-panes; this copy reads up to format 3"
+  assert_contains "$output" "WARN  the snapshot is in format 5, written by a newer tmux-agent-panes; this copy reads up to format 4"
+}
+
+@test "a copy that reads up to format 3 refuses a snapshot that holds a background session" {
+  p="$(new_uuid)"; write_transcript "$p" "$HOME"
+  claude_window one "$p"
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  start_bg_session "$a" "${a:0:8}"
+  tap save >/dev/null
+  [ "$(snapshot_version)" = 4 ]
+  # A copy of the tool as it was before format 4.
+  old="$BATS_TEST_TMPDIR/old/tmux-agent-panes"
+  mkdir -p "$(dirname "$old")"
+  sed 's/^SNAPSHOT_VERSION=.*$/SNAPSHOT_VERSION=3/' "$TOOL" > "$old"
+  chmod +x "$old"
+  grep -qx 'SNAPSHOT_VERSION=3' "$old"
+  tx kill-server
+  run "$old" restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "(snapshot format 4; this copy reads up to 3)"
+  run "$old" list
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "snapshot format 4"
 }

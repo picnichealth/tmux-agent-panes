@@ -61,6 +61,90 @@ PY
   assert_contains "$output" "Codex save trigger found in ~/.codex/config.toml"
 }
 
+@test "doctor counts a Codex hook script only when the hook's command runs it" {
+  mkdir -p "$HOME/.codex/hooks"
+  printf '#!/bin/sh\n%s save\n' "$TOOL" > "$HOME/.codex/hooks/save-panes.sh"
+  local cmd
+  # Each of these names the script without running it, or runs another one
+  # whose name contains it.
+  for cmd in 'echo save-panes.sh' 'true save-panes.sh' 'sh ~/bin/my-save-panes.sh' \
+      'cat ~/.codex/hooks/save-panes.sh' 'sh ~/.codex/hooks/save-panes.sh.bak' \
+      'echo ~/.codex/hooks/save-panes.sh; true' 'true # ~/.codex/hooks/save-panes.sh'; do
+    python3 -c 'import json, sys; json.dump({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": sys.argv[1]}]}]}}, open(sys.argv[2], "w"))' \
+      "$cmd" "$HOME/.codex/hooks.json"
+    run tap doctor
+    assert_contains "$output" "Codex SessionStart save trigger not installed" || { echo "counted: $cmd"; return 1; }
+  done
+  # Each of these runs it, as an install would.
+  for cmd in '~/.codex/hooks/save-panes.sh' '"$HOME/.codex/hooks/save-panes.sh"' \
+      'bash ~/.codex/hooks/save-panes.sh' '/usr/bin/env sh -e "${HOME}/.codex/hooks/save-panes.sh"' \
+      '[ -n "$TMUX" ] || exit 0; ( "$HOME/.codex/hooks/save-panes.sh" >/dev/null 2>&1 </dev/null & ); exit 0' \
+      "bash -c '~/.codex/hooks/save-panes.sh'" 'FOO=1 nohup sh ~/.codex/hooks/save-panes.sh'; do
+    python3 -c 'import json, sys; json.dump({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": sys.argv[1]}]}]}}, open(sys.argv[2], "w"))' \
+      "$cmd" "$HOME/.codex/hooks.json"
+    run tap doctor
+    assert_contains "$output" "Codex save trigger found in ~/.codex/hooks/save-panes.sh" || { echo "not counted: $cmd"; return 1; }
+  done
+}
+
+@test "doctor counts only a Claude Code SessionStart hook's command as a save trigger" {
+  # The tool's name in a status message, or in a prompt hook, runs nothing.
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+json.dump({"hooks": {"SessionStart": [{"hooks": [
+    {"type": "command", "command": "true", "statusMessage": tool + " save"},
+    {"type": "prompt", "prompt": "run " + tool + " save"}]}]}}, open(path, "w"))
+PY
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_warning no_save_hook
+
+  # A hook in exec form runs its command with its args, and either can name
+  # the tool.
+  local hook
+  for hook in "\"command\": \"$TOOL\", \"args\": [\"save\"]" \
+      "\"command\": \"bash\", \"args\": [\"-c\", \"$TOOL save\"]"; do
+    printf '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", %s}]}]}}\n' "$hook" \
+      > "$HOME/.claude/settings.json"
+    doctor_json
+    [ "$(jget hooks.claude)" = '["settings"]' ]
+  done
+}
+
+@test "doctor counts only a Codex SessionStart hook's command as a save trigger" {
+  mkdir -p "$HOME/.codex/hooks"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"true","statusMessage":"%s save"}]}]}}\n' \
+    "$TOOL" > "$HOME/.codex/hooks.json"
+  printf '[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = "true"  # %s save\nstatusMessage = "%s save"\n' \
+    "$TOOL" "$TOOL" > "$HOME/.codex/config.toml"
+  # A script under hooks/ counts only when a hook's command names it.
+  printf '#!/bin/sh\n%s save\n' "$TOOL" > "$HOME/.codex/hooks/save-panes.sh"
+  printf '[[hooks.SessionStart.hooks]]\ncommand = "true"\nstatusMessage = "save-panes.sh"\n' \
+    >> "$HOME/.codex/config.toml"
+  printf '[[hooks.SessionStart]]\nhooks = [{ type = "command", command = "true", statusMessage = "# command = %s save" }]\n' \
+    "$TOOL" >> "$HOME/.codex/config.toml"
+  run tap doctor
+  assert_contains "$output" "Codex SessionStart save trigger not installed"
+
+  # A command in an inline table counts.
+  printf '[[hooks.SessionStart]]\nhooks = [{ type = "command", command = "%s save" }]\n' \
+    "$TOOL" > "$HOME/.codex/config.toml"
+  run tap doctor
+  assert_contains "$output" "Codex save trigger found in ~/.codex/config.toml"
+
+  # Codex's own example writes the command as a '...' string, with double
+  # quotes inside it. A command can also be a tripled string over lines.
+  printf "[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ncommand = '\"%s\" save'  # saves\n" \
+    "$TOOL" > "$HOME/.codex/config.toml"
+  run tap doctor
+  assert_contains "$output" "Codex save trigger found in ~/.codex/config.toml"
+  printf '[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ncommand = """\n%s save\n"""\n' \
+    "$TOOL" > "$HOME/.codex/config.toml"
+  run tap doctor
+  assert_contains "$output" "Codex save trigger found in ~/.codex/config.toml"
+}
+
 @test "doctor reports hooks that disableAllHooks turns off, as the last settings file leaves it" {
   install_plugin_records
   python3 - "$HOME/.claude/settings.json" <<'PY'
@@ -87,8 +171,9 @@ PY
 }
 
 # A settings file holding only a save hook on SessionStart, with matcher $1.
+# The file is $2, or the user settings file.
 save_hook_with_matcher() {
-  python3 - "$HOME/.claude/settings.json" "$TOOL" "$1" <<'PY'
+  python3 - "${2:-$HOME/.claude/settings.json}" "$TOOL" "$1" <<'PY'
 import json, sys
 path, tool, matcher = sys.argv[1:4]
 json.dump({"hooks": {"SessionStart": [{"matcher": matcher, "hooks": [
@@ -96,16 +181,22 @@ json.dump({"hooks": {"SessionStart": [{"matcher": matcher, "hooks": [
 PY
 }
 
-@test "doctor says when the save hook's matcher leaves out clear or compact" {
-  for matcher in startup '^(startup|clear)$' 'startup, clear'; do
+@test "doctor says when the save hook's matcher leaves out clear, compact, resume or fork" {
+  for matcher in startup '^(startup|clear)$' 'startup, clear' 'startup|clear|compact' 'startup|clear|compact|resume'; do
     save_hook_with_matcher "$matcher"
     doctor_json
     [ "$JSON_STATUS" -eq 0 ]
     [ "$(jget hooks.claude)" = '["settings"]' ]
     assert_warning save_hook_matcher_narrow
   done
-  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "has the matcher 'startup, clear', which leaves out compact"
-  for matcher in "" "*" "startup|clear|compact" "resume,clear , compact" ".*"; do
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "has the matcher 'startup|clear|compact|resume', which leaves out fork"
+  save_hook_with_matcher 'startup|clear|compact'
+  doctor_json
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "which leaves out resume and fork"
+  save_hook_with_matcher startup
+  doctor_json
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "which leaves out clear, compact, resume and fork"
+  for matcher in "" "*" "startup|clear|compact|resume|fork" "resume,clear , compact,fork" ".*"; do
     save_hook_with_matcher "$matcher"
     doctor_json
     [ "$(jget hooks.claude)" = '["settings"]' ]
@@ -117,21 +208,52 @@ import json, sys
 path, tool = sys.argv[1:3]
 hook = [{"type": "command", "command": tool + " save"}]
 json.dump({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": hook},
-                                      {"matcher": "clear|compact", "hooks": hook}]}}, open(path, "w"))
+                                      {"matcher": "clear|compact|resume|fork", "hooks": hook}]}}, open(path, "w"))
 PY
   doctor_json
   refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
 }
 
+@test "doctor doesn't count a save hook that has an if field, and says why" {
+  # Claude Code's hooks page says `if` is evaluated only on tool events, and
+  # that on other events a hook with `if` set doesn't run.
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY2'
+import json, sys
+path, tool = sys.argv[1:3]
+json.dump({"hooks": {"SessionStart": [{"hooks": [
+    {"type": "command", "command": tool + " save", "if": "Bash(*)"}]}]}}, open(path, "w"))
+PY2
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_warning no_save_hook
+  assert_warning save_hook_has_if
+  assert_contains "$(jmessage warnings save_hook_has_if)" "the save hook in ~/.claude/settings.json has an \`if\` field, so it doesn't run"
+  run tap doctor
+  refute_contains "$output" "save hook installed"
+
+  # A save hook beside it that has no `if` runs, and the warning stays.
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY2'
+import json, sys
+path, tool = sys.argv[1:3]
+json.dump({"hooks": {"SessionStart": [{"hooks": [
+    {"type": "command", "command": tool + " save", "if": "Bash(*)"},
+    {"type": "command", "command": tool + " save"}]}]}}, open(path, "w"))
+PY2
+  doctor_json
+  [ "$(jget hooks.claude)" = '["settings"]' ]
+  assert_warning save_hook_has_if
+  refute_contains " $(jcodes warnings) " " no_save_hook "
+}
+
 @test "doctor judges the save hooks of every settings file together, and none with the plugin on" {
-  # A user hook on startup and clear, and a project hook on compact, cover
-  # every start between them.
+  # A user hook on startup and clear, and a project hook on compact, resume
+  # and fork, cover clear, compact, resume and fork between them.
   save_hook_with_matcher 'startup|clear'
   mkdir -p "$BATS_TEST_TMPDIR/project/.claude"
   python3 - "$BATS_TEST_TMPDIR/project/.claude/settings.json" "$TOOL" <<'PY'
 import json, sys
 path, tool = sys.argv[1:3]
-json.dump({"hooks": {"SessionStart": [{"matcher": "compact", "hooks": [
+json.dump({"hooks": {"SessionStart": [{"matcher": "compact|resume|fork", "hooks": [
     {"type": "command", "command": tool + " save"}]}]}}, open(path, "w"))
 PY
   cd "$BATS_TEST_TMPDIR/project"
@@ -154,6 +276,217 @@ PY
   doctor_json
   assert_problem duplicate_save_hooks
   refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+}
+
+# Write managed settings file $1, relative to the test's managed settings
+# directory, with a save hook on SessionStart when $2 is "hook", and the JSON
+# object of extra keys $3.
+managed_settings() {
+  mkdir -p "$(dirname "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/$1")"
+  python3 - "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/$1" "$TOOL" "$2" "${3:-}" <<'PY'
+import json, sys
+path, tool, hook, extra = sys.argv[1:5]
+d = json.loads(extra or "{}")
+if hook == "hook":
+    d["hooks"] = {"SessionStart": [{"hooks": [{"type": "command", "command": tool + " save"}]}]}
+json.dump(d, open(path, "w"))
+PY
+}
+
+@test "doctor counts a save hook in Claude Code's managed settings, and in their drop-in files" {
+  managed_settings managed-settings.d/10-hooks.json hook
+  managed_settings managed-settings.json none '{"env": {}}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '["settings"]' ]
+  refute_contains " $(jcodes warnings) " " no_save_hook "
+  run tap doctor
+  assert_contains "$output" "save hook installed in $TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.d/10-hooks.json, a managed settings file"
+
+  # Its matcher counts in the matcher check, as a hook in any settings file's does.
+  python3 - "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.d/10-hooks.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["hooks"]["SessionStart"][0]["matcher"] = "startup"
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  doctor_json
+  assert_warning save_hook_matcher_narrow
+}
+
+@test "disableAllHooks in managed settings turns off every save hook, managed ones included" {
+  install_plugin_records
+  managed_settings managed-settings.json hook '{"disableAllHooks": true}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_contains "$(jmessage warnings hooks_disabled)" "disableAllHooks is true in $TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.json, so neither the plugin's save hook nor the one in a settings file runs — a save then depends on the timer"
+
+  # A user file can't turn a managed hook off, and a managed false overrides
+  # a user true.
+  managed_settings managed-settings.json hook
+  python3 - "$HOME/.claude/settings.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["disableAllHooks"] = True
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  doctor_json
+  [ "$(jget hooks.claude)" = '["settings"]' ]
+  assert_contains "$(jmessage warnings hooks_disabled)" "disableAllHooks is true in ~/.claude/settings.json, so the plugin's save hook doesn't run — the save hook in managed settings still runs"
+  managed_settings managed-settings.json none '{"disableAllHooks": false}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
+  refute_contains " $(jcodes warnings) " " hooks_disabled "
+}
+
+@test "allowManagedHooksOnly leaves only managed hooks, and the plugin when managed settings enable it" {
+  install_plugin_records
+  managed_settings managed-settings.json none '{"allowManagedHooksOnly": true}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_warning hooks_managed_only
+  assert_contains "$(jmessage warnings hooks_managed_only)" "so the plugin's save hook doesn't run — a save then depends on the timer"
+
+  # A user's settings can't set it.
+  managed_settings managed-settings.json none
+  python3 - "$HOME/.claude/settings.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["allowManagedHooksOnly"] = True
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
+
+  managed_settings managed-settings.json none '{"allowManagedHooksOnly": true, "enabledPlugins": {"tmux-agent-panes@picnicai": true}}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
+  refute_contains " $(jcodes warnings) " " hooks_managed_only "
+}
+
+@test "the last managed file that sets allowManagedHooksOnly decides it" {
+  # Claude Code merges the drop-in files in alphabetical order, and a later
+  # file's single value replaces an earlier one's.
+  install_plugin_records
+  managed_settings managed-settings.d/10-a.json none '{"allowManagedHooksOnly": true}'
+  managed_settings managed-settings.d/20-b.json none '{"allowManagedHooksOnly": false}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
+  refute_contains " $(jcodes warnings) " " hooks_managed_only "
+
+  managed_settings managed-settings.d/10-a.json none '{"allowManagedHooksOnly": false}'
+  managed_settings managed-settings.d/20-b.json none '{"allowManagedHooksOnly": true}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_warning hooks_managed_only
+}
+
+@test "under allowManagedHooksOnly, managed settings enable the plugin only by its full id" {
+  # Claude Code matches plugin@marketplace, so the same name from another
+  # marketplace leaves the installed plugin blocked.
+  install_plugin_records
+  managed_settings managed-settings.json none '{"allowManagedHooksOnly": true, "enabledPlugins": {"tmux-agent-panes@another": true}}'
+  doctor_json
+  [ "$(jget hooks.claude)" = '[]' ]
+  assert_warning hooks_managed_only
+
+  # With no install to compare against, a managed entry still says the plugin
+  # is enabled but not installed.
+  rm "$HOME/.claude/plugins/installed_plugins.json"
+  echo '{}' > "$HOME/.claude/settings.json"
+  managed_settings managed-settings.json none '{"enabledPlugins": {"tmux-agent-panes@picnicai": true}}'
+  doctor_json
+  assert_problem plugin_not_installed
+  assert_contains "$(jmessage problems plugin_not_installed)" "enabled in $TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.json but not installed"
+}
+
+# A git checkout at $1 with a subdirectory `sub`, both with a .claude folder.
+make_checkout() {
+  mkdir -p "$1/.claude" "$1/sub/.claude"
+  git -C "$1" init -q
+}
+
+@test "from a subdirectory, doctor doesn't read the shared settings at the checkout's root" {
+  # A session started in a subdirectory reads the shared settings of that
+  # directory only. So the root's hook on clear and compact doesn't run, and
+  # the user's hook leaves those starts out.
+  project="$BATS_TEST_TMPDIR/project"
+  make_checkout "$project"
+  save_hook_with_matcher 'startup|resume|fork'
+  save_hook_with_matcher 'clear|compact' "$project/.claude/settings.json"
+  cd "$project/sub"
+  doctor_json
+  assert_warning save_hook_matcher_narrow
+  assert_contains "$(jmessage warnings save_hook_matcher_narrow)" "which leaves out clear and compact"
+
+  # Started at the root, a session reads both.
+  cd "$project"
+  doctor_json
+  refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+}
+
+@test "from a subdirectory, the plugin setting in the shared settings at the checkout's root doesn't apply" {
+  # The user's settings turn the plugin off and hold a hook on startup only.
+  # The root's shared settings turn the plugin on, which a session started in
+  # a subdirectory doesn't read.
+  project="$BATS_TEST_TMPDIR/project"
+  make_checkout "$project"
+  install_plugin_records
+  python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'
+import json, sys
+path, tool = sys.argv[1:3]
+d = json.load(open(path))
+d["enabledPlugins"]["tmux-agent-panes@picnicai"] = False
+d["hooks"] = {"SessionStart": [{"matcher": "startup", "hooks": [
+    {"type": "command", "command": tool + " save"}]}]}
+json.dump(d, open(path, "w"))
+PY
+  plugin_settings true > "$project/.claude/settings.json"
+  cd "$project/sub"
+  doctor_json
+  assert_warning plugin_disabled
+  assert_warning save_hook_matcher_narrow
+
+  cd "$project"
+  doctor_json
+  refute_contains " $(jcodes warnings) " " plugin_disabled "
+  refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+}
+
+@test "the local settings at the checkout's root take precedence over a local file in the starting directory" {
+  project="$BATS_TEST_TMPDIR/project"
+  make_checkout "$project"
+  install_plugin_records
+  plugin_settings false > "$project/.claude/settings.local.json"
+  plugin_settings true > "$project/sub/.claude/settings.local.json"
+  cd "$project/sub"
+  doctor_json
+  assert_warning plugin_disabled
+}
+
+@test "in a git worktree, doctor reads the main checkout's local settings" {
+  main="$BATS_TEST_TMPDIR/main"
+  make_checkout "$main"
+  git -C "$main" -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m first
+  git -C "$main" worktree add -q "$BATS_TEST_TMPDIR/worktree" 2>/dev/null
+  mkdir -p "$BATS_TEST_TMPDIR/worktree/sub"
+  save_hook_with_matcher startup
+  save_hook_with_matcher 'clear|compact|resume|fork' "$main/.claude/settings.local.json"
+  for dir in "$BATS_TEST_TMPDIR/worktree" "$BATS_TEST_TMPDIR/worktree/sub"; do
+    cd "$dir"
+    doctor_json
+    [ "$(jget hooks.claude)" = '["settings"]' ]
+    refute_contains " $(jcodes warnings) " " save_hook_matcher_narrow "
+  done
+
+  # A project install of the plugin from the main checkout loads in its
+  # worktrees too.
+  rm "$main/.claude/settings.local.json"
+  mkdir -p "$HOME/.claude/plugins"
+  printf '{"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "project", "projectPath": "%s", "version": "0.1.0"}]}}\n' \
+    "$main" > "$HOME/.claude/plugins/installed_plugins.json"
+  cd "$BATS_TEST_TMPDIR/worktree"
+  doctor_json
+  [ "$(jget hooks.claude)" = '["plugin", "settings"]' ]
 }
 
 @test "doctor reports a running timer, and the script it runs from" {
@@ -535,12 +868,11 @@ PY
 
 @test "doctor counts a project's install from a subdirectory of its checkout" {
   project="$BATS_TEST_TMPDIR/project"
-  mkdir -p "$project/.claude" "$project/sub"
+  mkdir -p "$project/sub"
   git -C "$project" init -q
   mkdir -p "$HOME/.claude/plugins"
   printf '{"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "project", "projectPath": "%s", "version": "0.1.0"}]}}\n' \
     "$project" > "$HOME/.claude/plugins/installed_plugins.json"
-  plugin_settings true > "$project/.claude/settings.json"
   cd "$project/sub"
   run tap doctor
   assert_contains "$output" "Claude Code plugin installed (tmux-agent-panes@picnicai 0.1.0, project scope) — it saves"
@@ -906,38 +1238,56 @@ PY
   assert_problem timer_bad_interval
 }
 
-@test "doctor --json counts the timers it can see, once each" {
-  # A stand-in ps lists two timers, a forked subshell of one of them, an
-  # editor open on the timer's script, and a `status` call.
+# A stand-in ps on PATH that prints the file $HOME/ps-fixture for the
+# listing timer_count asks for, and runs the real ps otherwise. In the
+# fixture, @me stands for this user's id and @other for another user's.
+ps_fixture() {
+  local real_ps me other
   real_ps="$(command -v ps)"
+  me="$(id -u)"
+  other=$((me + 1))
   mkdir -p "$HOME/psbin"
-  cat > "$HOME/ps-fixture" <<'ROWS'
-  101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run
-  102   101 bash /opt/a/bin/tmux-agent-panes-daemon _run
-  201     1 bash tmux-agent-panes-daemon _run
-  301     1 vim /opt/a/bin/tmux-agent-panes-daemon _run
-  401     1 bash /opt/a/bin/tmux-agent-panes-daemon status
-ROWS
-  printf '#!/bin/sh\nif [ "$*" = "-A -ww -o pid= -o ppid= -o args=" ]; then cat "%s"; exit 0; fi\nexec "%s" "$@"\n' \
+  sed -e "s/@me/$me/" -e "s/@other/$other/" > "$HOME/ps-fixture"
+  printf '#!/bin/sh\nif [ "$*" = "-A -ww -o uid= -o pid= -o ppid= -o args=" ]; then cat "%s"; exit 0; fi\nexec "%s" "$@"\n' \
     "$HOME/ps-fixture" "$real_ps" > "$HOME/psbin/ps"
   chmod +x "$HOME/psbin/ps"
+}
+
+@test "doctor --json counts this user's timers it can see, once each" {
+  # Two timers, a forked subshell of one of them, an editor open on the
+  # timer's script, a `status` call, and another user's timer.
+  ps_fixture <<'ROWS'
+  @me    101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run
+  @me    102   101 bash /opt/a/bin/tmux-agent-panes-daemon _run
+  @me    201     1 bash tmux-agent-panes-daemon _run
+  @me    301     1 vim /opt/a/bin/tmux-agent-panes-daemon _run
+  @me    401     1 bash /opt/a/bin/tmux-agent-panes-daemon status
+  @other 501     1 bash /opt/c/bin/tmux-agent-panes-daemon _run
+ROWS
   PATH="$HOME/psbin:$PATH" doctor_json
   [ "$(jget timer.count)" = 2 ]
 }
 
-@test "plain doctor says when more than one timer runs" {
-  # The stand-in ps from the test above, listing two timers.
-  real_ps="$(command -v ps)"
-  mkdir -p "$HOME/psbin"
-  printf '  101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run\n  201     1 bash /opt/b/bin/tmux-agent-panes-daemon _run\n' \
-    > "$HOME/ps-fixture"
-  printf '#!/bin/sh\nif [ "$*" = "-A -ww -o pid= -o ppid= -o args=" ]; then cat "%s"; exit 0; fi\nexec "%s" "$@"\n' \
-    "$HOME/ps-fixture" "$real_ps" > "$HOME/psbin/ps"
-  chmod +x "$HOME/psbin/ps"
+@test "plain doctor says when more than one of this user's timers runs" {
+  ps_fixture <<'ROWS'
+  @me    101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run
+  @me    201     1 bash /opt/b/bin/tmux-agent-panes-daemon _run
+ROWS
   PATH="$HOME/psbin:$PATH" run tap doctor
-  assert_contains "$output" "2 timers are running, counting every copy of the tool and every user"
+  assert_contains "$output" "2 timers are running, counting every copy of the tool"
   PATH="$HOME/psbin:$PATH" doctor_json
   [ "$(jget timer.count)" = 2 ]
+
+  # Another user's timer beside one of this user's isn't a second timer.
+  ps_fixture <<'ROWS'
+  @me    101     1 bash /opt/a/bin/tmux-agent-panes-daemon _run
+  @other 201     1 bash /opt/b/bin/tmux-agent-panes-daemon _run
+ROWS
+  PATH="$HOME/psbin:$PATH" run tap doctor
+  refute_contains "$output" "timers are running"
+  assert_contains "$output" "tmux-agent-panes doctor"
+  PATH="$HOME/psbin:$PATH" doctor_json
+  [ "$(jget timer.count)" = 1 ]
 }
 
 @test "with the opt-out marker, a live session missing from the snapshot is a warning" {
@@ -968,6 +1318,101 @@ ROWS
   assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
   assert_contains "$output" "1 of them run in another tmux server than this one"
   refute_contains "$output" "the hook and the timer are both not firing"
+}
+
+@test "doctor says a live session missing from the snapshot may run in another tmux server (macOS)" {
+  [ "$(uname)" = Darwin ] || skip "on Linux doctor reads the server from /proc"
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  tmux -L tap-other new-session -d -s other -c "$HOME" "claude --resume $b"
+  wait_until 10 claude_running "$b"
+  run tap doctor
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "or they run in another tmux server, which doctor can't tell on macOS"
+}
+
+@test "doctor doesn't count a session whose process has exited but not been reaped" {
+  a="$(new_uuid)"; b="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  start_zombie_session "$b"
+  run tap doctor
+  assert_contains "$output" "all 1 live session(s) appear in a snapshot"
+  refute_contains "$output" "${b:0:8}"
+}
+
+@test "doctor doesn't count a session whose process exits after its tmux server died, and counts one whose process keeps running (Linux)" {
+  [ "$(uname)" = Linux ] || skip "doctor reads a process's environment only on Linux"
+  a="$(new_uuid)"; b="$(new_uuid)"; e="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$b" "$HOME"; write_transcript "$e" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  # b's and e's processes run in panes of another server, and ignore the
+  # hangup when it dies. b's then exits while doctor waits for it. e's keeps
+  # running, as an agent started with nohup does.
+  tmux -L tap-other new-session -d -s other -c "$HOME" "trap '' HUP; exec claude --resume $b"
+  tmux -L tap-other new-window -d -t other -c "$HOME" "trap '' HUP; exec claude --resume $e"
+  wait_until 10 claude_running "$b"
+  wait_until 10 claude_running "$e"
+  tmux -L tap-other kill-server
+  claude_running "$b"
+  claude_running "$e"
+  kill_later 2 "$(session_pid "$b")"
+  run tap doctor
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "${e:0:8}"
+  refute_contains "$output" "${b:0:8}"
+}
+
+@test "doctor counts a background session's process without waiting for it, though it has no terminal and its tmux server died (Linux)" {
+  [ "$(uname)" = Linux ] || skip "doctor reads a process's environment only on Linux"
+  a="$(new_uuid)"; f="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$f" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  # f is a background session, such as a /fork's. Its process was started
+  # with setsid from a pane of another server, so it has no terminal and its
+  # TMUX names that server, which then dies.
+  tmux -L tap-other new-session -d -s other -c "$HOME" "setsid -f claude --resume $f; exec sleep 300"
+  wait_until 10 claude_running "$f"
+  set_registry_field "$f" kind bg
+  tmux -L tap-other kill-server
+  pid="$(session_pid "$f")"
+  # doctor waits for any other process that looks like this one.
+  bash -c 'source "$1"; process_leaving "$2"' _ "$TOOL" "$pid"
+  # The process exits 4 seconds from now, inside the 5 seconds that doctor
+  # waits for such a process, so doctor counts it only if it doesn't wait.
+  kill_later 4 "$pid"
+  run tap doctor
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "${f:0:8}"
+}
+
+@test "doctor doesn't count a background session's process that exits while doctor waits for another one (Linux)" {
+  [ "$(uname)" = Linux ] || skip "doctor reads a process's environment only on Linux"
+  a="$(new_uuid)"; e="$(new_uuid)"; f="$(new_uuid)"
+  write_transcript "$a" "$HOME"; write_transcript "$e" "$HOME"; write_transcript "$f" "$HOME"
+  claude_window one "$a"
+  tap save >/dev/null
+  # e's process runs in a pane of another server and ignores the hangup when
+  # that server dies, so doctor waits the whole 5 seconds for it.
+  tmux -L tap-other new-session -d -s other -c "$HOME" "trap '' HUP; exec claude --resume $e"
+  wait_until 10 claude_running "$e"
+  tmux -L tap-other kill-server
+  claude_running "$e"
+  # f is a background session, such as a /fork's. Its process is reaped as
+  # soon as it exits, 2 seconds from now, inside doctor's wait.
+  start_reaped_session "$f"
+  set_registry_field "$f" kind bg
+  kill_later 2 "$(session_pid "$f")"
+  run tap doctor
+  assert_contains "$output" "1 of 2 live session(s) are in NO snapshot"
+  assert_contains "$output" "${e:0:8}"
+  refute_contains "$output" "${f:0:8}"
 }
 
 @test "doctor --json prints JSON for a snapshot whose format is NaN, Infinity or true, and no counts for one it can't read" {
@@ -1233,6 +1678,19 @@ PY
   printf '{"hooks": \n' > "$HOME/.claude/settings.json"
   run tap doctor
   [ "$(printf '%s\n' "$output" | grep -c 'is not valid JSON')" -eq 1 ]
+}
+
+# Claude Code keeps the local settings in the starting directory, not at the
+# root, when the root is HOME.
+@test "from a checkout rooted at HOME, doctor doesn't read the local settings at the root" {
+  install_plugin_records
+  plugin_settings false > "$HOME/.claude/settings.local.json"
+  git -C "$HOME" init -q
+  mkdir -p "$HOME/sub"
+  cd "$HOME/sub"
+  doctor_json
+  refute_contains " $(jcodes warnings) " " plugin_disabled "
+  [ "$(jget hooks.claude)" = '["plugin"]' ]
 }
 
 # --- the commands doctor tells you to run -----------------------------------

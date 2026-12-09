@@ -1,0 +1,58 @@
+name: Bug report
+description: Something tmux-agent-panes did wrong, or didn't do.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem. To report a security problem, follow [SECURITY.md](https://github.com/picnichealth/tmux-agent-panes/blob/main/SECURITY.md) instead of opening an issue.
+
+        **Before you paste anything, remove what is private.** Snapshots, `doctor` and `list` show directory names, session and window names, and pane titles, which can name your projects, clients or files. Replace them with placeholders such as `~/project-a`. Keep session ids only if you don't mind them being public.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      description: The steps, if you know them.
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `tmux-agent-panes doctor --json`
+      description: Run it from the directory you start your agent CLI in. Remove directory names, session and window names, and pane titles first.
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+      placeholder: macOS 26.1, Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: tmux
+    attributes:
+      label: tmux version
+      description: The output of `tmux -V`.
+    validations:
+      required: true
+  - type: input
+    id: bash
+    attributes:
+      label: bash version
+      description: The first line of `bash --version`, run in the shell your panes start.
+    validations:
+      required: true
+  - type: textarea
+    id: agents
+    attributes:
+      label: Agent CLI versions
+      description: The output of `--version` for each agent CLI involved, such as `claude --version`, `codex --version`, `grok --version` or `agy --version`, and whether you use the Claude Code plugin or a hook in your settings.
+    validations:
+      required: true

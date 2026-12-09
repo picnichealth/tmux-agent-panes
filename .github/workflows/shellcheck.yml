@@ -33,4 +33,4 @@ jobs:
       - name: ShellCheck version
         run: shellcheck --version
       - name: Run shellcheck
-        run: shellcheck -e SC2016 bin/tmux-agent-panes bin/tmux-agent-panes-daemon scripts/session-start test/helpers.bash test/setup_suite.bash test/stubs/claude test/stubs/codex test/stubs/grok test/stubs/agy test/run-in-docker test/manual-check
+        run: shellcheck -e SC2016 bin/tmux-agent-panes bin/tmux-agent-panes-daemon scripts/session-start test/helpers.bash test/setup_suite.bash test/stubs/claude test/stubs/codex test/stubs/grok test/stubs/agy test/run-in-docker test/manual-check .github/scripts/changelog-section

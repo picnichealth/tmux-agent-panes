@@ -25,17 +25,24 @@
 #     grok_pane_unidentified antigravity_pane_unidentified
 #     snapshot_unlisted_config_dir snapshot_check_failed leftover_locks
 #   warning codes: not_on_path path_identical_copy plugin_disabled
-#     plugin_other_project no_save_hook hooks_disabled save_hook_matcher_narrow
+#     plugin_other_project no_save_hook hooks_disabled hooks_managed_only
+#     save_hook_matcher_narrow save_hook_has_if
 #     config_dirs_line_unneeded config_dir_no_save_hook
 #     config_dirs_share_sessions_told_apart codex_hook_missing grok_hook_missing
-#     antigravity_hook_missing grok_hook_via_claude timer_not_running opted_out
+#     antigravity_hook_missing grok_hook_via_claude grok_hook_via_cursor
+#     grok_hooks_managed_only timer_not_running opted_out
 #     no_snapshot_dir snapshot_missing legacy_snapshots sessions_outside_tmux
-#     sessions_not_in_snapshot_opted_out lock_scan_failed
+#     sessions_not_in_snapshot_opted_out background_session_no_pane
+#     lock_scan_failed
 #
 # ONE snapshot describes the whole state: every tmux session that holds agent
 # panes, its windows, and the panes in them. save replaces it, restore puts it
 # back, and the two are exact inverses. Because the snapshot records the whole
 # state, a window you closed is absent from the next one and isn't rebuilt.
+# Beside the sessions, it records each live Claude background session that no
+# pane attaches to, such as a /fork whose pane never opened, and restore opens
+# a window for each one in the tmux session "background". See
+# paneless_bg_sessions.
 #
 # restore builds each window fresh and only then reapplies its saved layout, which
 # is what reproduces the window you lost. It behaves the same whether or not you
@@ -46,11 +53,12 @@
 # prints the first 8 characters of each id, and the snapshot file holds the
 # whole id.
 #
-# A session that already has a live Claude in this tmux server is never resumed
-# twice. restore subtracts, by session id, every session already running in a
-# pane of the server: all of a window already up means the window is skipped,
-# and some of it up means the missing panes are built in a NEW window rather
-# than beside the survivors —
+# A session that is already running is never resumed twice. restore
+# subtracts, by session id, every session already running in a pane of the
+# server, and every Claude or Grok session that a live process holds in its
+# registry, wherever it runs: all of a window already up means the window is
+# skipped, and some of it up means the missing panes are built in a NEW window
+# rather than beside the survivors —
 # see README.md for why that is deliberate.
 #
 # Snapshots live in ~/.claude/tmux-snapshots — machine-local on purpose, NOT
@@ -172,7 +180,7 @@ VERSION="0.4.0"
 # The newest snapshot format this copy reads. save writes format 1 unless the
 # snapshot holds something a copy that reads only format 1 would bring back
 # wrong. cmd_save, where a snapshot is written, has the rules.
-SNAPSHOT_VERSION=3
+SNAPSHOT_VERSION=4
 
 SNAP_DIR="${TMUX_AGENT_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
 # Overridable so the resolution logic can be exercised against a fixture
@@ -315,7 +323,9 @@ PY_BIN="$(python3 -I -c 'import sys; print(sys.executable)' 2>/dev/null || true)
 # panes it creates launch Claude asynchronously, so their SessionStart hooks —
 # and the layout change from each split — land after restore has returned.
 # Saves are skipped for that window meanwhile, because a half-rebuilt window is
-# not a truthful snapshot of anything.
+# not a truthful snapshot of anything. A restore that finds every saved
+# session running, and builds nothing, starts it too, so that running restore
+# again within it resumes a session whose process was still exiting.
 RESTORE_SETTLE_MINUTES="${TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES:-2}"
 
 # How many generations to keep per snapshot. Age is deliberately NOT part of
@@ -376,9 +386,11 @@ proc_start_of() {
 }
 
 # Whether a process is running inside tmux, read from its own environment.
-# `save` records only what `list-panes -a` returns, so a Claude session started
+# `save` records the panes `list-panes -a` returns, so a Claude session started
 # in a plain shell or an editor terminal is in no pane and can never reach a
-# snapshot — doctor uses this to avoid reporting those as missing. An
+# snapshot — doctor uses this to avoid reporting those as missing. A Claude
+# background session is the exception, which save records with no pane, and
+# doctor doesn't ask this about one. An
 # environment we cannot read counts as inside tmux, so an unknown case is still
 # reported rather than silently dropped.
 pid_in_tmux() {
@@ -398,6 +410,134 @@ tmux_socket_of_pid() {
   { [ "$UNAME" != "Darwin" ] && [ -r "$envfile" ]; } || return 0
   value="$(tr '\0' '\n' < "$envfile" 2>/dev/null | sed -n 's/^TMUX=//p' | sed -n 1p || true)"
   printf '%s\n' "${value%%,*}"
+}
+
+# True when process $1 has exited and its parent hasn't reaped it, so it still
+# has its pid and start time, and a registry entry still describes it. An init
+# process in a container may never reap it.
+process_exited() {
+  local state
+  if [ "$UNAME" = "Darwin" ]; then
+    state="$(ps -p "$1" -o stat= 2>/dev/null || true)"
+    case "${state#"${state%%[! ]*}"}" in Z*) return 0 ;; esac
+    return 1
+  fi
+  state="$(cat /proc/"$1"/stat 2>/dev/null)" || return 1
+  # Counted from after the last `)`, as proc_start_of does: the state is the
+  # 1st field.
+  state="$(printf '%s\n' "${state##*) }" | awk '{print $1}')"
+  case "$state" in Z | X) return 0 ;; esac
+  return 1
+}
+
+# True when process $1 looks like it is on its way out: on Linux, it started
+# in a pane of a tmux server that is gone, and it has no terminal. When a tmux
+# server dies, it closes each pane's terminal, and the kernel takes that
+# terminal away from every process that had it. A process that the hangup
+# ends can still be running while it exits. A process that ignores the hangup,
+# such as an agent started with nohup or setsid, looks the same and keeps
+# running. So pids_running waits for such a process before it decides.
+#
+# The server is gone when no process has the pid that the TMUX in the
+# process's environment names, or when the process that has it is a zombie or
+# started later, because the pid went to another process. A process that still
+# has a terminal isn't leaving, whatever TMUX says, such as a session in an
+# editor's terminal that inherited TMUX from a server that has since gone. Nor
+# is a process with no terminal whose server still runs.
+#
+# On macOS a process's environment can't be read, so this is false there, and
+# restore skips the session of a process that is still exiting.
+process_leaving() {
+  local stat tty start envfile value server sstate sstart
+  [ "$UNAME" != "Darwin" ] || return 1
+  stat="$(cat /proc/"$1"/stat 2>/dev/null)" || return 1
+  # Counted from after the last `)`, as proc_start_of does: the terminal's
+  # device number is the 5th field, and the start time the 20th. The device
+  # number is 0 for a process with no terminal.
+  read -r tty start <<<"$(printf '%s\n' "${stat##*) }" | awk '{print $5, $20}')"
+  [ "$tty" = 0 ] || return 1
+  envfile="/proc/$1/environ"
+  [ -r "$envfile" ] || return 1
+  value="$(tr '\0' '\n' < "$envfile" 2>/dev/null | sed -n 's/^TMUX=//p' | sed -n 1p || true)"
+  # TMUX is the socket's path, the server's pid and the session's number,
+  # joined by commas. The pid is read from the right, past the number.
+  case "$value" in *,*,*) ;; *) return 1 ;; esac
+  server="${value%,*}"
+  server="${server##*,}"
+  case "$server" in '' | *[!0-9]*) return 1 ;; esac
+  stat="$(cat /proc/"$server"/stat 2>/dev/null)" || return 0
+  read -r sstate sstart <<<"$(printf '%s\n' "${stat##*) }" | awk '{print $1, $20}')"
+  case "$sstate" in Z | X) return 0 ;; esac
+  case "$sstart$start" in *[!0-9]*) return 1 ;; esac
+  [ "$sstart" -gt "$start" ]
+}
+
+# How long pids_running waits for the processes that process_leaving says look
+# like they are on their way out, in polls 0.2 seconds apart: 5 seconds.
+#
+# The length is a choice, not a measurement, because how long Claude Code or
+# Grok takes to exit after the hangup hasn't been measured. The wait ends as
+# soon as each such process is gone, so after a crash it lasts only as long as
+# the slowest one takes to exit. It lasts the whole 5 seconds only while such a
+# process keeps running, such as an agent started with nohup, and then on each
+# restore and doctor until that process ends. A process that takes longer to
+# exit counts as running, and restore names its session and says to run it
+# again.
+LEAVING_WAIT_POLLS=25
+
+# True while process $1 is the process that started at $2, and hasn't exited.
+pid_runs_as() { [ "$(proc_start_of "$1")" = "$2" ] && ! process_exited "$1"; }
+
+# Read pids from stdin, one on each line, and print each one whose process
+# still runs, so its session counts as running. A process that has exited and
+# hasn't been reaped is left out. One that process_leaving says looks like it
+# is on its way out is waited for, all of them together, for up to
+# LEAVING_WAIT_POLLS polls. It is left out if it is gone by then, as a process
+# that the hangup ended is. It is printed if it still runs, as an agent
+# started with nohup does, because its session is still in use. restore and
+# doctor both ask this, so they agree on which sessions run.
+#
+# Each pid's start time is read first, and every pid is checked again after
+# the wait, by its pid and that start time. So a process that exits during
+# the wait isn't printed, though it didn't look like it was leaving, and
+# neither is a process that took its pid in the meantime.
+pids_running() {
+  local pid start polls=0 waiting i
+  local pids=() starts=() leaving=() leaving_starts=()
+  while IFS= read -r pid; do
+    case "$pid" in '' | *[!0-9]*) continue ;; esac
+    start="$(proc_start_of "$pid")"
+    [ -n "$start" ] || continue
+    ! process_exited "$pid" || continue
+    pids+=("$pid"); starts+=("$start")
+    if process_leaving "$pid"; then
+      leaving+=("$pid"); leaving_starts+=("$start")
+    fi
+  done
+  [ "${#pids[@]}" -gt 0 ] || return 0
+  if [ "${#leaving[@]}" -eq 0 ]; then
+    printf '%s\n' "${pids[@]}"
+    return 0
+  fi
+  while [ "$polls" -lt "$LEAVING_WAIT_POLLS" ]; do
+    waiting=0
+    for ((i = 0; i < ${#leaving[@]}; i++)); do
+      ! pid_runs_as "${leaving[$i]}" "${leaving_starts[$i]}" || { waiting=1; break; }
+    done
+    [ "$waiting" -eq 1 ] || break
+    sleep 0.2
+    polls=$((polls + 1))
+  done
+  for ((i = 0; i < ${#pids[@]}; i++)); do
+    ! pid_runs_as "${pids[$i]}" "${starts[$i]}" || printf '%s\n' "${pids[$i]}"
+  done
+  return 0
+}
+
+# True when registry file $1 is a background session's entry, such as a
+# /fork's, or can't be read.
+registry_entry_is_bg() {
+  ! "$PY_BIN" -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("kind") == "bg")' "$1" 2>/dev/null
 }
 
 # The extra Claude config directories, read from CONFIG_DIRS_FILE by
@@ -563,10 +703,13 @@ claude_env_config_dir() {
 
 # Every path a process has open. The Codex kind finds a rollout file with it,
 # because Codex's argv carries no session id for a fresh launch, and the
-# Antigravity kind a lock file.
+# Antigravity kind a lock file. On macOS lsof reads them, with -n and -P so
+# that it doesn't look up a host name or a port name for each network
+# connection the process holds. Only file paths are wanted, and each lookup
+# can wait on a slow or unreachable resolver.
 open_paths_of() {
   if [ "$UNAME" = "Darwin" ]; then
-    lsof -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p' || true
+    lsof -n -P -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p' || true
   else
     local fd
     for fd in /proc/"$1"/fd/*; do
@@ -574,6 +717,19 @@ open_paths_of() {
       readlink "$fd" 2>/dev/null || true
     done
   fi
+}
+
+# The pid of each process of this user whose name is $1, one on each line.
+# macOS's ps can give the name as a path, so the name is compared after its
+# last /.
+user_pids_named() {
+  ps -A -o uid= -o pid= -o comm= 2>/dev/null | awk -v uid="$(id -u)" -v name="$1" '
+    $1 == uid {
+      comm = $0
+      sub(/^ *[0-9]+ +[0-9]+ +/, "", comm)
+      sub(/.*\//, "", comm)
+      if (comm == name) print $2
+    }' || true
 }
 
 # Full argv as a single space-separated string.
@@ -912,10 +1068,79 @@ live_bg_job_for_session() {
     [ -n "$pid" ] || continue
     # The entry itself has to describe the live process. session_info_for_pid
     # would also accept a client of another job that has since taken the pid.
+    # A process that has exited and wasn't reaped still matches the entry, and
+    # claude attach can't reach it, so its session is resumed instead.
     registry_session_for_pid "$pid" >/dev/null || continue
+    ! process_exited "$pid" || continue
     printf '%s' "$job"
     return 0
   done < <(bg_entries_for_session "$1")
+  return 0
+}
+
+# The job of registry file $1 when it is a background session's entry in the
+# file named after its own pid, $2, or fail. The job is the entry's jobId, or
+# else the first 8 characters of its session id, as bg_pids_for_job matches
+# it. Only an alphanumeric job is printed, because restore and doctor put it
+# on a command line.
+bg_entry_job() {
+  "$PY_BIN" -I -c '
+import json, re, sys
+try:
+    e = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+if not isinstance(e, dict) or e.get("kind") != "bg" or str(e.get("pid")) != sys.argv[2]:
+    sys.exit(1)
+job = str(e.get("jobId") or str(e.get("sessionId") or "")[:8])
+if not re.fullmatch(r"[0-9A-Za-z]+", job):
+    sys.exit(1)
+print(job)' "$1" "$2" 2>/dev/null
+}
+
+# Print "<session id><US><job><US><name><US><directory><US><config
+# directory>" for each live Claude background session whose id isn't in $1,
+# a space-delimited list with a space at each end. The default registry is
+# read, and then the registry of each listed config directory, whose path is
+# the last field, as the list spells it. save records these sessions, which
+# no pane of the server attaches to, and restore opens a window for each.
+#
+# A background session, such as a /fork's, runs under Claude Code's
+# background service, and its entry, kind "bg", records no tmux pane, parent
+# session or pane. Its entry counts when it is in the file named after its own
+# pid, and registry_session_for_pid finds that the pid and the start time
+# match a live process that hasn't exited. That process can run outside every
+# pane, so it isn't waited for as pids_running waits for one whose tmux
+# server died.
+#
+# A session is printed whether or not its transcript has a prompt yet, as a
+# pane is recorded either way, and doctor counts every one as a live session
+# the snapshot should hold. A session with two live entries is printed once.
+# The directory is where the session was launched, from its transcript, or
+# else the one its entry names.
+paneless_bg_sessions() {
+  local skip="$1" cdir rdir rf pid job info sid name cwd lcwd us=$'\x1f'
+  for cdir in "" ${EXTRA_DIRS[@]+"${EXTRA_DIRS[@]}"}; do
+    rdir="$REGISTRY_DIR"
+    [ -z "$cdir" ] || rdir="$cdir/sessions"
+    for rf in "$rdir"/*.json; do
+      [ -f "$rf" ] || continue
+      pid="$(basename "$rf" .json)"
+      case "$pid" in '' | *[!0-9]*) continue ;; esac
+      [ -n "$(proc_start_of "$pid")" ] || continue
+      job="$(bg_entry_job "$rf" "$pid")" || continue
+      info="$(in_claude_dir "$cdir" registry_session_for_pid "$pid" 2>/dev/null)" || continue
+      ! process_exited "$pid" || continue
+      sid="${info%%"$us"*}"
+      [[ "$sid" =~ ^$UUID_RE$ ]] || continue
+      case "$skip" in *" $sid "*) continue ;; esac
+      skip="$skip$sid "
+      IFS="$us" read -r _ name cwd _ <<<"$info"
+      lcwd="$(agent_claude_launch_cwd "$sid" "$cdir" 2>/dev/null || true)"
+      [ -z "$lcwd" ] || cwd="$lcwd"
+      printf '%s\n' "$sid$us$job$us$name$us$cwd$us$cdir"
+    done
+  done
   return 0
 }
 
@@ -2378,6 +2603,9 @@ cmd_save() {
   prev_repos="$(snapshot_repos "$SNAP_DIR/$STATE_NAME.json" 2>/dev/null || true)"
 
   local rows="" total=0 unresolved=0 unidentified=0 substantive=0 isolated=0 ambiguous=0
+  # The session id of each Claude pane, so that a background session one of
+  # them attaches to isn't recorded again as a background session.
+  local pane_sids=" "
   local pane_path pane_title agent cpid tool uuid sname scwd sstatus cfg info info_rc active lcwd lcwd_rc live_cwd srepo
   while IFS=$'\t' read -r sess widx pane_id pane_pid group pane_title; do
     [ -n "$pane_pid" ] || continue
@@ -2393,6 +2621,7 @@ cmd_save() {
     pane_path="$(pane_path_of "$pane_id")"
     uuid="" sname="" scwd="" sstatus="" cfg="" info="" info_rc=0
     info="$("agent_${tool}_session_for_pid" "$cpid" "$pane_title" "$pane_path")" || info_rc=$?
+    [ "$tool" != claude ] || [ -z "${info%%$'\x1f'*}" ] || pane_sids+="${info%%$'\x1f'*} "
     # Only the Claude kind returns 3 and 4 today, for a pane on a config
     # directory that is neither the default nor listed, and for one that two
     # config directories hold.
@@ -2509,6 +2738,24 @@ cmd_save() {
     return 0
   fi
 
+  # Each live Claude background session that no pane of the server attaches
+  # to, such as a /fork whose pane never opened. tmux lists no pane for it, so
+  # the walk above can't find it. It is recorded beside the sessions, as a
+  # tab-delimited row of its own, and restore opens a window for it. It
+  # doesn't count toward the skips above: a server with no agent pane, or only
+  # fresh ones, is skipped as before.
+  local bg_rows="" bg_count=0 bg_line bg_sid bg_job bg_name bg_cwd bg_cfg
+  while IFS= read -r bg_line; do
+    [ -n "$bg_line" ] || continue
+    IFS=$'\x1f' read -r bg_sid bg_job bg_name bg_cwd bg_cfg <<<"$bg_line"
+    row=""
+    for field in "$bg_sid" "$bg_job" "$bg_name" "$bg_cwd" "$bg_cfg"; do
+      row+="${row:+$'\t'}$(sanitize_field "$field")"
+    done
+    bg_rows+="$row"$'\n'
+    bg_count=$((bg_count + 1))
+  done < <(paneless_bg_sessions "$pane_sids")
+
   acquire_snapshot_lock "$STATE_NAME" ||
     die "timed out waiting for the snapshot lock ($SNAP_DIR/$STATE_NAME.lock) — remove it if no save is running"
 
@@ -2557,13 +2804,17 @@ cmd_save() {
   #   copy that reads only those knows Claude and Codex, and can start any
   #   other pane as Claude. So a snapshot with a pane of a later kind is
   #   format 3.
+  # - Format 4 adds "background", a list of the Claude background sessions
+  #   that no pane attaches to. A copy that reads only formats 1 to 3 would
+  #   ignore it and leave those sessions out of a restore without a word, so
+  #   a snapshot that holds one is format 4.
   # - A snapshot with no "version" is version 1. Every snapshot written before
   #   the field existed has that format.
   # - restore and list refuse a snapshot newer than this copy reads, and say to
   #   update. save still writes over one, deliberately: the newer copy wrote a
   #   generation of each change it saved, so the newer file isn't lost, and a
   #   save that refused would leave the timer saving nothing.
-  TAP_LAYOUTS="$layouts" TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
+  TAP_LAYOUTS="$layouts" TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_BACKGROUND="$bg_rows" \
     "$PY_BIN" -I - "$staged" "$rowsfile" <<'PY'
 import json, os, re, sys, tempfile
 out, rowsfile = sys.argv[1:3]
@@ -2608,9 +2859,23 @@ for line in open(rowsfile).read().split("\n"):
         pane["config_dir"] = config_dir
     win["panes"].append(pane)
 
+# Sorted by session id, so a save that finds the same sessions writes the
+# same file, whatever order the registry lists them in.
+background = []
+for line in sorted(os.environ.get("TAP_BACKGROUND", "").split("\n")):
+    if not line.strip():
+        continue
+    sid, job, name, cwd, config_dir = [clean(f) for f in (line.split("\t") + [""] * 5)[:5]]
+    record = {"session_id": sid, "job_id": job, "name": name or None, "cwd": cwd}
+    if config_dir:
+        record["config_dir"] = config_dir
+    background.append(record)
+
 newest = int(os.environ["TAP_SNAPSHOT_VERSION"])
 saved_panes = [p for ws in sessions.values() for w in ws.values() for p in w["panes"]]
-if any(p["tool"] not in ("claude", "codex") for p in saved_panes):
+if background:
+    version = 4
+elif any(p["tool"] not in ("claude", "codex") for p in saved_panes):
     version = 3
 elif any("config_dir" in p for p in saved_panes):
     version = 2
@@ -2620,6 +2885,10 @@ state = {"version": min(newest, version), "sessions": [
     {"name": s, "windows": [w for _, w in sorted(ws.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)]}
     for s, ws in sorted(sessions.items())
 ]}
+# Written only when there is one, so a snapshot without one is the same as
+# before.
+if background:
+    state["background"] = background
 
 # Atomic: concurrent SessionStart hooks must not read a half-written file.
 d = os.path.dirname(out)
@@ -2634,9 +2903,11 @@ PY
   win_count="$("$PY_BIN" -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(s["windows"]) for s in d["sessions"]))' "$staged")"
   pane_count="$("$PY_BIN" -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(w["panes"]) for s in d["sessions"] for w in s["windows"]))' "$staged")"
 
+  local bg_note=""
+  [ "$bg_count" -eq 0 ] || bg_note=", and $bg_count background session(s) with no pane"
   if [ -f "$primary" ] && cmp -s "$staged" "$primary"; then
     rm -f "$staged"; release_snapshot_lock
-    echo "saved $pane_count pane(s) in $win_count window(s) -> $primary"
+    echo "saved $pane_count pane(s) in $win_count window(s)$bg_note -> $primary"
     echo "  (content unchanged — no new generation)"
     return 0
   fi
@@ -2647,7 +2918,7 @@ PY
   # layouts out of the undo history within hours.
   if [ -f "$primary" ] && snapshots_match_except_status "$staged" "$primary"; then
     mv -f "$staged" "$primary"; release_snapshot_lock
-    echo "saved $pane_count pane(s) in $win_count window(s) -> $primary"
+    echo "saved $pane_count pane(s) in $win_count window(s)$bg_note -> $primary"
     echo "  (only a pane status changed — no new generation)"
     return 0
   fi
@@ -2656,7 +2927,7 @@ PY
   write_generation "$primary" "$STATE_NAME" >/dev/null ||
     die "could not write a generation for the snapshot"
   release_snapshot_lock
-  echo "saved $pane_count pane(s) in $win_count window(s) -> $primary"
+  echo "saved $pane_count pane(s) in $win_count window(s)$bg_note -> $primary"
   [ "$unresolved" -eq 0 ] || echo "  ($unresolved pane(s) saved without a session id — see warnings)"
   prune_generations "$STATE_NAME"
 }
@@ -2693,6 +2964,34 @@ tmux_arg() {
 # directory name can hold anything, so each # is doubled, which tmux expands
 # back to one #. A final ; is escaped too, as tmux_arg says.
 tmux_literal() { tmux_arg "${1//\#/##}"; }
+
+# Session or window name $1, as tmux reports it, with tmux's escapes undone.
+# tmux 3.2 and later escape a session name when they store it, as vis(3) does
+# with C-style escapes and octal: a backslash becomes \\, a tab \t, and a byte
+# that isn't printable, or isn't part of a UTF-8 character, \ooo. So does
+# rename-window, and, from tmux 3.7, new-window -n. The name tmux reports,
+# which save records, is that escaped form, and new-session would escape it
+# again. A backslash that starts none of those escapes is left as it is.
+# Prints the name and then an x, so a caller's $(...) keeps a final newline,
+# and the caller removes the x.
+name_unescaped() {
+  "$PY_BIN" -I - "$1" <<'PY'
+import os, re, sys
+name = os.fsencode(sys.argv[1])
+named = {b"\\": b"\\", b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n",
+         b"r": b"\r", b"s": b" ", b"t": b"\t", b"v": b"\v"}
+
+def one(m):
+    s = m.group(1)
+    if s[:1] in (b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7"):
+        n = int(s, 8)
+        # A NUL can't be passed to tmux, so \0 is left as it is.
+        return bytes([n]) if 0 < n < 256 else m.group(0)
+    return named.get(s, m.group(0))
+
+sys.stdout.buffer.write(re.sub(rb"\\([0-7]{1,3}|.)", one, name, flags=re.S) + b"x")
+PY
+}
 
 quote_resume_arg() {
   local q
@@ -2734,6 +3033,94 @@ live_agent_panes() {
       [ -z "$sid" ] || printf '%s\t%s\n' "$sid" "$win"
     done < <("agent_${tool}_live_sessions" "$cpid" "$pane_title" "$pane_path" || true)
   done < <(tmux_cmd list-panes -a -F '#{pane_id}	#{pane_pid}	#{session_name}:#{window_index}	x#{pane_title}' 2>/dev/null || true)
+  return 0
+}
+
+# The id of each session that a registry, or a lock, says a live process
+# runs, wherever the process runs: in a pane of another tmux server, or in a
+# plain terminal. One on each line. restore subtracts these too, because a
+# session that runs anywhere must not be resumed a second time.
+#
+# Claude Code keeps an entry for each of its processes in the registry of its
+# config directory, which is read for the default directory and each listed
+# one. Grok keeps one for each session in active_sessions.json. An entry counts
+# only when it describes a live process, by its pid and its start time, so an
+# entry left by a process that was killed doesn't count, even after its pid
+# goes to another process. Nor does the entry of a process that exited and
+# wasn't reaped, or of one that exits while pids_running waits for it after
+# the tmux server it ran in died. pids_running has the rule, which doctor
+# follows too.
+#
+# Antigravity keeps no registry, but an agy process holds a lock file open
+# for each conversation it runs, ~/.gemini/antigravity-cli/presence/<id>.lock,
+# which agy_conversations_for_pid reads. So each agy process of this user is
+# read, and every conversation it holds counts, a sub-agent's included, as in
+# a pane. A lock file can stay on disk after its process exits, so only a file
+# that a live process holds open counts. On macOS that is read with lsof, and
+# without lsof nothing is found. Antigravity has no background sessions that
+# restore attaches to, so none is left out.
+#
+# Codex keeps no registry of running sessions, so a Codex session outside this
+# tmux server's panes isn't seen. Nor is a Claude session on a config
+# directory that isn't listed, whose registry isn't known here.
+#
+# A background session, such as a /fork, is left out: restore attaches a
+# client to one that is still running, as agent_claude_plan_launch says, and
+# a second client doesn't write the transcript a second time. So is the entry
+# of a client whose conversation was moved into a background session, because
+# its session id is the one from before the move.
+registry_live_sessions() {
+  local cdir rdir rf pid start info file sid rows="" running
+  # Each line of rows is a pid and a session id that its entry names, joined
+  # by a tab. Which pids still run is asked once, after every registry is
+  # read, so the processes on their way out are waited for together.
+  for cdir in "" ${EXTRA_DIRS[@]+"${EXTRA_DIRS[@]}"}; do
+    rdir="$REGISTRY_DIR"
+    [ -z "$cdir" ] || rdir="$cdir/sessions"
+    for rf in "$rdir"/*.json; do
+      [ -f "$rf" ] || continue
+      pid="$(basename "$rf" .json)"
+      case "$pid" in '' | *[!0-9]*) continue ;; esac
+      start="$(proc_start_of "$pid")"
+      [ -n "$start" ] || continue
+      info="$(registry_entry_info "$rf" "$pid" "$start" 2>/dev/null)" || continue
+      # The second line names the background job of a moved conversation.
+      case "$info" in *$'\n'?*) continue ;; esac
+      ! registry_entry_is_bg "$rf" || continue
+      info="${info%%$'\n'*}"
+      sid="${info%%$'\x1f'*}"
+      [ -z "$sid" ] || rows="$rows$pid	$sid"$'\n'
+    done
+  done
+  file="$(grok_home)/active_sessions.json"
+  if [ -f "$file" ]; then
+    for pid in $("$PY_BIN" -I -c '
+import json, sys
+try:
+    entries = json.load(open(sys.argv[1]))
+except Exception:
+    entries = []
+if not isinstance(entries, list):
+    entries = []
+pids = {str(e.get("pid")) for e in entries if isinstance(e, dict)}
+print("\n".join(p for p in sorted(pids) if p.isdigit()))
+' "$file" 2>/dev/null || true); do
+      while IFS= read -r info; do
+        sid="${info%%$'\x1f'*}"
+        [ -z "$sid" ] || rows="$rows$pid	$sid"$'\n'
+      done < <(grok_sessions_for_pid "$pid" || true)
+    done
+  fi
+  for pid in $(user_pids_named agy); do
+    while IFS= read -r sid; do
+      [ -z "$sid" ] || rows="$rows$pid	$sid"$'\n'
+    done < <(agy_conversations_for_pid "$pid")
+  done
+  [ -n "$rows" ] || return 0
+  running=" $(printf '%s' "$rows" | cut -f1 | sort -u | pids_running | tr '\n' ' ') "
+  while IFS=$'\t' read -r pid sid; do
+    case "$running" in *" $pid "*) printf '%s\n' "$sid" ;; esac
+  done <<<"${rows%$'\n'}"
   return 0
 }
 
@@ -2800,6 +3187,24 @@ restore_one_window() {
   fi
   where="${target#*$'\t'}"
   target="${target%%$'\t'*}"
+  # The window's name as save recorded it. tmux 3.7 and later escape the name
+  # new-window -n gives, as rename-window does, so a name that tmux stored
+  # escaped gains a backslash for each one on every restore. Earlier versions
+  # store the name new-window -n gives as it is. So when the name tmux reports
+  # differs, the window is renamed to the name with its escapes undone, which
+  # tmux escapes back to the saved one. tmux 3.7 and later refuse a tab or a
+  # control character in a name, which an escape in a name saved under an
+  # earlier tmux can stand for, and the window then keeps the name tmux gave.
+  case "$wname" in
+    *\\*)
+      local got given
+      got="$(tmux_cmd display-message -p -t "$target" '#{window_name}' 2>/dev/null || true)"
+      if [ -n "$got" ] && [ "$got" != "$wname" ]; then
+        given="$(name_unescaped "$wname")"; given="${given%x}"
+        tmux_cmd rename-window -t "$target" "$(tmux_literal "$given")" 2>/dev/null || true
+      fi
+      ;;
+  esac
   panes+=("$(tmux_cmd list-panes -t "$target" -F '#{pane_id}' | head -1)")
   # Build at the size the window was saved at, which a saved layout starts
   # with ("cdd3,178x47,..."). A restore after the server died runs in a
@@ -2900,12 +3305,13 @@ restore_one_window() {
 
 # Plans a restore from the snapshot file $1, leaving out every pane whose
 # session is in the live_agent_panes output $2, and every session but the one
-# named $3 when $3 is set. $4 is the listed config directories, one on each
-# line. A pane saved on a config directory that is no longer listed is left out
-# too, and reported on stderr with the line that starts it by hand. So is a
-# pane whose tool is no kind in the table, which a newer copy of this tool
-# saved, or someone edited in. A function rather than inline in cmd_restore's
-# $(...) for the bash 3.2 reason at snapshot_repos.
+# named $3 when $3 is set. Each pane left out as running is described on a line
+# of its own, for cmd_restore to name it. $4 is the listed config directories,
+# one on each line. A pane saved on a config directory that is no longer listed
+# is left out too, and reported on stderr with the line that starts it by hand.
+# So is a pane whose tool is no kind in the table, which a newer copy of this
+# tool saved, or someone edited in. A function rather than inline in
+# cmd_restore's $(...) for the bash 3.2 reason at snapshot_repos.
 restore_plan() {
   local entry kinds=""
   for entry in $AGENT_KINDS; do kinds="$kinds ${entry%%:*}"; done
@@ -2974,12 +3380,26 @@ def by_hand(p):
     return f"cd {shlex.quote(cwd)} && {line}" if isinstance(cwd, str) and cwd else line
 
 
-# First line is three counts: the panes skipped as already-live, the panes
-# skipped because their config directory is no longer listed, and the panes
-# skipped because their tool is no kind this copy knows. The rest are the
-# windows to build. Emitting the counts on stdout rather than stderr keeps the
-# whole result in one command substitution.
+def described(p, background=False):
+    """A pane that is running, as restore names it: its agent, its name or else
+    its title, and its session id, each with its unprintable characters
+    escaped, so the description is one line. A saved background session is
+    named as one."""
+    label = p.get("name") or p.get("title") or ""
+    named = f" '{shown(str(label))}'" if label else ""
+    kind = " background" if background else ""
+    return f"{shown(str(p.get('tool') or 'claude'))}{kind} session{named} ({shown(str(p.get('session_id')))})"
+
+
+# First line is four counts: the panes skipped as already-live, the panes
+# skipped because their config directory is no longer listed, the panes
+# skipped because their tool is no kind this copy knows, and the windows for
+# background sessions, which come last. One line follows for each pane
+# skipped as already-live, describing it. The rest are the windows to build.
+# Emitting all of it on stdout rather than stderr keeps the whole result in
+# one command substitution.
 lines = []
+running = []
 skipped = 0
 unlisted = 0
 unknown = 0
@@ -2995,6 +3415,7 @@ for sess in d.get("sessions", []):
             # silently lose a pane.
             if sid and sid in live:
                 skipped += 1
+                running.append(described(p))
                 continue
             # Starting such a pane as another agent would open the wrong
             # conversation, or none. A pane with no recorded tool is a Claude
@@ -3034,11 +3455,74 @@ for sess in d.get("sessions", []):
                                   clean(win.get("name", "")), clean(win.get("layout", "")),
                                   str(len(win.get("panes", []))), *rows]))
 
-print(skipped, unlisted, unknown)
-for ln in lines:
+# Each Claude background session that no pane attached to when it was saved,
+# such as a /fork whose pane never opened, gets a window of its own in the
+# tmux session named "background". The window is named after the session. Its
+# one pane is planned as a Claude pane, so agent_claude_plan_launch attaches
+# to the session while it runs in the background, and resumes it otherwise.
+# The rules on sessions that are already running apply to it as to a pane.
+# --session restores these only when it names "background".
+background = d.get("background") if not only or only == "background" else None
+bg_windows = 0
+for b in background if isinstance(background, list) else []:
+    if not isinstance(b, dict):
+        continue
+    sid = b.get("session_id") or ""
+    p = {"session_id": sid, "name": b.get("name"), "cwd": b.get("cwd"),
+         "title": b.get("name") or "", "tool": "claude", "config_dir": b.get("config_dir")}
+    if sid and sid in live:
+        skipped += 1
+        running.append(described(p, background=True))
+        continue
+    idx = config_index(p)
+    if idx is None:
+        unlisted += 1
+        print(f"  skip: background session '{shown(str(p['title']))}' was saved on config directory "
+              f"{shown(str(p.get('config_dir')))}, which {shown(os.environ.get('TAP_CONFIG_DIRS_FILE', 'the list'))} "
+              f"doesn't name — start it yourself: {shown(by_hand(p))}", file=sys.stderr)
+        continue
+    wname = b.get("name") or b.get("job_id") or str(sid)[:8]
+    row = "\x1f".join([clean(p.get(k) or "") for k in ("session_id", "name", "cwd")]
+                      + ["", clean(p["title"]), "claude", "", idx])
+    lines.append("\x1e".join(["background", "", clean(wname), "", "1", row]))
+    bg_windows += 1
+
+print(skipped, unlisted, unknown, bg_windows)
+for ln in running + lines:
     print(ln)
 
 PY
+}
+
+# Print the sessions restore leaves out because they run, which restore_plan
+# described, one on each line of $1. A process that was still exiting when
+# restore looked counts as running, so a second restore resumes its session
+# once it has gone, while the snapshot still holds it.
+#
+# $2 is the generation restore read, from --at, or empty for the snapshot.
+# A generation doesn't change, so the advice for one holds until the
+# generation is pruned. The snapshot is replaced by the next save that runs
+# after the restore settles, and it then holds only what runs in this
+# server. Every restore that gets this far starts the settle time,
+# RESTORE_SETTLE_MINUTES, during which saves leave the snapshot alone, one
+# that builds no window included. With no settle time, the next save can come
+# at once.
+print_running_sessions() {
+  local settle="$RESTORE_SETTLE_MINUTES" unit=minutes
+  printf '%s' "$1"
+  if [ -n "$2" ]; then
+    echo "If one of them was still exiting, run tmux-agent-panes restore --at $2 again to resume it."
+    return 0
+  fi
+  case "$settle" in '' | *[!0-9]*) settle=0 ;; *) settle="$((10#$settle))" ;; esac
+  if [ "$settle" -gt 0 ]; then
+    [ "$settle" -ne 1 ] || unit=minute
+    echo "If one of them was still exiting, run tmux-agent-panes restore again within $settle $unit to resume it."
+    echo "After that, a save replaces the snapshot. Then use restore --at with the newest generation from before this restore, which list --all shows."
+  else
+    echo "If one of them was still exiting, run tmux-agent-panes restore again to resume it, before the next save."
+    echo "After that save, which replaces the snapshot, use restore --at with the newest generation from before this restore, which list --all shows."
+  fi
 }
 
 cmd_restore() {
@@ -3086,26 +3570,47 @@ cmd_restore() {
   load_config_dirs
   local listed="" i
   for ((i = 0; i < ${#EXTRA_DIRS[@]}; i++)); do listed+="${EXTRA_DIRS[$i]}"$'\n'; done
-  local live_map; live_map="$(live_agent_panes)"
+  # The sessions running in this server's panes, then those a registry says
+  # run anywhere else, which have no window here.
+  local live_map sid
+  live_map="$(live_agent_panes
+    registry_live_sessions | while IFS= read -r sid; do printf '%s\t\n' "$sid"; done)"
   local plan
   plan="$(restore_plan "$file" "$live_map" "$only_session" "$listed")"
-  local skipped unlisted unknown left_note=""
-  read -r skipped unlisted unknown <<<"${plan%%$'\n'*}" || true
+  local skipped unlisted unknown background left_note=""
+  read -r skipped unlisted unknown background <<<"${plan%%$'\n'*}" || true
   case "$skipped" in ''|*[!0-9]*) skipped=0 ;; esac
   case "$unlisted" in ''|*[!0-9]*) unlisted=0 ;; esac
   case "$unknown" in ''|*[!0-9]*) unknown=0 ;; esac
+  case "$background" in ''|*[!0-9]*) background=0 ;; esac
   [ "$unlisted" -eq 0 ] || left_note="$unlisted pane(s) skipped for a config directory that is no longer listed"
   [ "$unknown" -eq 0 ] || left_note="${left_note:+$left_note, }$unknown pane(s) skipped for an agent this copy doesn't know"
-  local plan_rows=""
+  local plan_rows="" running="" n=0
   case "$plan" in *$'\n'*) plan_rows="${plan#*$'\n'}" ;; esac
+  # The first $skipped rows describe the sessions left out as running.
+  while [ "$n" -lt "$skipped" ] && [ -n "$plan_rows" ]; do
+    running="$running  ${plan_rows%%$'\n'*}"$'\n'
+    case "$plan_rows" in *$'\n'*) plan_rows="${plan_rows#*$'\n'}" ;; *) plan_rows="" ;; esac
+    n=$((n + 1))
+  done
 
   if [ -z "$plan_rows" ]; then
+    # Nothing is built, but the settle time starts all the same, so that a
+    # session left out because its process was still exiting can be resumed
+    # by running restore again within it. Without it, the next save would
+    # replace the snapshot with one that no longer holds the session.
+    if [ "$skipped" -gt 0 ]; then
+      mkdir -p "$SNAP_DIR"
+      : > "$(restore_marker "$STATE_NAME")"
+    fi
     if [ "$skipped" -gt 0 ] && [ -n "$left_note" ]; then
-      echo "already restored — $skipped session(s) in the snapshot are running ($left_note)"
+      echo "already restored — $skipped session(s) in the snapshot are running ($left_note):"
+      print_running_sessions "$running" "$at"
       return 0
     fi
     if [ "$skipped" -gt 0 ]; then
-      echo "already restored — all $skipped session(s) in the snapshot are running"
+      echo "already restored — all $skipped session(s) in the snapshot are running:"
+      print_running_sessions "$running" "$at"
       return 0
     fi
     [ "$unlisted" -eq 0 ] ||
@@ -3113,6 +3618,12 @@ cmd_restore() {
     [ "$unknown" -eq 0 ] ||
       die "nothing to restore${only_session:+ for session '$only_session'}: $unknown pane(s) were saved as an agent this copy doesn't know"
     die "nothing to restore${only_session:+ for session '$only_session'}"
+  fi
+  # Named before any window is built, because outside tmux restore attaches
+  # at the end and doesn't print its summary.
+  if [ "$skipped" -gt 0 ]; then
+    echo "already running, so not resumed:"
+    print_running_sessions "$running" "$at"
   fi
 
   # Mark the restore in flight so the saves the next few seconds will trigger —
@@ -3122,13 +3633,18 @@ cmd_restore() {
   mkdir -p "$SNAP_DIR"
 
   # Each session is targeted by tmux's id for it, such as $3, not by its name.
-  # tmux reports a name with each backslash doubled, so the name save recorded
-  # isn't the one tmux matches, and new-session doubles it again. The ids of
-  # the sessions this restore found or made are kept beside their saved names.
-  local line sess sess_id widx wname layout saved_panes first_sess="" first_id="" placeholders="" made j
+  # tmux escapes a name when it stores it, so the name a command gives tmux
+  # isn't always the name tmux matches. The ids of the sessions this restore
+  # found or made are kept beside their saved names.
+  local line sess sess_id widx wname layout saved_panes first_sess="" first_id="" placeholders="" made j given got
   local built=0 failed=0 sess_names=() sess_ids=()
+  # The windows for background sessions are the last $background rows, and
+  # bg_built counts those built, for the summary.
+  local rows_left bg_built=0
+  rows_left="$(printf '%s\n' "$plan_rows" | grep -c . || true)"
   while IFS= read -r line; do
     [ -n "$line" ] || continue
+    rows_left=$((rows_left - 1))
     # Split the whole row at once. Piping the tail through `tr` into a
     # `while read` doesn't work, because `printf '%s'` emits no trailing
     # newline, so `read` hits EOF and the loop body never runs.
@@ -3150,12 +3666,34 @@ cmd_restore() {
         # Detached, and remember the window tmux makes with it: an empty shell
         # that would otherwise sit in front of the restored windows. tmux's
         # error names the session, so it is printed through printable.
-        if ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$sess")" 2>&1)"; then
-          printf '%s\n' "$(printable "$made")" >&2
-          exit 1
+        # The name is given with tmux's escapes undone, so that tmux, which
+        # escapes it again, stores the name save recorded. tmux 3.7 and later
+        # refuse a name that holds a control character, which an escape in a
+        # name saved under an earlier tmux can stand for. That name is given as
+        # saved. So is one that tmux before 3.2, which stores a name as given,
+        # finds taken by another session. Only those two answers, an invalid
+        # session name and a duplicate session, are retried. Any other failure
+        # stops the restore, because tmux 3.2 to 3.6 would escape the saved
+        # name again and double its backslashes.
+        given="$(name_unescaped "$sess")"; given="${given%x}"
+        if ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$given")" 2>&1)"; then
+          case "$made" in *"invalid session name"* | *"duplicate session"*) ;; *) given="$sess" ;; esac
+          if [ "$given" = "$sess" ] ||
+            ! made="$(tmux_cmd new-session -d -P -F '#{session_id}	#{window_id}' -s "$(tmux_literal "$sess")" 2>&1)"; then
+            printf '%s\n' "$(printable "$made")" >&2
+            exit 1
+          fi
+          given="$sess"
         fi
         sess_id="${made%%$'\t'*}"
         placeholders="${placeholders}${made#*$'\t'}"$'\n'
+        # tmux before 3.2 stores a name as given, so there the undone escapes
+        # change it. The saved name, as it was, is what that tmux stores.
+        if [ "$given" != "$sess" ]; then
+          got="$(tmux_cmd display-message -p -t "$sess_id" '#{session_name}' 2>/dev/null || true)"
+          [ -z "$got" ] || [ "$got" = "$sess" ] ||
+            tmux_cmd rename-session -t "$sess_id" "$(tmux_literal "$sess")" 2>/dev/null || true
+        fi
       fi
       sess_names+=("$sess"); sess_ids+=("$sess_id")
     fi
@@ -3163,6 +3701,7 @@ cmd_restore() {
 
     if restore_one_window "$continue_busy" "$sess_id" "$wname" "$layout" "$saved_panes" "${panes[@]}"; then
       built=$((built + 1))
+      [ "$rows_left" -ge "$background" ] || bg_built=$((bg_built + 1))
     else
       failed=$((failed + 1))
       echo "  (incomplete: $(printable "$sess"):$widx '$(printable "$wname")')" >&2
@@ -3175,6 +3714,11 @@ cmd_restore() {
   done <<<"$placeholders"
 
   local summary="restored $built window(s)"
+  if [ "$bg_built" -eq 1 ]; then
+    summary="$summary (1 for a background session)"
+  elif [ "$bg_built" -gt 1 ]; then
+    summary="$summary ($bg_built for background sessions)"
+  fi
   [ "$skipped" -eq 0 ] || summary="$summary ($skipped session(s) already running)"
   [ -z "$left_note" ] || summary="$summary ($left_note)"
   [ "$failed" -eq 0 ] || summary="$summary, $failed failed"
@@ -3269,6 +3813,11 @@ def plural(n, word):
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
+class Snapshot(list):
+    """A snapshot's sessions, with its background sessions beside them."""
+    background = []
+
+
 def load(path):
     """The snapshot's sessions, or None for a format newer than this copy reads.
     The shell refuses a newer snapshot before this runs, so only a generation
@@ -3278,22 +3827,30 @@ def load(path):
     v = d.get("version", 1)
     if not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > SUPPORTED:
         return None
-    return d.get("sessions", [])
+    snap = Snapshot(d.get("sessions", []))
+    bg = d.get("background")
+    snap.background = [b for b in bg if isinstance(b, dict)] if isinstance(bg, list) else []
+    return snap
 
 
 def all_cwds(sessions):
     return [p.get("cwd", "") for s in sessions
-            for w in s.get("windows", []) for p in w.get("panes", [])]
+            for w in s.get("windows", []) for p in w.get("panes", [])] + [
+        b.get("cwd", "") for b in getattr(sessions, "background", [])]
 
 
 def headline(sessions, label):
     wins = sum(len(s.get("windows", [])) for s in sessions)
+    panes = sum(len(w.get("panes", [])) for s in sessions for w in s.get("windows", []))
+    bg = getattr(sessions, "background", [])
+    more = f", {plural(len(bg), 'background session')}" if bg else ""
     return (f"{label}  ·  {plural(len(sessions), 'session')}, "
-            f"{plural(wins, 'window')}, {plural(len(all_cwds(sessions)), 'pane')}")
+            f"{plural(wins, 'window')}, {plural(panes, 'pane')}{more}")
 
 
 def tree(sessions, common):
-    """Print one snapshot as a session > window > pane tree."""
+    """Print one snapshot as a session > window > pane tree, then its
+    background sessions."""
     for s in sessions:
         print(shown(s["name"]))
         windows = s.get("windows", [])
@@ -3338,6 +3895,22 @@ def tree(sessions, common):
                     # tree connectors are 3 wide each, then the 8-wide id field
                     # and its 2-space gutter.
                     print(f"{pad}{'   ' if plast else '│  '}{'':10}{tilde(cwd)}")
+    # The Claude background sessions that no pane attached to, which restore
+    # opens in windows of the tmux session "background".
+    bg = getattr(sessions, "background", [])
+    if bg:
+        print("background sessions with no pane, which restore opens in the tmux session 'background'")
+    for bi, b in enumerate(bg):
+        blast = bi == len(bg) - 1
+        sid = shown(str(b.get("session_id") or "")[:8]) or "—fresh—"
+        tag = "  (background)"
+        if b.get("config_dir"):
+            tag += f"  (config {tilde(str(b['config_dir']))})"
+        print(f"{'└─' if blast else '├─'} {sid:8}  {shown(str(b.get('name') or ''))}{tag}")
+        cwd = b.get("cwd", "")
+        if cwd and cwd != common:
+            # 13 spaces line the cwd up under the name, as for a pane.
+            print(f"{'   ' if blast else '│  '}{'':10}{tilde(str(cwd))}")
 
 
 saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(primary)))
@@ -3404,65 +3977,100 @@ PY
 # tab-separated line each:
 #   hook <file>                 a settings file whose SessionStart hooks run
 #                               tmux-agent-panes
+#   managed-hook <file>         the same, for a managed settings file
+#   conditional <file>          a settings file with a SessionStart hook that
+#                               runs tmux-agent-panes and has an `if` field,
+#                               which stops it running
 #   narrow <file> <matchers> <left out>  a file whose save hooks' matchers
-#                               leave out clear or compact, or both, which
+#                               leave out clear, compact, resume or fork, which
 #                               <left out> names, when every other file's do too
 #   disable <file> <true|false> a settings file that sets disableAllHooks
+#   managed-disable <file> <true|false>  the same, for a managed settings file
+#   managed-only <file> <true|false>  a managed settings file that sets
+#                               allowManagedHooksOnly
 #   enabled <file> <true|false> a settings file that turns the plugin on or off
+#   managed-enabled <file> <true|false>  the same, for a managed settings file
 #   installed <id> <version> <scope> <here>  the plugin, from Claude Code's
 #                               install record. <here> is yes for an install for
 #                               the user, or for the project in one of the
 #                               directories in $1, and no otherwise.
 #   unreadable <file>           a settings file that isn't valid JSON
 # $1 is Claude Code's install record, $2 the project directories, one per
-# line, and the rest are the settings files. Only the SessionStart entries
+# line, and the rest are the settings files, in the order Claude Code applies
+# them. After an argument --managed come the managed settings files, which
+# take precedence over all of them. Only the SessionStart entries
 # under the `hooks` key are searched for a hook. A hook on another event, such
 # as Stop, doesn't save when a session starts, and the plugin's
 # `enabledPlugins` and `extraKnownMarketplaces` entries name this tool too.
 # A file that several of the names reach reports its hooks and a parse error
-# once, at its first position: run from $HOME, or from a checkout whose root is
-# $HOME, the project's .claude/settings.json is the user's. Its plugin setting
-# is still applied at every position, because a later one takes precedence.
+# once, at its first position: run from $HOME, the project's
+# .claude/settings.json is the user's. Its plugin setting is still applied at
+# every position, because a later one takes precedence.
 claude_hook_sources() {
   "$PY_BIN" -I - "$@" <<'PY'
 import json, os, re, sys
 
-def strings(v):
-    if isinstance(v, str):
-        yield v
-    elif isinstance(v, dict):
-        for x in v.values():
-            yield from strings(x)
-    elif isinstance(v, list):
-        for x in v:
-            yield from strings(x)
+# What a SessionStart group runs: the command of each of its command hooks,
+# and the args of one in exec form, which Claude Code's hooks page describes.
+# A matcher, a status message or a prompt that names this tool runs nothing.
+# The page also says `if` is evaluated only on tool events, and that on any
+# other event a hook with `if` set doesn't run. So a hook with `if` counts
+# only when conditional is true, which asks for those hooks alone.
+def commands(group, conditional=False):
+    hooks = group.get("hooks")
+    for h in hooks if isinstance(hooks, list) else []:
+        if not isinstance(h, dict) or h.get("type") != "command":
+            continue
+        if (h.get("if") is not None) != conditional:
+            continue
+        if isinstance(h.get("command"), str):
+            yield h["command"]
+        if isinstance(h.get("args"), list):
+            yield from (a for a in h["args"] if isinstance(a, str))
 
 def ours(key):
     return isinstance(key, str) and key.split("@", 1)[0] == "tmux-agent-panes"
 
-# The session starts a SessionStart matcher leaves out, of the two after which
-# a session runs on in the same pane: clear and compact. Claude Code's hooks
-# page gives the rules. No matcher, "" and "*" match every start. A matcher of
-# only letters, digits, _, -, spaces, commas and | is a list of exact names.
-# Any other matcher is a regular expression, matched anywhere in the name. One
-# that Python can't compile is taken as matching, because doctor can't tell.
+# The session starts that happen inside a running session, in the same pane,
+# that doctor checks a save hook's matcher for. Claude Code's hooks page names
+# the source of each: /clear fires clear, compaction fires compact, /resume
+# inside a session fires resume, as --resume does at launch, and /branch fires
+# fork, as --fork-session does at launch. Its commands page says /branch
+# switches the session into the new branch.
+IN_PANE = ("clear", "compact", "resume", "fork")
+
+# The starts of IN_PANE that a SessionStart matcher leaves out. Claude Code's
+# hooks page gives the rules. No matcher, "" and "*" match every start. A
+# matcher of only letters, digits, _, -, spaces, commas and | is a list of
+# exact names. Any other matcher is a regular expression, matched anywhere in
+# the name. One that Python can't compile is taken as matching, because
+# doctor can't tell.
 def left_out(m):
     if m is None or m in ("", "*") or not isinstance(m, str):
         return []
     if re.fullmatch(r"[A-Za-z0-9_\- ,|]*", m):
         names = {n.strip() for n in re.split(r"[|,]", m)}
-        return [n for n in ("clear", "compact") if n not in names]
+        return [n for n in IN_PANE if n not in names]
     try:
         r = re.compile(m)
     except re.error:
         return []
-    return [n for n in ("clear", "compact") if not r.search(n)]
+    return [n for n in IN_PANE if not r.search(n)]
 
-installed, projects, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+def listed(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+installed, projects, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+files = args[:args.index("--managed")] if "--managed" in args else args
+managed = args[len(files) + 1:]
 here = {os.path.realpath(p) for p in projects.splitlines() if p}
 seen = set()
-saving = []  # each settings file with a save hook, and its save hooks
-for f in files:
+saving = []  # each settings file with a save hook, its save hooks, and whether it is managed
+disable_all = None  # disableAllHooks after precedence, and whether a managed file set it
+managed_only = False
+managed_enabled = []  # each managed file's enabledPlugins entry for this tool, reported below
+for f, is_managed in [(f, False) for f in files] + [(f, True) for f in managed]:
+    tag = "managed-" if is_managed else ""
     first = os.path.realpath(f) not in seen
     seen.add(os.path.realpath(f))
     if not os.path.isfile(f):
@@ -3478,28 +4086,51 @@ for f in files:
     hooks = d.get("hooks")
     groups = hooks.get("SessionStart") if isinstance(hooks, dict) else None
     ours_groups = [g for g in groups if isinstance(g, dict)
-                   and any("tmux-agent-panes" in s for s in strings(g.get("hooks")))] if isinstance(groups, list) else []
+                   and any("tmux-agent-panes" in s for s in commands(g))] if isinstance(groups, list) else []
     if first and ours_groups:
-        print(f"hook\t{f}")
-        saving.append((f, ours_groups))
+        print(f"{tag}hook\t{f}")
+        saving.append((f, ours_groups, is_managed))
+    if first and isinstance(groups, list) and any(
+            isinstance(g, dict) and any("tmux-agent-panes" in s for s in commands(g, True))
+            for g in groups):
+        print(f"conditional\t{f}")
     # Claude Code applies the value left after settings precedence, so a
     # later file's value is reported too, as for the plugin's setting below.
     if isinstance(d.get("disableAllHooks"), bool):
-        print(f"disable\t{f}\t{str(d['disableAllHooks']).lower()}")
+        print(f"{tag}disable\t{f}\t{str(d['disableAllHooks']).lower()}")
+        disable_all = (d["disableAllHooks"], is_managed)
+    # Claude Code's settings reference gives allowManagedHooksOnly a managed
+    # scope. Its managed settings page merges the managed files in order, and
+    # a later file's single value replaces an earlier one's, so the last file
+    # that sets it decides.
+    if is_managed and isinstance(d.get("allowManagedHooksOnly"), bool):
+        print(f"managed-only\t{f}\t{str(d['allowManagedHooksOnly']).lower()}")
+        managed_only = d["allowManagedHooksOnly"]
     plugins = d.get("enabledPlugins")
     if isinstance(plugins, dict):
         for k, v in plugins.items():
             if ours(k) and isinstance(v, bool):
-                print(f"enabled\t{f}\t{str(v).lower()}")
+                if is_managed:
+                    managed_enabled.append((f, k, v))
+                else:
+                    print(f"enabled\t{f}\t{str(v).lower()}")
+# Which save hooks run. Claude Code's settings reference says disableAllHooks
+# in managed settings turns off every hook, managed ones included, and in any
+# other file turns off every hook but the managed ones. allowManagedHooksOnly
+# also leaves only the managed ones.
+if disable_all and disable_all[0] and disable_all[1]:
+    saving = []
+elif (disable_all and disable_all[0]) or managed_only:
+    saving = [s for s in saving if s[2]]
 # A start is left out only when every save hook in every settings file leaves
-# it out, so one hook on startup and another on clear and compact cover every
-# start between them, in one file or in two.
-every = [g for _, saves in saving for g in saves]
-missed = [n for n in ("clear", "compact")
+# it out, so one hook on startup and another on clear, compact, resume and
+# fork cover those starts between them, in one file or in two.
+every = [g for _, saves, _ in saving for g in saves]
+missed = [n for n in IN_PANE
           if every and all(n in left_out(g.get("matcher")) for g in every)]
-for f, saves in saving if missed else []:
+for f, saves, _ in saving if missed else []:
     matchers = "', '".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(g.get("matcher"))) for g in saves)
-    print(f"narrow\t{f}\t{matchers}\t{' and '.join(missed)}")
+    print(f"narrow\t{f}\t{matchers}\t{listed(missed)}")
 try:
     records = json.load(open(installed)).get("plugins") or {}
 except Exception:
@@ -3517,10 +4148,51 @@ for k, entries in records.items():
             applies = e.get("scope") == "user" or (
                 isinstance(path, str) and os.path.realpath(path) in here)
             found.append((applies, k, e))
+installed_id = None
 if found:
-    applies, k, e = sorted(found, key=lambda x: not x[0])[0]
-    print(f"installed\t{k}\t{e.get('version') or ''}\t{e.get('scope') or ''}\t{'yes' if applies else 'no'}")
+    applies, installed_id, e = sorted(found, key=lambda x: not x[0])[0]
+    print(f"installed\t{installed_id}\t{e.get('version') or ''}\t{e.get('scope') or ''}\t{'yes' if applies else 'no'}")
+# Claude Code's settings reference says managed settings force a plugin on by
+# its full plugin@marketplace id, and a plugin with the same name from another
+# marketplace stays blocked. So with the plugin installed, a managed entry
+# counts only for the installed id. With none installed, each one is reported,
+# so doctor can say the plugin is enabled but not installed. They come after
+# every other file's, which they override.
+for mf, mk, mv in managed_enabled:
+    if installed_id is None or mk == installed_id:
+        print(f"managed-enabled\t{mf}\t{str(mv).lower()}")
 PY
+}
+
+# The system directory of Claude Code's managed settings files, which
+# claude_managed_files describes.
+claude_managed_dir() {
+  if [ -n "${TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR:-}" ]; then
+    printf '%s\n' "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR"
+  elif [ "$UNAME" = "Darwin" ]; then
+    printf '%s\n' "/Library/Application Support/ClaudeCode"
+  else
+    printf '%s\n' "/etc/claude-code"
+  fi
+}
+
+# The managed settings files Claude Code reads on this machine, one on each
+# line, in the order it merges them. Claude Code's managed settings page puts
+# them in a system directory, /Library/Application Support/ClaudeCode on
+# macOS and /etc/claude-code on Linux: managed-settings.json first, then each
+# *.json file in managed-settings.d, in alphabetical order, leaving out hidden
+# files. TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR takes the directory's place, for
+# the tests. Managed settings that MDM or the claude.ai admin console deliver
+# aren't files here, and aren't read. When either one delivers a policy, the
+# managed settings page says Claude Code by default uses that source and
+# ignores these files. doctor can't tell, so it reads them anyway.
+claude_managed_files() {
+  local dir f
+  dir="$(claude_managed_dir)"
+  [ ! -f "$dir/managed-settings.json" ] || printf '%s\n' "$dir/managed-settings.json"
+  for f in "$dir/managed-settings.d"/*.json; do
+    [ ! -f "$f" ] || printf '%s\n' "$f"
+  done
 }
 
 # True when the plugin's hook runs for a session. $1 is the plugin's install
@@ -3536,57 +4208,1015 @@ plugin_counts() {
 # one word on each line: "hook", "plugin", and "unreadable" when the
 # directory's own settings file, the first one given, isn't valid JSON. The
 # arguments are claude_hook_sources's. A later settings file overrides an
-# earlier one, as in cmd_doctor.
+# earlier one, and a managed one overrides them all, as in cmd_doctor, which
+# gives the rules.
 claude_save_triggers() {
-  local line hook=0 installed="" here=no enabled="" off="" tab=$'\t'
+  local line hook=0 mhook=0 installed="" here=no enabled="" forced="" off="" offm=0 monly=0 tab=$'\t'
   while IFS= read -r line; do
     case "$line" in
       "hook$tab"*) hook=1 ;;
-      "disable$tab"*"${tab}true") off=true ;;
+      "managed-hook$tab"*) mhook=1 ;;
+      "disable$tab"*"${tab}true") off=true; offm=0 ;;
       "disable$tab"*"${tab}false") off=false ;;
-      "enabled$tab"*"${tab}true") enabled=true ;;
-      "enabled$tab"*"${tab}false") enabled=false ;;
+      "managed-disable$tab"*"${tab}true") off=true; offm=1 ;;
+      "managed-disable$tab"*"${tab}false") off=false ;;
+      "managed-only$tab"*"${tab}true") monly=1 ;;
+      "managed-only$tab"*"${tab}false") monly=0 ;;
+      "enabled$tab"*"${tab}true") enabled=true; forced="" ;;
+      "enabled$tab"*"${tab}false") enabled=false; forced="" ;;
+      "managed-enabled$tab"*"${tab}true") enabled=true; forced=true ;;
+      "managed-enabled$tab"*"${tab}false") enabled=false; forced="" ;;
       "installed$tab"*"${tab}yes") installed=1; here=yes ;;
       "installed$tab"*) installed=1; here=no ;;
       "unreadable$tab$3") echo unreadable ;;
     esac
   done < <(claude_hook_sources "$@")
-  # disableAllHooks turns off the hooks in settings files and the plugin's.
-  [ "$off" != true ] || return 0
-  [ "$hook" -eq 0 ] || echo hook
-  ! plugin_counts "$installed" "$here" "$enabled" || echo plugin
+  # disableAllHooks in managed settings turns off every hook. Elsewhere, and
+  # allowManagedHooksOnly, it leaves the managed hooks and a plugin that
+  # managed settings enable.
+  local others_off=0
+  if [ "$off" = true ]; then
+    [ "$offm" -eq 0 ] || return 0
+    others_off=1
+  fi
+  [ "$monly" -eq 0 ] || others_off=1
+  if [ "$mhook" -eq 1 ] || { [ "$hook" -eq 1 ] && [ "$others_off" -eq 0 ]; }; then echo hook; fi
+  if plugin_counts "$installed" "$here" "$enabled" && { [ "$others_off" -eq 0 ] || [ "$forced" = true ]; }; then
+    echo plugin
+  fi
+  return 0
+}
+
+# The directory of Grok's system-wide managed files, which its configuration
+# reference puts in /etc/grok. TMUX_AGENT_PANES_GROK_SYSTEM_DIR takes its
+# place, for the tests.
+grok_system_dir() { printf '%s\n' "${TMUX_AGENT_PANES_GROK_SYSTEM_DIR:-/etc/grok}"; }
+
+# The file that turns on Grok's allow_managed_hooks_only, or nothing, given
+# Grok's home directory as $1. With it on, Grok runs only the hooks in the
+# files an organization enforces, and skips every other hook: its hooks
+# directory, every TOML file in its home directory, a project's hooks and
+# Claude Code's and Cursor's files. The files it enforces are the two in
+# /etc/grok, and the requirements.toml in its home directory while that file
+# matches the signature that Grok's deployment sent.
+#
+# Grok's hooks guide says requirements.toml or managed_config.toml, in its
+# home directory or /etc/grok, or Claude Code's managed-settings.json, can
+# turn it on, as allow_managed_hooks_only or allowManagedHooksOnly. A value
+# that isn't a Boolean turns it on too, and no file can turn it off again. In
+# TOML it is a key at the top, before the first table.
+#
+# Grok's deployment writes the requirements.toml in Grok's home directory and
+# signs it. Grok's source reads the setting from that file without checking
+# the signature: requirements_layers in validation.rs loads the file, and
+# apply_policy_source in managed_policy/mod.rs turns the setting on from it as
+# from any other file. So it is read here whether or not the signature
+# verifies.
+#
+# Grok reads the files in this order: /etc/grok's requirements.toml, then its
+# managed_config.toml, then the requirements.toml in Grok's home directory,
+# then the managed_config.toml there, then Claude Code's file. The first that
+# turns the setting on is the file Grok names, except that Claude Code's file,
+# which an administrator owns, takes the name from a file in Grok's home
+# directory. pin_disabled in managed_policy/mod.rs does this. The files are
+# read here in the order that names the same file.
+#
+# macOS device management can turn the setting on too, and isn't a file here.
+grok_managed_only_file() {
+  local dir
+  dir="$(grok_system_dir)"
+  "$PY_BIN" -I - "$dir/requirements.toml" "$dir/managed_config.toml" \
+    "$(claude_managed_dir)/managed-settings.json" "$1/requirements.toml" "$1/managed_config.toml" <<'PY'
+import json, re, sys
+KEYS = ("allow_managed_hooks_only", "allowManagedHooksOnly")
+
+def toml_sets(path):
+    try:
+        lines = open(path, errors="replace").read().split("\n")
+    except OSError:
+        return False
+    for line in lines:
+        line = line.strip()
+        if line.startswith("["):
+            return False
+        m = re.fullmatch(r"""["']?([A-Za-z_]+)["']?\s*=\s*(.*)""", line)
+        if not m or m.group(1) not in KEYS:
+            continue
+        value = re.fullmatch(r"(true|false)\s*(#.*)?", m.group(2))
+        if not value or value.group(1) == "true":
+            return True
+    return False
+
+def json_sets(path):
+    try:
+        d = json.load(open(path))
+    except Exception:
+        return False
+    return isinstance(d, dict) and any(k in d and d[k] is not False for k in KEYS)
+
+for path in sys.argv[1:]:
+    if (json_sets if path.endswith(".json") else toml_sets)(path):
+        print(path)
+        break
+PY
+}
+
+# True when Grok's compatibility with $1, claude or cursor, is off for hooks,
+# so Grok doesn't run the hooks in that CLI's files, given Grok's home
+# directory as $2. `hooks = false` under [compat.claude] or [compat.cursor]
+# turns it off, and so does GROK_CLAUDE_HOOKS_ENABLED or
+# GROK_CURSOR_HOOKS_ENABLED. With none of them set, it is on.
+#
+# Grok's configuration reference merges its files in this order, a later file
+# winning: managed_config.toml in /etc/grok, then the one in its home
+# directory, then config.toml, then the requirements.toml in its home
+# directory, then the one in /etc/grok. The variable wins over every file.
+# Grok's source, compat.rs and config_layers.rs in xai-org/grok-build,
+# resolves the switch the same way. It reads the variable as it reads its
+# other switches: 1, true, yes, on or enabled turns it on, 0, false, no, off
+# or disabled turns it off, and any other value leaves the files to decide.
+#
+# Grok's deployment writes the requirements.toml in Grok's home directory and
+# signs it. Grok's source merges that file into its configuration without
+# checking the signature, so its switches are read here whether or not the
+# signature verifies.
+#
+# The variable is read from doctor's own environment, which is the one Grok
+# gets only when you start both from the same shell. Other sources that can
+# set the switch aren't read. macOS device management is not a file here. A
+# file's [[version_overrides]] and [[campaigns]] tables,
+# GROK_CAMPAIGNS_OVERRIDE and Grok's deployment can each patch the merged
+# configuration. And a value that Grok's deployment sends decides when no
+# file and no variable sets the switch.
+grok_compat_off() {
+  local sys_dir
+  sys_dir="$(grok_system_dir)"
+  "$PY_BIN" -I - "$1" "$sys_dir/requirements.toml" "$2/requirements.toml" "$2/config.toml" \
+    "$2/managed_config.toml" "$sys_dir/managed_config.toml" <<'PY'
+import os, re, sys
+which, *paths = sys.argv[1:]
+value = os.environ.get(f"GROK_{which.upper()}_HOOKS_ENABLED", "").strip().lower()
+if value in ("0", "false", "no", "off", "disabled"):
+    sys.exit(0)
+if value in ("1", "true", "yes", "on", "enabled"):
+    sys.exit(1)
+# The files come in the order they win, so the first that sets the switch
+# decides.
+for path in paths:
+    try:
+        lines = open(path, errors="replace").read().split("\n")
+    except OSError:
+        continue
+    table = ""
+    for line in lines:
+        line = line.strip()
+        # A [[...]] header starts an array of tables, and its keys are its own.
+        header = re.fullmatch(r"\[\[?([^\[\]]*)\]\]?(\s*#.*)?", line)
+        if header:
+            table = re.sub(r"[\s\"']", "", header.group(1))
+            continue
+        m = re.fullmatch(r"([A-Za-z0-9_.\"' -]+?)\s*=\s*(true|false)(\s*#.*)?", line)
+        if m:
+            key = re.sub(r"[\s\"']", "", m.group(1))
+            if (table + "." + key if table else key) == f"compat.{which}.hooks":
+                sys.exit(0 if m.group(2) == "false" else 1)
+sys.exit(1)
+PY
+}
+
+# The save hooks Grok would run for a session started in this directory, read
+# as Grok's own code at xai-org/grok-build 2bdd1d6a63 reads them, one on each
+# line: a category, a tab, the file, a tab, and a plugin's name or nothing.
+# $1 is Grok's home directory, $2 its system directory, $3 the root of this
+# directory's git checkout or nothing, and $4 and $5 are 1 when Grok reads
+# Claude Code's and Cursor's hook files, as grok_compat_off says.
+#
+# The categories:
+#   enforced  a file in /etc/grok, whose hooks Grok always runs
+#   own       Grok's own files: its config files, its hooks directory, and
+#             each file or directory its hooks-paths file names, which Grok's
+#             /hooks command adds
+#   plugin    an installed plugin's hooks
+#   project   a project's .grok/hooks
+#   cursor    Cursor's hooks file, the user's or a project's
+#   claude    Claude Code's settings.json or settings.local.json, the user's
+#             or a project's
+#   disabled  a save hook that Grok would run but that ~/.grok/disabled-hooks
+#             turns off
+#   signed    the requirements.toml in Grok's home directory holds a save
+#             hook, whether or not it runs
+#
+# What it follows, from discovery.rs, config.rs and trust.rs in Grok's hooks
+# crate, and loader.rs and global_hook_sources.rs in its config crate:
+#   - The files, in Grok's order: the config files, highest authority first,
+#     then the hooks directory, the hooks-paths entries, Claude Code's and
+#     Cursor's files in the home directory, and the project's files. Grok
+#     reads a project's files only at the root of its git checkout, and none
+#     outside one. It reads them only once the project is trusted, which
+#     doctor doesn't check.
+#   - Claude Code's files only while Grok hasn't imported Claude Code's
+#     settings, which sets imported under [claude_compat] in config.toml.
+#     Grok reads only their hooks, so disableAllHooks and a hook's if field
+#     don't change what it runs.
+#   - Grok's parser. A group needs a list of handlers under hooks, and a
+#     handler a string type. In a JSON file, one malformed event that Grok
+#     knows drops the whole file. In a config file it drops only that event.
+#     Cursor's own flat entries have no inner list, so Grok loads nothing from
+#     such a file, though its hooks guide says Cursor's file loads unchanged.
+#   - One copy of a hook found in several files: the first, unless a later
+#     copy comes from a tier that ranks higher.
+#   - The disabled-hooks file, which names a hook by its source, its file's
+#     name, the event, and the positions of its group and of the hook. Grok
+#     numbers the groups under every spelling of SessionStart together, in
+#     the order of a hash map, so when one file uses two spellings, every
+#     order gives a name that turns the hook off. A hook in /etc/grok, or in
+#     a requirements.toml that matches its signature, can't be turned off.
+#   - The plugins Grok finds for the user, from discovery.rs, registry.rs and
+#     hooks_adapter.rs in its agent crate, and plugins.rs in its workspace
+#     crate: their directories, Grok's install registry and Claude Code's
+#     install record. A plugin's hooks run while a list enables it. Grok
+#     adds its plugin hooks after the others, without keeping one copy.
+#     The plugins of a project, of a marketplace's catalog, of
+#     [plugins].paths and of --plugin-dir aren't read, so a save hook there
+#     isn't counted, and a plugin there that has the name of one read here
+#     isn't seen to replace it.
+grok_save_triggers() {
+  "$PY_BIN" -I - "$@" <<'PY'
+import hashlib, itertools, json, os, re, sys
+
+grok_home, system_dir, top, claude_on, cursor_on = sys.argv[1:6]
+home = os.environ.get("HOME", "")
+cwd = os.getcwd()
+TOOL = "tmux-agent-panes"
+
+
+class Bad(Exception):
+    pass
+
+
+class Other:
+    """A TOML value that is neither a string, an integer, a Boolean, an
+    array nor a table, such as a float or a date."""
+
+
+# A reader for the TOML that Grok's files hold. Python reads TOML only from
+# 3.11 on. It reads tables, arrays of tables, dotted and quoted keys, the four
+# kinds of string, arrays and inline tables over several lines, and Booleans
+# and integers. Any other value is read as an Other. It raises Bad where the
+# file isn't TOML, and Grok then skips the file, as Grok does.
+class Toml:
+    BARE = re.compile(r"[A-Za-z0-9_-]+")
+    SCALAR = re.compile(r"[0-9A-Za-z_:.+-]+(?: [0-9][0-9:.+Z-]*)?")
+    ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\", "e": "\x1b"}
+
+    def __init__(self, text):
+        self.s, self.i = text, 0
+
+    def peek(self):
+        return self.s[self.i:self.i + 1]
+
+    def ws(self):
+        while self.peek() in (" ", "\t"):
+            self.i += 1
+
+    def ws_comment(self):
+        self.ws()
+        if self.peek() == "#":
+            j = self.s.find("\n", self.i)
+            self.i = len(self.s) if j < 0 else j
+
+    def ws_lines(self):
+        while True:
+            self.ws_comment()
+            if self.peek() not in ("\n", "\r"):
+                return
+            self.i += 1
+
+    def key(self):
+        parts = []
+        while True:
+            self.ws()
+            c = self.peek()
+            if c == '"':
+                parts.append(self.basic())
+            elif c == "'":
+                parts.append(self.literal())
+            else:
+                m = self.BARE.match(self.s, self.i)
+                if not m:
+                    raise Bad
+                parts.append(m.group())
+                self.i = m.end()
+            self.ws()
+            if self.peek() != ".":
+                return parts
+            self.i += 1
+
+    def escape(self):
+        e = self.s[self.i + 1:self.i + 2]
+        if e in self.ESCAPES:
+            self.i += 2
+            return self.ESCAPES[e]
+        n = {"u": 4, "U": 8, "x": 2}.get(e)
+        digits = self.s[self.i + 2:self.i + 2 + (n or 0)]
+        if not n or not re.fullmatch(r"[0-9A-Fa-f]{%d}" % n, digits):
+            raise Bad
+        self.i += 2 + n
+        try:
+            return chr(int(digits, 16))
+        except (ValueError, OverflowError):
+            raise Bad
+
+    def closing(self, quote):
+        """Past a closing triple quote, with up to two more quotes that
+        belong to the string."""
+        j, extra = self.i + 3, 0
+        while extra < 2 and self.s.startswith(quote, j):
+            j, extra = j + 1, extra + 1
+        self.i = j
+        return quote * extra
+
+    def basic(self):
+        out = []
+        if self.s.startswith('"""', self.i):
+            self.i += 3
+            self.i += 2 if self.s.startswith("\r\n", self.i) else self.s.startswith("\n", self.i)
+            while True:
+                if self.i >= len(self.s):
+                    raise Bad
+                if self.s.startswith('"""', self.i):
+                    out.append(self.closing('"'))
+                    return "".join(out)
+                c = self.s[self.i]
+                if c == "\\" and self.s[self.i + 1:self.i + 2] in (" ", "\t", "\r", "\n"):
+                    self.i += 1
+                    while self.peek() in (" ", "\t", "\r", "\n"):
+                        self.i += 1
+                elif c == "\\":
+                    out.append(self.escape())
+                else:
+                    out.append(c)
+                    self.i += 1
+        self.i += 1
+        while True:
+            c = self.peek()
+            if c in ("", "\n"):
+                raise Bad
+            if c == '"':
+                self.i += 1
+                return "".join(out)
+            if c == "\\":
+                out.append(self.escape())
+            else:
+                out.append(c)
+                self.i += 1
+
+    def literal(self):
+        if self.s.startswith("'''", self.i):
+            self.i += 3
+            self.i += 2 if self.s.startswith("\r\n", self.i) else self.s.startswith("\n", self.i)
+            j = self.s.find("'''", self.i)
+            if j < 0:
+                raise Bad
+            body, self.i = self.s[self.i:j], j
+            return body + self.closing("'")
+        self.i += 1
+        j = self.s.find("'", self.i)
+        if j < 0 or "\n" in self.s[self.i:j]:
+            raise Bad
+        body, self.i = self.s[self.i:j], j + 1
+        return body
+
+    def value(self):
+        c = self.peek()
+        if c == '"':
+            return self.basic()
+        if c == "'":
+            return self.literal()
+        if c == "[":
+            self.i += 1
+            out = []
+            while True:
+                self.ws_lines()
+                if self.peek() == "]":
+                    self.i += 1
+                    return out
+                out.append(self.value())
+                self.ws_lines()
+                if self.peek() == ",":
+                    self.i += 1
+                elif self.peek() == "]":
+                    self.i += 1
+                    return out
+                else:
+                    raise Bad
+        if c == "{":
+            self.i += 1
+            out = {}
+            while True:
+                self.ws_lines()
+                if self.peek() == "}":
+                    self.i += 1
+                    return out
+                k = self.key()
+                if self.peek() != "=":
+                    raise Bad
+                self.i += 1
+                self.ws()
+                self.assign(out, k, self.value())
+                self.ws_lines()
+                if self.peek() == ",":
+                    self.i += 1
+                elif self.peek() == "}":
+                    self.i += 1
+                    return out
+                else:
+                    raise Bad
+        m = self.SCALAR.match(self.s, self.i)
+        if not m:
+            raise Bad
+        self.i = m.end()
+        word = m.group().rstrip()
+        if word in ("true", "false"):
+            return word == "true"
+        if re.fullmatch(r"[+-]?(0|[1-9](_?[0-9])*)", word):
+            return int(word.replace("_", ""))
+        return Other()
+
+    def walk(self, table, keys):
+        for k in keys:
+            v = table.setdefault(k, {})
+            if isinstance(v, list):
+                if not v or not isinstance(v[-1], dict):
+                    raise Bad
+                v = v[-1]
+            if not isinstance(v, dict):
+                raise Bad
+            table = v
+        return table
+
+    def assign(self, table, keys, value):
+        table = self.walk(table, keys[:-1])
+        if keys[-1] in table:
+            raise Bad
+        table[keys[-1]] = value
+
+    def parse(self):
+        root = current = {}
+        while True:
+            self.ws_lines()
+            if self.i >= len(self.s):
+                return root
+            if self.s.startswith("[[", self.i):
+                self.i += 2
+                k = self.key()
+                if not self.s.startswith("]]", self.i):
+                    raise Bad
+                self.i += 2
+                parent = self.walk(root, k[:-1])
+                tables = parent.setdefault(k[-1], [])
+                if not isinstance(tables, list):
+                    raise Bad
+                current = {}
+                tables.append(current)
+            elif self.peek() == "[":
+                self.i += 1
+                k = self.key()
+                if self.peek() != "]":
+                    raise Bad
+                self.i += 1
+                current = self.walk(root, k)
+            else:
+                k = self.key()
+                if self.peek() != "=":
+                    raise Bad
+                self.i += 1
+                self.ws()
+                self.assign(current, k, self.value())
+            self.ws_comment()
+            if self.peek() not in ("", "\n", "\r"):
+                raise Bad
+
+
+def read_toml(path):
+    """The table in TOML file path, or None when it is missing or isn't
+    TOML."""
+    try:
+        return Toml(open(path, errors="replace").read()).parse()
+    except (OSError, Bad, RecursionError):
+        return None
+
+
+def read_json(path):
+    try:
+        return json.load(open(path))
+    except Exception:
+        return None
+
+
+# The names Grok accepts for each event, from event.rs. A key that isn't one
+# of them is skipped.
+SESSION_START = ("SessionStart", "session_start", "sessionStart")
+EVENTS = set(SESSION_START) | {
+    "UserPromptSubmit", "user_prompt_submit", "beforeSubmitPrompt",
+    "PreToolUse", "pre_tool_use", "preToolUse", "beforeShellExecution", "beforeMCPExecution", "beforeReadFile",
+    "PostToolUse", "post_tool_use", "postToolUse", "afterShellExecution", "afterMCPExecution",
+    "afterFileEdit", "afterAgentResponse", "afterAgentThought",
+    "PostToolUseFailure", "post_tool_use_failure", "postToolUseFailure",
+    "PermissionDenied", "permission_denied", "permissionDenied", "Stop", "stop",
+    "StopFailure", "stop_failure", "stopFailure", "StopCancelled", "stop_cancelled", "stopCancelled",
+    "Notification", "notification", "SubagentStart", "subagent_start", "subagentStart",
+    "SubagentStop", "subagent_stop", "subagentStop", "SubagentEnd", "subagent_end", "subagentEnd",
+    "PreCompact", "pre_compact", "preCompact", "PostCompact", "post_compact", "postCompact",
+    "SessionEnd", "session_end", "sessionEnd",
+}
+
+
+def groups_of(value):
+    """The matcher groups of one event, checked as Grok's MatcherGroup and
+    RawHandler types are: a group is a table with a list of handlers under
+    hooks, and a handler has a string type. Raises Bad otherwise."""
+    if not isinstance(value, list):
+        raise Bad
+    out = []
+    for group in value:
+        if not isinstance(group, dict):
+            raise Bad
+        matcher = group.get("matcher")
+        handlers = group.get("hooks")
+        if matcher is not None and not isinstance(matcher, str) or not isinstance(handlers, list):
+            raise Bad
+        for h in handlers:
+            if not isinstance(h, dict) or not isinstance(h.get("type"), str):
+                raise Bad
+            if any(h.get(f) is not None and not isinstance(h.get(f), str) for f in ("command", "url")):
+                raise Bad
+            timeout = h.get("timeout")
+            if timeout is not None and not (type(timeout) is int and timeout >= 0):
+                raise Bad
+            env = h.get("env")
+            if env is not None and not (isinstance(env, dict) and all(isinstance(v, str) for v in env.values())):
+                raise Bad
+        out.append((matcher or "", handlers))
+    return out
+
+
+def session_start_groups(hooks, strict):
+    """The SessionStart groups of a hooks table, by the name each is under, or
+    None when Grok loads nothing from it. A JSON file is strict: one
+    malformed event drops the whole file. A TOML file drops only that event."""
+    if not isinstance(hooks, dict):
+        return None
+    found = []
+    for key, value in hooks.items():
+        if key not in EVENTS:
+            continue
+        try:
+            groups = groups_of(value)
+        except Bad:
+            if strict:
+                return None
+            continue
+        if key in SESSION_START:
+            found.append((key, groups))
+    return found
+
+
+def specs_of(found, prefix):
+    """Each SessionStart handler of found as (name candidates, matcher,
+    handler). Grok numbers the groups of all the event's names together, in
+    the order of a hash map, so with two names in one file each order is a
+    candidate."""
+    out = {}
+    for order in itertools.permutations(range(len(found))):
+        g = 0
+        for index in order:
+            key, groups = found[index]
+            for local, (matcher, handlers) in enumerate(groups):
+                for h_index, handler in enumerate(handlers):
+                    spot = (index, local, h_index)
+                    names = out.setdefault(spot, (set(), matcher, handler))[0]
+                    names.add(f"{prefix}:session_start[{g}].hooks[{h_index}]")
+                g += 1
+    return [out[spot] for spot in sorted(out)]
+
+
+def builds(handler):
+    """Whether Grok makes a hook of a handler: a command with its command, or
+    an http hook with its URL. build_one_spec drops any other, and the hook
+    after it keeps its position."""
+    kind = handler.get("type")
+    return (kind == "command" and isinstance(handler.get("command"), str)
+            or kind == "http" and isinstance(handler.get("url"), str))
+
+
+def is_save(handler, source_dir, plugin=None, root=None):
+    """Whether a handler runs this tool's save: a command that names the
+    tool, or the session-start script of this tool's own plugin. Grok runs
+    the command alone, so a Claude Code hook whose args hold the rest of its
+    command line doesn't save under Grok.
+
+    Grok puts a plugin's root in place of ${CLAUDE_PLUGIN_ROOT} and
+    ${GROK_PLUGIN_ROOT} when it loads the hook. run_command_hook in
+    runner/command.rs then runs a command through sh -c only when it holds a
+    space, one of | & ; > < $, or starts with ~. Any other command is run as a
+    path, from the hook file's directory when it is relative, and fails when
+    that path doesn't exist. The plugin's command,
+    bash "${CLAUDE_PLUGIN_ROOT}/scripts/session-start", holds a space, so Grok
+    runs it through sh -c. The plugin in 0.4.0 and earlier ran
+    "${CLAUDE_PLUGIN_ROOT}"/scripts/session-start, which Grok runs as a path
+    that keeps its quotes, so it ran only from a root that holds such a
+    character."""
+    command = handler.get("command")
+    if handler.get("type") != "command" or not isinstance(command, str) or handler.get("args"):
+        return False
+    if not (TOOL in command or (plugin == TOOL and "scripts/session-start" in command)):
+        return False
+    if root is not None:
+        command = command.replace("${CLAUDE_PLUGIN_ROOT}", root).replace("${GROK_PLUGIN_ROOT}", root)
+    if any(c in command for c in " |&;><$") or command.startswith("~"):
+        return True
+    return os.path.exists(command if os.path.isabs(command) else os.path.join(source_dir, command))
+
+
+def stem(path):
+    name = os.path.basename(path)
+    return name[:-len(".json")] if name.endswith(".json") else os.path.splitext(name)[0]
+
+
+def hook_file_names(directory):
+    """The hook files Grok reads from a directory: its *.json files, not
+    hidden, not an editor's backup, sorted."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    keep = [n for n in names if n.endswith(".json") and len(n) > 5 and not n.startswith(".")
+            and not n.endswith(("~", ".swp", ".swo")) and os.path.isfile(os.path.join(directory, n))]
+    return [os.path.join(directory, n) for n in sorted(keep)]
+
+
+# A source is a file, the category doctor reports it under, its name prefix,
+# its rank when Grok keeps one copy of a hook it finds twice, and whether
+# Grok runs its hooks whatever the disabled-hooks file says.
+def file_sources(path, category, scope):
+    if os.path.isdir(path):
+        files = hook_file_names(path)
+    else:
+        files = [path]
+    return [(f, category, f"{scope}/{stem(f)}") for f in files]
+
+
+def configured_paths():
+    """The absolute paths in Grok's hooks-paths file, as
+    resolve_global_hook_sources reads them."""
+    try:
+        lines = open(os.path.join(grok_home, "hooks-paths"), errors="replace").read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        line = line.strip()
+        if line and os.path.isabs(line) and line not in out:
+            out.append(line)
+    return out
+
+
+def claude_imported():
+    config = read_toml(os.path.join(grok_home, "config.toml")) or {}
+    compat = config.get("claude_compat")
+    return isinstance(compat, dict) and compat.get("imported") is True
+
+
+def disabled_names():
+    try:
+        lines = open(os.path.join(grok_home, "disabled-hooks"), errors="replace").read().splitlines()
+    except OSError:
+        return set()
+    return {l.strip() for l in lines if l.strip() and not l.strip().startswith("#")}
+
+
+def merged_config():
+    """Grok's [plugins] settings, from its config files in the order Grok's
+    configuration reference merges them, a later file's value replacing an
+    earlier one's: /etc/grok's managed_config.toml, the one in Grok's home
+    directory, config.toml, the requirements.toml in Grok's home directory,
+    then /etc/grok's. When a file can't be read as TOML here, no plugin
+    counts, because that file's lists could disable one."""
+    merged = {}
+    for path in (os.path.join(system_dir, "managed_config.toml"), os.path.join(grok_home, "managed_config.toml"),
+                 os.path.join(grok_home, "config.toml"), os.path.join(grok_home, "requirements.toml"),
+                 os.path.join(system_dir, "requirements.toml")):
+        if not os.path.isfile(path):
+            continue
+        table = read_toml(path)
+        if table is None:
+            return None
+        plugins = table.get("plugins")
+        if isinstance(plugins, dict):
+            merged.update(plugins)
+    return merged
+
+
+def string_list(table, key):
+    value = table.get(key) if isinstance(table, dict) else None
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def plugin_lists(config):
+    """The names and ids that enable or disable a plugin, as
+    resolve_effective_plugins_config gathers them: Grok's lists, the disabled
+    lists of a project's .grok/config.toml files, and, until Grok imports
+    Claude Code's settings, the enabledPlugins in ~/.claude/settings.json
+    that Grok's lists don't name."""
+    enabled = string_list(config, "enabled")
+    disabled = string_list(config, "disabled")
+    directory = os.path.realpath(cwd)
+    while True:
+        path = os.path.join(directory, ".grok", "config.toml")
+        if os.path.isfile(path) and os.path.realpath(path) != os.path.realpath(os.path.join(grok_home, "config.toml")):
+            disabled += string_list((read_toml(path) or {}).get("plugins"), "disabled")
+        if not top or directory == os.path.realpath(top) or os.path.dirname(directory) == directory:
+            break
+        directory = os.path.dirname(directory)
+    if not claude_imported():
+        settings = read_json(os.path.join(home, ".claude", "settings.json"))
+        plugins = settings.get("enabledPlugins") if isinstance(settings, dict) else None
+        state = {}
+        for key, value in (plugins.items() if isinstance(plugins, dict) else []):
+            name = key.split("@")[0]
+            if name and isinstance(value, bool):
+                state[name] = state.get(name, True) and value
+        for name, on in state.items():
+            if name not in enabled and name not in disabled:
+                (enabled if on else disabled).append(name)
+    return set(enabled), set(disabled)
+
+
+PLUGIN_NAME = re.compile(r"[a-z0-9-]{1,64}")
+
+
+def valid_plugin_name(name):
+    return isinstance(name, str) and bool(PLUGIN_NAME.fullmatch(name)) and not name.startswith("-") and not name.endswith("-")
+
+
+def manifest_of(root):
+    """The plugin's manifest, as load_manifest reads it, a table with only a
+    name for a plugin found by its directories, or None when Grok skips the
+    directory."""
+    for rel in ("plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json"):
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path):
+            continue
+        m = read_json(path)
+        if not isinstance(m, dict) or not valid_plugin_name(m.get("name")):
+            return None
+        text = ("version", "description", "homepage", "repository", "license")
+        if any(m.get(k) is not None and not isinstance(m.get(k), str) for k in text):
+            return None
+        author = m.get("author")
+        if author is not None and not (isinstance(author, dict) and all(
+                author.get(k) is None or isinstance(author.get(k), str) for k in ("name", "email", "url"))):
+            return None
+        if "keywords" in m and not (isinstance(m["keywords"], list) and all(isinstance(k, str) for k in m["keywords"])):
+            return None
+        for k in ("skills", "commands", "agents"):
+            v = m.get(k)
+            if v is not None and not isinstance(v, str) and not (isinstance(v, list) and all(isinstance(p, str) for p in v)):
+                return None
+        return m
+    name = re.sub(r"[^a-z0-9-]", "-", os.path.basename(root.rstrip("/")).lower()).strip("-")
+    parts = (os.path.isdir(os.path.join(root, "skills")) or os.path.isdir(os.path.join(root, "commands"))
+             or os.path.isdir(os.path.join(root, "agents")) or os.path.isfile(os.path.join(root, ".mcp.json"))
+             or os.path.isfile(os.path.join(root, ".lsp.json")) or os.path.isfile(os.path.join(root, "hooks", "hooks.json")))
+    if not name or len(name) > 64 or not parts:
+        return None
+    return {"name": name}
+
+
+def plugin_roots(config):
+    """The directories of the plugins Grok finds for the user, in the order
+    discover_plugins finds them: the subdirectories of its own plugins
+    directory and of ~/.claude/plugins, then the plugins in its install
+    registry, then those in Claude Code's install record that are visible
+    from this directory. Each is (root, name from the install record or
+    None)."""
+    roots = []
+    for parent in (os.path.join(grok_home, "plugins"), os.path.join(home, ".claude", "plugins")):
+        try:
+            names = sorted(os.listdir(parent))
+        except OSError:
+            names = []
+        roots += [(os.path.join(parent, n), None) for n in names if os.path.isdir(os.path.join(parent, n))]
+    install_dir = config.get("install_dir") if isinstance(config, dict) else None
+    if isinstance(install_dir, str):
+        install_dir = os.path.join(home, install_dir[2:]) if install_dir.startswith("~/") else install_dir
+    else:
+        install_dir = os.path.join(grok_home, "installed-plugins")
+    registry = read_json(os.path.join(install_dir, "registry.json"))
+    repos = registry.get("repos") if isinstance(registry, dict) else None
+    for repo in (repos.values() if isinstance(repos, dict) else []):
+        if not isinstance(repo, dict) or not isinstance(repo.get("path"), str) or not isinstance(repo.get("plugins"), dict):
+            continue
+        for plugin in repo["plugins"].values():
+            subdir = plugin.get("subdir") if isinstance(plugin, dict) else None
+            if isinstance(subdir, str):
+                if os.path.isabs(subdir) or ".." in subdir.split("/"):
+                    continue
+                roots.append((os.path.join(repo["path"], subdir), None))
+            else:
+                roots.append((repo["path"], None))
+    record = read_json(os.path.join(home, ".claude", "plugins", "installed_plugins.json"))
+    plugins = record.get("plugins") if isinstance(record, dict) else None
+    entries = plugins.items() if isinstance(plugins, dict) else []
+    for key, installs in entries:
+        if not isinstance(installs, list):
+            continue
+        for install in installs:
+            if not isinstance(install, dict) or not isinstance(install.get("installPath"), str):
+                continue
+            scope, project = install.get("scope"), install.get("projectPath")
+            if scope in ("local", "project") or project:
+                if not isinstance(project, str) or not project:
+                    continue
+                here, there = os.path.realpath(cwd), os.path.realpath(project)
+                if here != there and not here.startswith(there.rstrip("/") + "/"):
+                    continue
+            roots.append((install["installPath"], key.split("@")[0]))
+    return roots
+
+
+def plugin_specs():
+    """The SessionStart hooks of the plugins Grok runs for the user: each
+    plugin it finds whose name or id a list enables and none disables. The
+    first plugin of each name wins, as resolve_name_conflicts keeps it
+    among plugins of one scope."""
+    config = merged_config()
+    if config is None:
+        return []
+    enabled, disabled = plugin_lists(config)
+    seen, names, specs = set(), set(), []
+    for root, record_name in plugin_roots(config):
+        if not os.path.isdir(root):
+            continue
+        canonical = os.path.realpath(root)
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        manifest = manifest_of(root)
+        if manifest is None:
+            continue
+        name = record_name or manifest["name"]
+        if name in names:
+            continue
+        names.add(name)
+        plugin_id = f"user/{hashlib.sha256(canonical.encode()).hexdigest()[:8]}/{name}"
+        if not (enabled & {name, plugin_id}) or disabled & {name, plugin_id}:
+            continue
+        hooks = manifest.get("hooks")
+        if isinstance(hooks, str):
+            path = os.path.join(root, hooks)
+            inside = os.path.realpath(path).startswith(canonical.rstrip("/") + "/")
+            data, where = (read_json(path) if inside and os.path.isfile(path) else None), path
+        elif hooks is not None:
+            data, where = hooks, os.path.join(root, "plugin.json")
+        else:
+            where = os.path.join(root, "hooks", "hooks.json")
+            data = read_json(where)
+        if not isinstance(data, dict) or "hooks" not in data:
+            continue
+        found = session_start_groups(data["hooks"], strict=True)
+        for spot_names, matcher, handler in specs_of(found or [], f"plugin/{name}/{stem(where)}"):
+            specs.append([spot_names, matcher, handler, "plugin", where, 1, False, name, root])
+    return specs
+
+
+def model(signed):
+    """The SessionStart save hooks Grok would run, in its order, as rows of
+    category, path and plugin, given whether the requirements.toml in Grok's
+    home directory matches its signature. Also the save hooks the
+    disabled-hooks file turns off, as rows of category disabled."""
+    specs = []  # each: [names, matcher, handler, category, path, rank, policy, plugin, plugin root]
+    layers = [
+        (os.path.join(system_dir, "requirements.toml"), "enforced", "requirements/system", 6, True),
+        (os.path.join(grok_home, "requirements.toml"), "own",
+         "requirements/signed" if signed else "requirements/user", 5 if signed else 3, signed),
+        (os.path.join(grok_home, "config.toml"), "own", "user", 2, False),
+        (os.path.join(grok_home, "managed_config.toml"), "own", "managed", 4, False),
+        (os.path.join(system_dir, "managed_config.toml"), "enforced", "system_managed", 7, True),
+    ]
+    for path, category, label, rank, policy in layers:
+        if not os.path.isfile(path):
+            continue
+        table = read_toml(path)
+        if table is None or "hooks" not in table:
+            continue
+        found = session_start_groups(table["hooks"], strict=False)
+        for names, matcher, handler in specs_of(found or [], label):
+            specs.append([names, matcher, handler, category, path, rank, policy, None, None])
+    sources = file_sources(os.path.join(grok_home, "hooks"), "own", "global")
+    for path in configured_paths():
+        if path != os.path.join(grok_home, "hooks"):
+            sources += file_sources(path, "own", "global")
+    imported = claude_imported()
+    if claude_on == "1" and not imported:
+        sources += [(os.path.join(home, ".claude", n), "claude", f"global/{stem(n)}")
+                    for n in ("settings.json", "settings.local.json")]
+    if cursor_on == "1":
+        sources.append((os.path.join(home, ".cursor", "hooks.json"), "cursor", "global/hooks"))
+    if top:
+        if claude_on == "1" and not imported:
+            sources += [(os.path.join(top, ".claude", n), "claude", f"project/{stem(n)}")
+                        for n in ("settings.json", "settings.local.json")]
+        sources += file_sources(os.path.join(top, ".grok", "hooks"), "project", "project")
+        if cursor_on == "1":
+            sources.append((os.path.join(top, ".cursor", "hooks.json"), "cursor", "project/hooks"))
+    for path, category, prefix in sources:
+        data = read_json(path)
+        if not isinstance(data, dict) or "hooks" not in data:
+            continue
+        found = session_start_groups(data["hooks"], strict=True)
+        for names, matcher, handler in specs_of(found or [], prefix):
+            specs.append([names, matcher, handler, category, path, 1, False, None, None])
+    # Grok keeps one copy of a hook that has the same command, URL and
+    # matcher as one before it: the first, unless a later copy comes from a
+    # tier that ranks higher. registry_from_specs_deduped does this.
+    kept, where = [], {}
+    for spec in (s for s in specs if builds(s[2])):
+        handler = spec[2]
+        key = (handler.get("command") or "", handler.get("url") or "", spec[1])
+        if key not in where:
+            where[key] = len(kept)
+            kept.append(spec)
+        elif spec[5] > kept[where[key]][5]:
+            kept[where[key]] = spec
+    kept += plugin_specs()
+    disabled = disabled_names()
+    rows = []
+    for names, matcher, handler, category, path, rank, policy, plugin, root in kept:
+        if not builds(handler) or not is_save(handler, os.path.dirname(path), plugin, root):
+            continue
+        if not policy and names & disabled:
+            rows.append(("disabled", path, ""))
+        else:
+            rows.append((category, path, plugin or ""))
+    return rows
+
+
+# Grok's deployment signs the requirements.toml in Grok's home directory,
+# which doctor can't check. Its hooks can be turned off and rank low when the
+# file doesn't match the signature, and neither when it does, so a save hook
+# counts as running only when both readings say so.
+unsigned, signed = model(False), model(True)
+for row in unsigned:
+    if row[0] != "disabled" and row in signed:
+        print("\t".join(row))
+for row in unsigned + signed:
+    if row[0] == "disabled":
+        print("\t".join(row))
+requirements = os.path.join(grok_home, "requirements.toml")
+table = read_toml(requirements) if os.path.isfile(requirements) else None
+if table is not None and "hooks" in table:
+    found = session_start_groups(table["hooks"], strict=False)
+    if any(is_save(h, grok_home) for _, _, h in specs_of(found or [], "requirements/user")):
+        print(f"signed\t{requirements}\t")
+PY
 }
 
 # The first of files $2… that holds a SessionStart hook naming tmux-agent-panes,
 # for a CLI other than Claude Code, or nothing. $1 says how to read them:
 #   hooks-json   a hooks file in Claude Code's shape, {"hooks": {"SessionStart":
-#                [...]}}, as Codex and Grok read
-#   agy-json     Antigravity's hooks file, {"<name>": {"SessionStart": [...]}}
+#                [...]}}, as Codex reads
+#   agy-json     Antigravity's hooks file, {"<name>": {"SessionStart": [...]}}.
+#                A named hook with "enabled": false doesn't run, as
+#                Antigravity's hooks page says, so it isn't a trigger.
 #   toml         a config.toml with hooks under [[hooks.SessionStart]], as
-#                Codex and Grok read. It is read line by line, because Python
-#                reads TOML only from 3.11 on.
+#                Codex reads. It is read line by line, because Python reads
+#                TOML only from 3.11 on.
 #   scripts      the files under directory $2 that a SessionStart command in
-#                files $3… names, Codex's hooks/ directory. A script there
-#                names this tool, and the hook names the script.
-# A mention of the tool anywhere else in a file, such as in a comment, a Stop
-# hook or a project path, isn't a trigger.
+#                files $3… runs, Codex's hooks/ directory. A script there
+#                names this tool, and the hook's command runs the script, by
+#                its path, as runs() below reads it.
+# Only the command of a SessionStart hook counts. A mention of the tool
+# anywhere else in a file, such as in a status message, a comment, a Stop hook
+# or a project path, isn't a trigger.
 save_trigger_in() {
   "$PY_BIN" -I - "$@" <<'PY'
 import json, os, re, sys
 how, files = sys.argv[1], sys.argv[2:]
 
-def strings(v):
-    if isinstance(v, str):
-        yield v
-    elif isinstance(v, dict):
-        for x in v.values():
-            yield from strings(x)
-    elif isinstance(v, list):
-        for x in v:
-            yield from strings(x)
+def handlers(entries):
+    """The hooks in a list of SessionStart entries. In Claude Code's shape,
+    which Codex reads, they are in each entry's hooks list. In
+    Antigravity's, the entries are the hooks."""
+    for e in entries if isinstance(entries, list) else []:
+        if isinstance(e, dict) and isinstance(e.get("hooks"), list):
+            yield from (h for h in e["hooks"] if isinstance(h, dict))
+        elif isinstance(e, dict):
+            yield e
 
 def json_entries(path):
-    """What file path holds under SessionStart, as a list of strings."""
+    """The commands of file path's SessionStart hooks."""
     try:
         d = json.load(open(path))
     except Exception:
@@ -3594,30 +5224,155 @@ def json_entries(path):
     if not isinstance(d, dict):
         return []
     if how == "agy-json":
-        return [s for v in d.values() if isinstance(v, dict) for s in strings(v.get("SessionStart"))]
-    hooks = d.get("hooks")
-    return list(strings(hooks.get("SessionStart"))) if isinstance(hooks, dict) else []
+        lists = [v.get("SessionStart") for v in d.values()
+                 if isinstance(v, dict) and v.get("enabled") is not False]
+    else:
+        hooks = d.get("hooks")
+        lists = [hooks.get("SessionStart")] if isinstance(hooks, dict) else []
+    return [h["command"] for l in lists for h in handlers(l) if isinstance(h.get("command"), str)]
+
+COMMAND_KEY = re.compile(r"""(?:command|"command"|'command')\s*=\s*""")
+STRING = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
 
 def toml_entries(path):
-    """The lines of file path inside a [hooks.SessionStart…] table."""
-    found, table = [], ""
+    """The command values in file path's [hooks.SessionStart…] tables. A
+    command is a key at the start of a line, or after the { or , of an
+    inline table, and its value is a TOML string: "…" or '…', or one of
+    those tripled, which can span lines. Each line is read past its strings,
+    so a # or a key inside one, and a comment after one, aren't read as
+    TOML."""
+    found, table, i = [], "", 0
     try:
         lines = open(path, errors="replace").read().split("\n")
     except OSError:
         return []
-    for line in (l.strip() for l in lines):
-        if not line or line.startswith("#"):
-            continue
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
         header = re.fullmatch(r"\[\[?([^\]]*)\]\]?(\s*#.*)?", line)
         if header:
             table = re.sub(r"[\s\"']", "", header.group(1))
             continue
-        if table == "hooks.SessionStart" or table.startswith("hooks.SessionStart."):
-            found.append(line)
+        ours = table == "hooks.SessionStart" or table.startswith("hooks.SessionStart.")
+        # at_key: a key can start here. wanted: a string here is a command.
+        j, at_key, wanted = 0, True, False
+        while j < len(line):
+            c = line[j]
+            key = COMMAND_KEY.match(line, j) if at_key else None
+            if key:
+                j, at_key, wanted = key.end(), False, ours
+                continue
+            quote = line[j:j + 3] if line[j:j + 3] in ('"""', "'''") else ""
+            if quote:
+                end = line.find(quote, j + 3)
+                body = line[j + 3:] if end < 0 else line[j + 3:end]
+                while end < 0 and i < len(lines):
+                    line, i = lines[i], i + 1
+                    end = line.find(quote)
+                    body += "\n" + (line if end < 0 else line[:end])
+                if wanted:
+                    found.append(body)
+                if end < 0:
+                    break
+                j, at_key, wanted = end + 3, False, False
+                continue
+            if c in "\"'":
+                string = STRING.match(line, j)
+                if not string:
+                    break
+                if wanted:
+                    found.append(string.group(1) if c == '"' else string.group(2))
+                j, at_key, wanted = string.end(), False, False
+                continue
+            if c == "#":
+                break
+            if c not in " \t":
+                at_key, wanted = c in "{,", False
+            j += 1
     return found
 
 def entries(path):
     return toml_entries(path) if how == "toml" else json_entries(path)
+
+# For the scripts mode: which scripts a hook's command runs. The command is
+# split into simple commands at ; & | ( ) and newlines, as a shell would. In
+# each, the program is the first word after variable assignments, a keyword
+# such as `if`, and a wrapper such as `env`, `exec` or `nohup`. When the
+# program is a shell or another interpreter, the script is its first argument
+# that isn't an option, and the command string of `sh -c` is read the same
+# way. A word is the script when, with ~ and $VAR expanded from doctor's own
+# environment, it is an absolute path to the same file. So the script's name
+# in an echo, in a comment, or inside another file's name doesn't count.
+SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "mksh"}
+INTERPRETERS = SHELLS | {"python", "python3", "perl", "ruby", "node"}
+WRAPPERS = {"env", "exec", "nohup", "command", "setsid", "time", "nice"}
+KEYWORDS = {"!", "{", "}", "if", "then", "elif", "else", "while", "until", "do"}
+REDIRECTS = {"<", ">", ">>", ">&", "<&", "&>", "&>>", "<<", "<<<", ">|", "<>"}
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
+
+def simple_commands(command):
+    import shlex
+    lexer = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return
+    words, skip = [], False
+    for t in tokens:
+        if skip:
+            skip = False
+        elif t in REDIRECTS:
+            skip = True
+        elif t and all(c in "();|&" for c in t):
+            if words:
+                yield words
+            words = []
+        else:
+            words.append(t)
+    if words:
+        yield words
+
+def scripts_run(words, depth=0):
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in KEYWORDS or ASSIGNMENT.fullmatch(w):
+            i += 1
+        elif os.path.basename(w) in WRAPPERS:
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or ASSIGNMENT.fullmatch(words[i])):
+                i += 1
+        else:
+            break
+    if i >= len(words):
+        return
+    program, args = words[i], words[i + 1:]
+    if os.path.basename(program) not in INTERPRETERS:
+        yield program
+        return
+    j, string = 0, False
+    while j < len(args) and args[j][:1] in ("-", "+") and args[j] not in ("-", "--"):
+        if os.path.basename(program) in SHELLS and args[j][:2] != "--" and "c" in args[j][1:]:
+            string = True
+        j += 1
+    j += j < len(args) and args[j] == "--"
+    if j >= len(args):
+        return
+    if not string:
+        yield args[j]
+    elif depth < 3:
+        for inner in simple_commands(args[j]):
+            yield from scripts_run(inner, depth + 1)
+
+def runs(command, path):
+    target = os.path.realpath(path)
+    for words in simple_commands(command):
+        for word in scripts_run(words):
+            word = os.path.expandvars(os.path.expanduser(word))
+            if os.path.isabs(word) and os.path.realpath(word) == target:
+                return True
+    return False
 
 if how == "scripts":
     commands = [s for f in files[1:] for s in (toml_entries(f) if f.endswith(".toml") else json_entries(f))]
@@ -3628,7 +5383,7 @@ if how == "scripts":
                 named = "tmux-agent-panes" in open(path, errors="replace").read()
             except OSError:
                 continue
-            if named and any(name in c for c in commands):
+            if named and any(runs(c, path) for c in commands):
                 print(path)
                 sys.exit(0)
     sys.exit(0)
@@ -3709,21 +5464,26 @@ print(json.dumps({
 PY
 }
 
-# How many timers this process can see, or nothing when ps fails. A timer is
-# matched by the command line the timer's own timer_script_of matches. A
-# timer's forked subshells carry its command line until they exec, so a match
-# whose parent also matches is one of those.
+# How many of this user's timers this process can see, or nothing when ps
+# fails. A timer is matched by the command line the timer's own
+# timer_script_of matches. A timer's forked subshells carry its command line
+# until they exec, so a match whose parent also matches is one of those.
+# Another user's timer saves that user's tmux server to that user's
+# snapshots, so it isn't counted.
 timer_count() {
   local rows
-  rows="$(ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null)" || return 0
+  rows="$(ps -A -ww -o uid= -o pid= -o ppid= -o args= 2>/dev/null)" || return 0
   printf '%s\n' "$rows" | "$PY_BIN" -I -c '
-import sys
+import os, sys
+me = str(os.getuid())
 timers = {}
 for line in sys.stdin.buffer.read().decode("utf-8", "replace").split("\n"):
-    parts = line.split(None, 2)
-    if len(parts) != 3:
+    parts = line.split(None, 3)
+    if len(parts) != 4:
         continue
-    pid, ppid, cmd = parts
+    uid, pid, ppid, cmd = parts
+    if uid != me:
+        continue
     if not (cmd.startswith("bash ") and cmd.endswith(" _run")):
         continue
     script = cmd[len("bash "):-len(" _run")]
@@ -3861,42 +5621,95 @@ cmd_doctor() {
   fi
 
   # 3. Is the save hook wired up at all? Either a hook written into a settings
-  # file, or the Claude Code plugin, which carries its own. Checked in the user
-  # settings file and in the settings of the project you run doctor from, the
-  # two places a SessionStart hook usually lives: that directory, and the root
-  # of the git checkout it is in. A hook in some other project's settings only
-  # fires there, and is not looked for.
-  local hook_found=0 kind a b c d plugin_installed="" plugin_here="" plugin_enabled="" plugin_enabled_in=""
+  # file, or the Claude Code plugin, which carries its own. Checked in the
+  # settings files that a session started in this directory loads, as Claude
+  # Code's settings page describes them, so doctor answers for sessions
+  # started where it runs. A hook in some other project's settings only fires
+  # there, and is not looked for. The files, with later ones taking
+  # precedence:
+  #   - the user settings file.
+  #   - the shared project file, .claude/settings.json, from this directory
+  #     only. A session started in a subdirectory doesn't read the one at the
+  #     root of its checkout.
+  #   - the local project file, .claude/settings.local.json, in this
+  #     directory. Versions of Claude Code before 2.1.211 kept it there, and
+  #     later ones still read it.
+  #   - the local project file at the root of the git checkout, or in a linked
+  #     worktree at the root of the main checkout. Only Claude Code 2.1.211
+  #     and later read it there. doctor doesn't check the version, so it reads
+  #     the file either way. Outside git, and when that root is $HOME, the
+  #     local file is read from this directory only.
+  #   - the managed settings files, which take precedence over the rest:
+  #     see claude_managed_files.
+  # The page also keeps the local file in the starting directory when the
+  # root, or its .git or .claude entry, belongs to another user. doctor
+  # doesn't check that.
+  local hook_found=0 kind a b c d plugin_installed="" plugin_here="" plugin_enabled="" plugin_enabled_in="" plugin_forced=""
   # The settings files whose SessionStart hooks save, the ones of those whose
   # matcher leaves out a session start, and disableAllHooks as the last file
   # that sets it leaves it. They are reported once every file is read, because
   # a later file can turn every hook off.
-  local hook_files="" narrow_hooks="" hooks_off="" hooks_off_in="" settings_hook=0
-  local proj_root projects settings_files=("$HOME/.claude/settings.json")
-  proj_root="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
-  projects="$PWD"
-  if [ -n "$proj_root" ] && [ "$proj_root" != "$PWD" ]; then
-    projects="$proj_root"$'\n'"$PWD"
-    settings_files+=("$proj_root/.claude/settings.json" "$proj_root/.claude/settings.local.json")
+  local hook_files="" narrow_hooks="" conditional_hooks="" hooks_off="" hooks_off_in=""
+  # The same for managed settings: the files whose save hooks run, whether
+  # the disableAllHooks above comes from one, and the one that sets
+  # allowManagedHooksOnly.
+  local managed_hook_files="" hooks_off_managed=0 managed_only_in="" managed_files=()
+  while IFS= read -r a; do managed_files+=("$a"); done < <(claude_managed_files)
+  local git_out top="" common="" main_root="" local_root="$PWD" projects
+  local settings_files=("$HOME/.claude/settings.json" "$PWD/.claude/settings.json" "$PWD/.claude/settings.local.json")
+  # git prints the checkout's top, then its shared git directory, relative to
+  # this one. In a linked worktree that directory is the main checkout's .git.
+  git_out="$(git -C "$PWD" rev-parse --show-toplevel --git-common-dir 2>/dev/null || true)"
+  top="${git_out%%$'\n'*}"
+  case "$git_out" in *$'\n'*) common="$(cd "$PWD" && cd "${git_out#*$'\n'}" 2>/dev/null && pwd -P || true)" ;; esac
+  if [ -n "$top" ]; then
+    main_root="$top"
+    case "$common" in */.git) main_root="${common%/.git}" ;; esac
+    [ "$main_root" -ef "$HOME" ] || local_root="$main_root"
   fi
-  settings_files+=("$PWD/.claude/settings.json" "$PWD/.claude/settings.local.json")
+  [ "$local_root" -ef "$PWD" ] || settings_files+=("$local_root/.claude/settings.local.json")
+  # The directories whose project installs of the plugin count here. Claude
+  # Code's worktrees page says a project install from the main checkout also
+  # loads in its worktrees.
+  projects="$PWD"$'\n'"$top"$'\n'"$main_root"
   while IFS=$'\t' read -r kind a b c d; do
     case "$kind" in
       hook) hook_files+="$a"$'\n' ;;
+      managed-hook) managed_hook_files+="$a"$'\n' ;;
       narrow) narrow_hooks+="$a"$'\t'"$b"$'\t'"$c"$'\n' ;;
-      disable) hooks_off="$b"; hooks_off_in="$a" ;;
+      conditional) conditional_hooks+="$a"$'\n' ;;
+      disable) hooks_off="$b"; hooks_off_in="$a"; hooks_off_managed=0 ;;
+      managed-disable) hooks_off="$b"; hooks_off_in="$a"; hooks_off_managed=1 ;;
+      managed-only) if [ "$b" = true ]; then managed_only_in="$a"; else managed_only_in=""; fi ;;
       unreadable) say_warn settings_unreadable "${a/#$HOME/$tilde} is not valid JSON — its hooks and plugin settings can't be checked, and Claude Code may not apply them" ;;
       # Later files take precedence, as they do in Claude Code: local over
       # project over user.
-      enabled) plugin_enabled="$b"; plugin_enabled_in="$a" ;;
+      enabled) plugin_enabled="$b"; plugin_enabled_in="$a"; plugin_forced="" ;;
+      managed-enabled) plugin_enabled="$b"; plugin_enabled_in="$a"; plugin_forced="$b" ;;
       installed) plugin_installed="$a${b:+ $b}${c:+, $c scope}"; plugin_here="$d" ;;
     esac
-  done < <(claude_hook_sources "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$HOME/.claude/plugins}/installed_plugins.json" "$projects" "${settings_files[@]}")
-  # Claude Code's settings reference says disableAllHooks, outside managed
-  # settings, turns off the hooks in user, project and local settings and the
-  # plugins' hooks.
-  [ -z "$hook_files" ] || settings_hook=1
-  if [ "$hooks_off" != true ]; then
+  done < <(claude_hook_sources "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$HOME/.claude/plugins}/installed_plugins.json" "$projects" "${settings_files[@]}" \
+    --managed ${managed_files[@]+"${managed_files[@]}"})
+  # Claude Code's settings reference says disableAllHooks in managed settings
+  # turns off every hook, managed ones included. In any other file it turns
+  # off the hooks in user, project and local settings and the plugins' hooks,
+  # and leaves the managed hooks and a plugin that managed settings enable.
+  # allowManagedHooksOnly, which only managed settings can set, leaves the
+  # same ones. others_off is 1 when only those run, and all_off when none do.
+  local all_off=0 others_off=0
+  if [ "$hooks_off" = true ]; then
+    others_off=1
+    [ "$hooks_off_managed" -eq 0 ] || all_off=1
+  fi
+  [ -z "$managed_only_in" ] || others_off=1
+  if [ "$all_off" -eq 0 ]; then
+    while IFS= read -r a; do
+      [ -n "$a" ] || continue
+      hook_found=1
+      say_ok "save hook installed in $a, a managed settings file"
+    done <<<"$managed_hook_files"
+  fi
+  if [ "$others_off" -eq 0 ]; then
     while IFS= read -r a; do
       [ -n "$a" ] || continue
       hook_found=1
@@ -3904,11 +5717,13 @@ cmd_doctor() {
     done <<<"$hook_files"
   fi
   local plugin_on=0 plugin_off=0
-  if plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled" && [ "$hooks_off" = true ]; then
-    plugin_off=1
-  elif plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled"; then
-    plugin_on=1
-    say_ok "Claude Code plugin installed ($plugin_installed) — it saves when a session starts, and starts the timer"
+  if plugin_counts "$plugin_installed" "$plugin_here" "$plugin_enabled"; then
+    if [ "$all_off" -eq 0 ] && { [ "$others_off" -eq 0 ] || [ "$plugin_forced" = true ]; }; then
+      plugin_on=1
+      say_ok "Claude Code plugin installed ($plugin_installed) — it saves when a session starts, and starts the timer"
+    else
+      plugin_off=1
+    fi
   elif [ -n "$plugin_installed" ] && [ "$plugin_enabled" = false ]; then
     say_info plugin_disabled "Claude Code plugin installed ($plugin_installed) but disabled in ${plugin_enabled_in/#$HOME/$tilde}"
   elif [ -n "$plugin_installed" ]; then
@@ -3919,23 +5734,40 @@ cmd_doctor() {
   if [ "$plugin_on" -eq 1 ] && [ "$hook_found" -eq 1 ]; then
     say_warn duplicate_save_hooks "both the plugin and a save hook in a settings file are installed — every session start saves twice; remove the hook from the settings file"
   fi
+  if [ "$all_off" -eq 0 ]; then
+    while IFS= read -r a; do
+      [ -n "$a" ] || continue
+      say_info save_hook_has_if "the save hook in ${a/#$HOME/$tilde} has an \`if\` field, so it doesn't run — Claude Code evaluates \`if\` only on tool events, and on any other event it skips a hook that has one"
+    done <<<"$conditional_hooks"
+  fi
   # The plugin's hook has no matcher, so with the plugin on, every start saves.
-  if [ "$hooks_off" != true ] && [ "$plugin_on" -eq 0 ]; then
+  # claude_hook_sources reports a narrow matcher only among the hooks that run.
+  if [ "$plugin_on" -eq 0 ]; then
     while IFS=$'\t' read -r a b c; do
       [ -n "$a" ] || continue
       say_info save_hook_matcher_narrow "the save hook in ${a/#$HOME/$tilde} has the matcher '$(printable "$b")', which leaves out $c — no save runs on those session starts until the timer's next one"
     done <<<"$narrow_hooks"
   fi
+  # What disableAllHooks or allowManagedHooksOnly keeps from running, and what
+  # still runs.
+  local off_files="$hook_files" what="no save hook would run" still_runs="a save then depends on the timer, or on you running \`save\` yourself"
+  [ "$all_off" -eq 0 ] || off_files+="$managed_hook_files"
+  if [ "$plugin_off" -eq 1 ] && [ -n "$off_files" ]; then
+    what="neither the plugin's save hook nor the one in a settings file runs"
+  elif [ "$plugin_off" -eq 1 ]; then
+    what="the plugin's save hook doesn't run"
+  elif [ -n "$off_files" ]; then
+    what="the save hook in a settings file doesn't run"
+  fi
+  if [ "$plugin_on" -eq 1 ]; then
+    still_runs="the plugin's hook still runs, because managed settings enable it"
+  elif [ "$hook_found" -eq 1 ]; then
+    still_runs="the save hook in managed settings still runs"
+  fi
   if [ "$hooks_off" = true ]; then
-    local what="no save hook would run"
-    if [ "$plugin_off" -eq 1 ] && [ -n "$hook_files" ]; then
-      what="neither the plugin's save hook nor the one in a settings file runs"
-    elif [ "$plugin_off" -eq 1 ]; then
-      what="the plugin's save hook doesn't run"
-    elif [ -n "$hook_files" ]; then
-      what="the save hook in a settings file doesn't run"
-    fi
-    say_info hooks_disabled "disableAllHooks is true in ${hooks_off_in/#$HOME/$tilde}, so $what — a save then depends on the timer, or on you running \`save\` yourself"
+    say_info hooks_disabled "disableAllHooks is true in ${hooks_off_in/#$HOME/$tilde}, so $what — $still_runs"
+  elif [ -n "$managed_only_in" ] && { [ -n "$hook_files" ] || [ "$plugin_off" -eq 1 ]; }; then
+    say_info hooks_managed_only "allowManagedHooksOnly is true in $managed_only_in, which leaves only managed hooks and the plugins managed settings enable, so $what — $still_runs"
   elif [ "$hook_found" -eq 0 ] && [ "$plugin_on" -eq 0 ]; then
     say_info no_save_hook "no SessionStart hook found — a save then depends on the timer, or on you running \`save\` yourself"
   fi
@@ -3980,7 +5812,7 @@ cmd_doctor() {
     fi
     say_ok "config directory $(printable "${cfg_dir/#$HOME/$tilde}") is listed — its panes are saved, and restored with: $(printable "$cfg_launch")"
     cfg_triggers=" $(claude_save_triggers "$cfg_dir/plugins/installed_plugins.json" "$projects" \
-      "$cfg_dir/settings.json" "${settings_files[@]:1}" | tr '\n' ' ')"
+      "$cfg_dir/settings.json" "${settings_files[@]:1}" --managed ${managed_files[@]+"${managed_files[@]}"} | tr '\n' ' ')"
     case "$cfg_triggers" in
       *" unreadable "*)
         say_warn config_dir_settings_unreadable "$(printable "${cfg_dir/#$HOME/$tilde}")/settings.json is not valid JSON — its hooks and plugin settings can't be checked, and Claude Code may not apply them" ;;
@@ -4026,37 +5858,92 @@ cmd_doctor() {
     fi
   fi
 
-  # Grok runs a SessionStart hook from a file in its hooks directory or from
-  # its config file. It also runs the hooks in Claude Code's settings files,
-  # unless that compatibility is turned off in its config, so a save hook
-  # found above can serve Grok too. Only asked about on a machine that has
-  # Grok at all.
+  # Grok runs SessionStart hooks from its config files, its hooks directory,
+  # the files its hooks-paths file names, Claude Code's and Cursor's hook
+  # files unless that compatibility is off, a project's own files once you
+  # trust the project, and its plugins. grok_save_triggers reads them as
+  # Grok does, and says which of them hold a save hook that Grok runs.
+  #
+  # Grok always runs the hooks in /etc/grok. Grok's deployment writes the
+  # requirements.toml in Grok's home directory and signs it, and Grok loads
+  # its hooks whether or not the signature verifies. With
+  # allow_managed_hooks_only, Grok runs only the hooks in /etc/grok, and
+  # those in that requirements.toml while it matches its signature. doctor
+  # can't check the signature, so it then counts only a save trigger in
+  # /etc/grok, and says when that requirements.toml holds one.
+  # Only asked about on a machine that has Grok at all.
   # hook_grok and hook_agy are for --json: whether a save trigger runs for a
-  # session of that kind, Grok's own or the one in Claude Code's settings.
-  local grok_dir grok_hook="" hook_grok=0 hook_agy=0
+  # session of that kind.
+  local grok_dir grok_rows="" grok_enforced="" grok_signed="" grok_hook="" grok_plugin="" grok_plugin_name=""
+  local grok_project="" grok_cursor="" grok_claude="" grok_disabled="" grok_pin="" grok_claude_on=1 grok_cursor_on=1
+  local hook_grok=0 hook_agy=0 grok_kind grok_file grok_name
   grok_dir="$(grok_home)"
   if [ -d "$grok_dir" ]; then
-    grok_hook="$(save_trigger_in hooks-json "$grok_dir"/hooks/*.json || true)"
-    [ -n "$grok_hook" ] || grok_hook="$(save_trigger_in toml "$grok_dir/config.toml" || true)"
-    if [ -n "$grok_hook" ]; then
+    grok_pin="$(grok_managed_only_file "$grok_dir" || true)"
+    ! grok_compat_off claude "$grok_dir" || grok_claude_on=0
+    ! grok_compat_off cursor "$grok_dir" || grok_cursor_on=0
+    grok_rows="$(grok_save_triggers "$grok_dir" "$(grok_system_dir)" "$top" "$grok_claude_on" "$grok_cursor_on" || true)"
+    # The first file of each category.
+    while IFS=$'\t' read -r grok_kind grok_file grok_name; do
+      case "$grok_kind" in
+        enforced) [ -n "$grok_enforced" ] || grok_enforced="$grok_file" ;;
+        signed) grok_signed="$grok_file" ;;
+        own) [ -n "$grok_hook" ] || grok_hook="$grok_file" ;;
+        plugin) [ -n "$grok_plugin" ] || { grok_plugin="$grok_file"; grok_plugin_name="$grok_name"; } ;;
+        project) [ -n "$grok_project" ] || grok_project="$grok_file" ;;
+        cursor) [ -n "$grok_cursor" ] || grok_cursor="$grok_file" ;;
+        claude) [ -n "$grok_claude" ] || grok_claude="$grok_file" ;;
+        disabled) [ -n "$grok_disabled" ] || grok_disabled="$grok_file" ;;
+      esac
+    done <<<"$grok_rows"
+    if [ -n "$grok_enforced" ]; then
+      hook_grok=1
+      say_ok "Grok save trigger installed in $grok_enforced, a file your organization manages"
+    elif [ -n "$grok_pin" ]; then
+      local grok_pin_msg
+      grok_pin_msg="Grok runs only the hooks your organization manages, because allow_managed_hooks_only is set in ${grok_pin/#$HOME/$tilde}, and none in $(grok_system_dir) is a save trigger"
+      if [ -n "$grok_signed" ]; then
+        grok_pin_msg="$grok_pin_msg. The save trigger in ${grok_signed/#$HOME/$tilde} runs only while that file matches the signature that Grok's deployment sent, which doctor can't check — without that, a grok pane is snapshotted only by the timer"
+      else
+        grok_pin_msg="$grok_pin_msg — a grok pane is then snapshotted only by the timer"
+      fi
+      say_info grok_hooks_managed_only "$grok_pin_msg"
+    elif [ -n "$grok_hook" ]; then
       hook_grok=1
       say_ok "Grok save trigger installed in ${grok_hook/#$HOME/$tilde}"
-    elif [ "$settings_hook" -eq 1 ]; then
+    elif [ -n "$grok_plugin" ]; then
       hook_grok=1
-      say_info grok_hook_via_claude "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings unless its Claude compatibility is off"
+      say_ok "Grok save trigger installed in the $grok_plugin_name plugin (${grok_plugin/#$HOME/$tilde})"
+    elif [ -n "$grok_project" ]; then
+      hook_grok=1
+      say_ok "Grok save trigger found in ${grok_project/#$HOME/$tilde}, a project's hooks — Grok runs them once you trust the project, with /hooks-trust"
+    elif [ -n "$grok_cursor" ]; then
+      hook_grok=1
+      say_info grok_hook_via_cursor "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in ${grok_cursor/#$HOME/$tilde}, Cursor's hooks file"
+    elif [ -n "$grok_claude" ]; then
+      hook_grok=1
+      say_info grok_hook_via_claude "Grok has no save trigger of its own (${grok_dir/#$HOME/$tilde}/hooks) — it runs the save hook in Claude Code's settings, in ${grok_claude/#$HOME/$tilde}"
+    elif [ -n "$grok_disabled" ]; then
+      say_info grok_hook_missing "Grok SessionStart save trigger not installed (${grok_dir/#$HOME/$tilde}/hooks) — the one in ${grok_disabled/#$HOME/$tilde} is turned off in ${grok_dir/#$HOME/$tilde}/disabled-hooks, so a grok pane is snapshotted only by the timer"
     else
       say_info grok_hook_missing "Grok SessionStart save trigger not installed (${grok_dir/#$HOME/$tilde}/hooks) — a grok pane is then snapshotted only by the timer"
     fi
   fi
 
   # Antigravity runs a SessionStart hook from the hooks.json in its config
-  # directory, when a conversation starts. Only asked about on a machine that
-  # has Antigravity at all.
-  local agy_hooks="$HOME/.gemini/config/hooks.json"
+  # directory, when a conversation starts. Its hooks page also names a
+  # workspace's .agents/hooks.json, "at your project root", and an installed
+  # plugin's hooks.json, which doctor doesn't read. The page doesn't say how
+  # the files combine, or what the root is for a conversation started in a
+  # subdirectory, so doctor reads the file in this directory and at the root
+  # of its git checkout, and counts a save hook in any of them. Only asked
+  # about on a machine that has Antigravity at all.
+  local agy_hooks="$HOME/.gemini/config/hooks.json" agy_found
   if [ -d "$(agy_home)" ]; then
-    if [ -n "$(save_trigger_in agy-json "$agy_hooks" || true)" ]; then
+    agy_found="$(save_trigger_in agy-json "$agy_hooks" "$PWD/.agents/hooks.json" ${top:+"$top/.agents/hooks.json"} || true)"
+    if [ -n "$agy_found" ]; then
       hook_agy=1
-      say_ok "Antigravity save trigger installed in ${agy_hooks/#$HOME/$tilde}"
+      say_ok "Antigravity save trigger installed in ${agy_found/#$HOME/$tilde}"
     else
       say_info antigravity_hook_missing "Antigravity SessionStart save trigger not installed (${agy_hooks/#$HOME/$tilde}) — an agy pane is then snapshotted only by the timer"
     fi
@@ -4215,7 +6102,7 @@ cmd_doctor() {
     say_info timer_not_running "timer not running — start it with tmux-agent-panes-daemon start, or a pane you close stays in the snapshot until a session starts"
   fi
 
-  # Every timer in this PID namespace, from any copy and for any user. A second
+  # Every timer of this user in this PID namespace, from any copy. A second
   # one is usually a timer that another copy, or another XDG_STATE_HOME,
   # started, and it saves beside the one in the pidfile.
   local timers
@@ -4223,7 +6110,7 @@ cmd_doctor() {
   case "$timers" in
     '' | *[!0-9]*) ;;
     *) [ "$timers" -le 1 ] ||
-      say_info "" "$timers timers are running, counting every copy of the tool and every user — a second one is usually from another copy, or another XDG_STATE_HOME, and saves beside this one" ;;
+      say_info "" "$timers timers are running, counting every copy of the tool — a second one is usually from another copy, or another XDG_STATE_HOME, and saves beside this one" ;;
   esac
 
   [ ! -e "$HOME/.claude/no-tmux-agent-panes" ] ||
@@ -4247,17 +6134,40 @@ cmd_doctor() {
     # /proc check, so a registry file left behind by a process that has exited,
     # whether or not its PID was since reused, is not counted as live — the same
     # guard `save` already relies on. A workspace restart leaves one such file
-    # for every Claude that was running.
+    # for every Claude that was running. Nor is a process that has exited and
+    # wasn't reaped, or one that exits while pids_running waits for it after
+    # its tmux server died. That is the rule restore follows. A background
+    # session's process, such as a /fork's, runs under Claude Code's
+    # background service, outside every pane, and can outlive the tmux server
+    # that started it. So neither its terminal nor that server says anything
+    # about it, and only whether it still runs is asked, by its pid and start
+    # time, after pids_running's wait for the others. Such a process may
+    # have a controlling terminal of the service's own, and may start without
+    # TMUX in its environment. Either one would keep process_leaving false for
+    # it, so doctor wouldn't wait for it even without this rule. Neither is
+    # verified, so the rule exempts the process from the wait. A test gives
+    # such a process no terminal and the TMUX of a server that died, and
+    # checks that doctor counts it without waiting.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
+    # A background session is the exception. It is set aside, and once the
+    # panes are read it is either a session that a pane attaches to, which
+    # the pane already counts, or one that no pane attaches to, which save
+    # records wherever its process runs.
     # The socket of the tmux server doctor checks. A live session whose own
     # TMUX names another server is on a server that save doesn't record.
     local doctor_socket live_elsewhere="" pid_socket
     doctor_socket="$(tmux_cmd list-panes -a -F '#{socket_path}' 2>/dev/null | sed -n 1p || true)"
     local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 unidentified_other="" rf pid info sid name cxpane_id cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
-    local clpane clagent clpid cltool clrc rdir cdir
+    local clpane clagent clpid cltool clrc rdir cdir live_rows="" live_pids bg start
+    # bg_live holds a line for each live background session: its session id,
+    # its job, its name and its config directory, joined by tabs. pane_sids
+    # holds the session id of each Claude pane, with a space at each end.
+    local bg_live="" pane_sids=" " bgjob
     # The default registry, then the registry of each listed config directory.
-    # The guard on the array is for bash 3.2, as in cmd_list.
+    # The guard on the array is for bash 3.2, as in cmd_list. Each line of
+    # live_rows is a pid, 1 for a background session's entry or else 0, the
+    # process's start time, the session id and its name, joined by tabs.
     for cdir in "" ${EXTRA_DIRS[@]+"${EXTRA_DIRS[@]}"}; do
       rdir="$REGISTRY_DIR"
       [ -z "$cdir" ] || rdir="$cdir/sessions"
@@ -4265,21 +6175,50 @@ cmd_doctor() {
         [ -f "$rf" ] || continue
         pid="$(basename "$rf" .json)"
         case "$pid" in *[!0-9]*) continue ;; esac
+        start="$(proc_start_of "$pid")"
+        [ -n "$start" ] || continue
         info="$(in_claude_dir "$cdir" registry_session_for_pid "$pid" 2>/dev/null)" || continue
         sid="${info%%$'\x1f'*}"
         [ -n "$sid" ] || continue
         name="${info#*$'\x1f'}"; name="${name%%$'\x1f'*}"
-        if pid_in_tmux "$pid"; then
-          live_in_tmux="${live_in_tmux}${sid}	${name:-(unnamed)}"$'\n'
-          pid_socket="$(tmux_socket_of_pid "$pid")"
-          if [ -n "$pid_socket" ] && [ -n "$doctor_socket" ] && [ "$pid_socket" != "$doctor_socket" ]; then
-            live_elsewhere="${live_elsewhere}${sid}"$'\n'
-          fi
+        bg=0 bgjob=""
+        if bgjob="$(bg_entry_job "$rf" "$pid")"; then
+          bg=1
+        elif ! registry_entry_is_bg "$rf"; then
+          bg=0
         else
-          live_outside="${live_outside}${sid}	${name:-(unnamed)}"$'\n'
+          # A background entry whose job can't be read, or that is in the file
+          # of another pid, which no attach command can name.
+          bg=2
         fi
+        live_rows="${live_rows}${pid}	${bg}	${start}	${sid}	${name:-(unnamed)}	${bgjob}	${cdir}"$'\n'
       done
     done
+    live_pids=" $(printf '%s' "$live_rows" | awk -F '\t' '$2 == 0 { print $1 }' | sort -u | pids_running | tr '\n' ' ') "
+    while IFS=$'\t' read -r pid bg start sid name bgjob cdir; do
+      [ -n "$pid" ] || continue
+      if [ "$bg" != 0 ]; then
+        # Asked after pids_running's wait, by the start time read before it,
+        # so a process that exited or lost its pid during the wait doesn't
+        # count.
+        pid_runs_as "$pid" "$start" || continue
+        if [ "$bg" = 1 ]; then
+          bg_live="${bg_live}${sid}	${bgjob}	${name}	${cdir}"$'\n'
+          continue
+        fi
+      else
+        case "$live_pids" in *" $pid "*) ;; *) continue ;; esac
+      fi
+      if pid_in_tmux "$pid"; then
+        live_in_tmux="${live_in_tmux}${sid}	${name:-(unnamed)}"$'\n'
+        pid_socket="$(tmux_socket_of_pid "$pid")"
+        if [ -n "$pid_socket" ] && [ -n "$doctor_socket" ] && [ "$pid_socket" != "$doctor_socket" ]; then
+          live_elsewhere="${live_elsewhere}${sid}"$'\n'
+        fi
+      else
+        live_outside="${live_outside}${sid}	${name:-(unnamed)}"$'\n'
+      fi
+    done <<<"$live_rows"
 
     # Codex sessions, which have no registry to enumerate, so the panes of this
     # tmux server are the index. That also leaves out a codex in a plain shell,
@@ -4353,6 +6292,7 @@ cmd_doctor() {
       clrc=0
       info="$(claude_session_for_pid "$clpid" 2>/dev/null)" || clrc=$?
       [ "$clrc" -ne 3 ] || continue
+      [ -z "${info%%$'\x1f'*}" ] || pane_sids+="${info%%$'\x1f'*} "
       # Status 5 is a pane whose config directory is unknown, which save
       # records with no id. No snapshot is expected to hold its session, so it
       # is counted by itself. A registry that Claude Code moved leaves every
@@ -4369,6 +6309,28 @@ cmd_doctor() {
       live_in_tmux="${live_in_tmux}${sid}	(unnamed)"$'\n'
     done < <(tmux_cmd list-panes -a -F '#{pane_pid}' 2>/dev/null || true)
 
+    # The live background sessions that no pane attaches to, as save finds
+    # them: one line each, of the session id, its name and the command that
+    # opens it in a pane, joined by tabs. save records each one, so each is
+    # expected in the snapshot, wherever its process runs. The command names
+    # the config directory as restore does, from the list.
+    local paneless="" bgline bgsid bgname bgcfg bgprefix
+    while IFS=$'\t' read -r bgsid bgjob bgname bgcfg; do
+      [ -n "$bgsid" ] || continue
+      case "$pane_sids" in *" $bgsid "*) continue ;; esac
+      bgprefix="claude"
+      if [ -n "$bgcfg" ]; then
+        for ((cfg_i = 0; cfg_i < ${#EXTRA_DIRS[@]}; cfg_i++)); do
+          [ "${EXTRA_DIRS[$cfg_i]}" = "$bgcfg" ] || continue
+          bgprefix="${EXTRA_CMDS[$cfg_i]}"
+          [ -n "$bgprefix" ] || bgprefix="env CLAUDE_CONFIG_DIR=$(shell_quote "$bgcfg") claude"
+        done
+      fi
+      bgline="${bgsid}	${bgname:-(unnamed)}	${bgprefix} attach ${bgjob}"
+      case $'\n'"$paneless" in *$'\n'"$bgsid	"*) continue ;; esac
+      paneless="${paneless}${bgline}"$'\n'
+    done <<<"$bg_live"
+
     # `|| py_rc=$?` matters: without it `set -e` ends the whole command at the
     # exit below, skipping the lock check and the summary in the one case doctor
     # exists to report.
@@ -4383,7 +6345,7 @@ cmd_doctor() {
         TAP_OPTED_OUT="$([ -e "$HOME/.claude/no-tmux-agent-panes" ] && echo 1 || echo 0)" \
         TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_CONFIG_DIRS="$listed" \
         TAP_UNKNOWN_CONFIG="$unknown_config" TAP_DOCTOR_JSON="$as_json" \
-        TAP_SNAP_DIR_EXISTS="$snap_dir_exists" \
+        TAP_SNAP_DIR_EXISTS="$snap_dir_exists" TAP_PANELESS="$paneless" \
         "$PY_BIN" -I - "$SNAP_DIR" <<'PY'
 import glob, json, os, re, shlex, sys, time
 snap_dir = sys.argv[1]
@@ -4454,6 +6416,10 @@ for f in primaries:
                         if not cfg.startswith('/') or (
                                 cfg not in config_dirs and os.path.realpath(cfg) not in config_dirs):
                             unlisted.append(cfg)
+        # The background sessions save recorded, which no pane attached to.
+        for b in d.get('background') or []:
+            if isinstance(b, dict) and b.get('session_id'):
+                saved_ids.add(b['session_id'])
     except Exception as err:
         unreadable.append((f, err))
 
@@ -4503,6 +6469,14 @@ def sessions(var):
     return out
 
 live, outside = sessions('TAP_LIVE_IN_TMUX'), sessions('TAP_LIVE_OUTSIDE')
+# The live background sessions that no pane attaches to. save records them,
+# so they are live sessions a snapshot is expected to hold.
+paneless = []
+for line in os.environ.get('TAP_PANELESS', '').split('\n'):
+    if line:
+        sid, name, command = (line.split('\t') + ['', ''])[:3]
+        paneless.append((sid, name, command))
+        live[sid] = name or '(unnamed)'
 # A background session with a pane attached to it is in tmux through that pane.
 outside = {k: v for k, v in outside.items() if k not in live}
 missing = {k: v for k, v in live.items() if k not in saved_ids}
@@ -4516,6 +6490,14 @@ unidentified_other = [k for k in os.environ.get('TAP_UNIDENTIFIED_OTHER', '').sp
 if not have_dir:
     missing, unidentified, unidentified_attach, unknown_config, unidentified_other = {}, 0, 0, 0, []
 
+if paneless:
+    # --json gives the command only. A name is free text, as below.
+    say(f"  --    {len(paneless)} live Claude background session(s) have no pane — restore opens each "
+        f"in a window of the tmux session 'background', or open one yourself:",
+        'warning', 'background_session_no_pane',
+        [f"          {command}" + ("" if as_json else
+                                   f"  # {''.join(c if c.isprintable() else repr(c)[1:-1] for c in name)}")
+         for _, name, command in paneless[:6]])
 if outside:
     say(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
         f"those on purpose, so a snapshot is not expected to hold them", 'warning', 'sessions_outside_tmux')
@@ -4534,6 +6516,11 @@ elif missing:
     if elsewhere:
         hint = (f"        {len(elsewhere)} of them run in another tmux server than this one — tmux-agent-panes "
                 "saves one server, and a save of either server replaces the snapshot of the other")
+    elif os.uname().sysname == "Darwin":
+        # macOS doesn't let doctor read another process's environment, where
+        # the TMUX variable names the server a session runs in.
+        hint = ("        run `save` — or the hook and the timer are both not firing, or they run in "
+                "another tmux server, which doctor can't tell on macOS")
     else:
         hint = "        run `save` — or the hook and the timer are both not firing"
     # The marker turns the hook and the timer off on purpose, so a session

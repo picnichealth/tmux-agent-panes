@@ -652,6 +652,20 @@ EOF
   refute_contains "$output" "no SessionStart hook or plugin found for it"
 }
 
+@test "a listed config directory's save hook follows the last managed allowManagedHooksOnly" {
+  mkdir -p "$WORK" "$(SNAPSHOT_DIR)" "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.d"
+  list_config_dirs "$WORK"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"%s save"}]}]}}\n' \
+    "$TOOL" > "$WORK/settings.json"
+  printf '{"allowManagedHooksOnly": true}\n' > "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.d/10-a.json"
+  doctor_json
+  assert_warning config_dir_no_save_hook
+
+  printf '{"allowManagedHooksOnly": false}\n' > "$TMUX_AGENT_PANES_CLAUDE_MANAGED_DIR/managed-settings.d/20-b.json"
+  doctor_json
+  refute_contains " $(jcodes warnings) " " config_dir_no_save_hook "
+}
+
 @test "doctor warns when panes inherit a CLAUDE_CONFIG_DIR, because a default pane then comes back on it" {
   mkdir -p "$WORK" "$(SNAPSHOT_DIR)"
   list_config_dirs "$WORK"
@@ -753,4 +767,20 @@ EOF
     assert_warning config_dirs_share_sessions_told_apart
     assert_contains "$(jmessage warnings config_dirs_share_sessions_told_apart)" "config directory ~/.claude-second: it shares one sessions folder with ~/.claude-work"
   fi
+}
+
+@test "restore doesn't resume a session that runs outside tmux on a listed config directory" {
+  list_config_dirs "$WORK"
+  A="$(new_uuid)"; CLAUDE_DIR="$WORK" write_transcript "$A" "$HOME"
+  claude_window_on "$WORK" one "$A"
+  tap save >/dev/null
+  tx kill-server
+  ( cd "$HOME" && CLAUDE_CONFIG_DIR="$WORK" claude --resume "$A" >/dev/null 2>&1 3>&- & )
+  CLAUDE_DIR="$WORK" wait_until 10 claude_running "$A"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "already restored — all 1 session(s) in the snapshot are running"
+  refute_contains "$(launches)" "--resume $A"
 }

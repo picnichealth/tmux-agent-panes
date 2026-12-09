@@ -208,3 +208,201 @@ PY
   [ "$status" -eq 0 ]
   assert_contains "$(launches)" ":: attach $JOB"
 }
+
+# Background sessions that no pane attaches to, such as a /fork whose pane
+# never opened. A prompted pane beside it keeps the save from being skipped.
+paneless_bg_session() {
+  P="$(new_uuid)"; write_transcript "$P" "$HOME"
+  claude_window one "$P"
+  A="$(new_uuid)"; JOB="${A:0:8}"
+  write_transcript "$A" "$HOME"
+  start_bg_session "$A" "$JOB"
+}
+
+# One line for each background session in the snapshot: its session id, job,
+# name, directory and config directory, or - for none.
+snapshot_background() {
+  python3 - "$(snapshot)" <<'PY'
+import json, sys
+for b in json.load(open(sys.argv[1])).get("background", []):
+    print(b.get("session_id"), b.get("job_id"), b.get("name"), b.get("cwd"), b.get("config_dir") or "-")
+PY
+}
+snapshot_version() {
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("version", "none"))' "$(snapshot)"
+}
+
+# Run the Claude stub with the arguments given outside tmux, as in a plain
+# terminal, with no output, and with fd 3, which bats reads, closed.
+claude_outside_tmux() {
+  ( cd "$HOME" && claude "$@" >/dev/null 2>&1 3>&- & )
+}
+
+@test "save records a live background session that no pane attaches to, in format 4" {
+  paneless_bg_session
+  run tap save
+  [ "$status" -eq 0 ]
+  [ "$(snapshot_background)" = "$A $JOB forked $HOME -" ]
+  [ "$(snapshot_version)" = 4 ]
+  assert_contains "$output" "1 background session(s) with no pane"
+  # It isn't recorded as a pane too.
+  refute_contains "$(snapshot_panes)" "$A"
+}
+
+@test "save doesn't record a background session that a pane attaches to, and keeps the format it would have had" {
+  save_forked_pane
+  [ "$status" -eq 0 ]
+  [ -z "$(snapshot_background)" ]
+  [ "$(snapshot_version)" = 1 ]
+}
+
+@test "save doesn't record a background session whose process is gone, or has exited and wasn't reaped" {
+  paneless_bg_session
+  kill "$BG_PID"
+  wait_until 10 bg_session_gone
+  # Z's process has exited, and its parent hasn't reaped it.
+  Z="$(new_uuid)"; write_transcript "$Z" "$HOME"
+  start_zombie_session "$Z"
+  set_registry_field "$Z" kind bg
+  run tap save
+  [ "$status" -eq 0 ]
+  [ -z "$(snapshot_background)" ]
+  [ "$(snapshot_version)" = 1 ]
+}
+
+@test "restore opens a window in the tmux session 'background' that attaches to a live background session" {
+  paneless_bg_session
+  tap save >/dev/null
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" "$HOME :: attach $JOB"
+  refute_contains "$(launches)" "--resume $A"
+  [ "$(tx list-windows -t '=background:' -F '#{window_name}')" = forked ]
+  assert_contains "$output" "restored 2 window(s) (1 for a background session)"
+  # The window counts toward the settle time.
+  run tap save
+  assert_contains "$output" "still settling"
+}
+
+@test "restore resumes a saved background session whose process is gone, in its directory" {
+  paneless_bg_session
+  tap save >/dev/null
+  tx kill-server
+  kill "$BG_PID"
+  wait_until 10 bg_session_gone
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" "$HOME :: --resume $A"
+  refute_contains "$(launches)" "attach"
+  [ "$(tx list-windows -t '=background:' -F '#{window_name}')" = forked ]
+}
+
+@test "restore doesn't resume a saved background session that runs in a plain terminal, and names it" {
+  paneless_bg_session
+  tap save >/dev/null
+  tx kill-server
+  kill "$BG_PID"
+  wait_until 10 bg_session_gone
+  claude_outside_tmux --resume "$A"
+  wait_until 10 claude_running "$A"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "claude background session 'forked' ($A)"
+  refute_contains "$(launches)" "$A"
+  refute_contains "$(launches)" "attach"
+}
+
+@test "restore --session restores the background sessions only under the name background" {
+  paneless_bg_session
+  tap save >/dev/null
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore --session work
+  [ "$status" -eq 0 ]
+  refute_contains "$(launches)" "attach"
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+  run tap restore --session background
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" ":: attach $JOB"
+  refute_contains "$(launches)" "--resume $P"
+}
+
+@test "list marks a saved background session" {
+  paneless_bg_session
+  tap save >/dev/null
+  run tap list
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "1 background session"
+  assert_contains "$output" "${A:0:8}  forked  (background)"
+}
+
+@test "doctor warns about a live background session that no pane attaches to, with the command that opens it" {
+  paneless_bg_session
+  tap save >/dev/null
+  run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "1 live Claude background session(s) have no pane"
+  assert_contains "$output" "claude attach $JOB"
+  assert_contains "$output" "all 2 live session(s) appear in a snapshot"
+  doctor_json
+  assert_warning background_session_no_pane
+  [ "$(jget schema)" = 1 ]
+  assert_contains "$(jmessage warnings background_session_no_pane)" "claude attach $JOB"
+
+  # One that a pane attaches to isn't reported.
+  tx new-window -d -t work -n forked -c "$HOME" "claude attach $JOB"
+  wait_until 10 attach_running "$JOB"
+  run tap doctor
+  refute_contains "$output" "background session(s) have no pane"
+}
+
+@test "restore resumes a background session whose process has exited and wasn't reaped, rather than attach to it" {
+  P="$(new_uuid)"; write_transcript "$P" "$HOME"
+  claude_window one "$P"
+  tap save >/dev/null
+  # Z's background process has exited, and its parent hasn't reaped it, so
+  # its entry still names a process with the right start time.
+  Z="$(new_uuid)"; write_transcript "$Z" "$HOME"
+  start_zombie_session "$Z"
+  set_registry_field "$Z" kind bg
+  set_registry_field "$Z" jobId "${Z:0:8}"
+  python3 - "$(snapshot)" "$Z" "$HOME" <<'PY'
+import json, sys
+path, sid, home = sys.argv[1:4]
+d = json.load(open(path))
+d["version"] = 4
+d["background"] = [{"session_id": sid, "job_id": sid[:8], "name": "zombie", "cwd": home}]
+json.dump(d, open(path, "w"))
+PY
+  tx kill-server
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$(launches)" "$HOME :: --resume $Z"
+  refute_contains "$(launches)" "attach"
+}
+
+@test "save records a live background session with no prompt yet, and doctor agrees" {
+  P="$(new_uuid)"; write_transcript "$P" "$HOME"
+  claude_window one "$P"
+  # A background session whose transcript has no prompt yet.
+  A="$(new_uuid)"; JOB="${A:0:8}"
+  write_transcript "$A" "$HOME" unprompted
+  start_bg_session "$A" "$JOB"
+  run tap save
+  [ "$status" -eq 0 ]
+  [ "$(snapshot_background)" = "$A $JOB forked $HOME -" ]
+  run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "all 2 live session(s) appear in a snapshot"
+}

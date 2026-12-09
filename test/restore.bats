@@ -51,9 +51,215 @@ launches() { cat "$HOME/stub-launches.log"; }
 
   run tap restore
   [ "$status" -eq 0 ]
-  assert_contains "$output" "already restored — all 2 session(s) in the snapshot are running"
+  # Each session that is running is named, below the count.
+  [ "$output" = "already restored — all 2 session(s) in the snapshot are running:
+  claude session 'session-${A%%-*}' ($A)
+  claude session 'session-${B%%-*}' ($B)
+If one of them was still exiting, run tmux-agent-panes restore again within 2 minutes to resume it.
+After that, a save replaces the snapshot. Then use restore --at with the newest generation from before this restore, which list --all shows." ]
   [ ! -s "$HOME/stub-launches.log" ]
   [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
+  # The restore started the settle time, as the advice says.
+  run tap save
+  assert_contains "$output" "still settling"
+}
+
+# Run the Claude stub with the arguments given outside tmux, as in a plain
+# terminal, with no output, and with fd 3, which bats reads, closed.
+claude_outside_tmux() {
+  ( cd "$HOME" && claude "$@" >/dev/null 2>&1 3>&- & )
+}
+
+@test "restore doesn't resume a Claude session that runs outside tmux, or on another tmux server" {
+  A="$(new_uuid)"; B="$(new_uuid)"; C="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"; write_transcript "$C" "$HOME"
+  claude_window one "$A"
+  claude_window two "$B"
+  claude_window three "$C"
+  tap save >/dev/null
+  tx kill-server
+  # A runs in a plain terminal, and B on another tmux server. Each registers
+  # itself in the registry, as Claude Code does wherever it runs.
+  claude_outside_tmux --resume "$A"
+  tmux -L tap-other new-session -d -s elsewhere -c "$HOME" "claude --resume $B"
+  wait_until 10 claude_running "$A"
+  wait_until 10 claude_running "$B"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "(2 session(s) already running)"
+  # The sessions that are running are named before the windows are built.
+  assert_contains "$output" "already running, so not resumed:
+  claude session 'session-${A%%-*}' ($A)
+  claude session 'session-${B%%-*}' ($B)
+If one of them was still exiting, run tmux-agent-panes restore again within 2 minutes to resume it.
+After that, a save replaces the snapshot. Then use restore --at with the newest generation from before this restore, which list --all shows.
+"
+  wait_until 10 claude_running "$C"
+  assert_contains "$(cat "$HOME/stub-launches.log")" "--resume $C"
+  refute_contains "$(cat "$HOME/stub-launches.log")" "--resume $A"
+  refute_contains "$(cat "$HOME/stub-launches.log")" "--resume $B"
+}
+
+@test "a registry entry that no live process matches doesn't stop a resume" {
+  A="$(new_uuid)"; B="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  claude_window one "$A"
+  claude_window two "$B"
+  tap save >/dev/null
+  tx kill-server
+  # A's entry names a process that has exited. B's names a live process that
+  # started at another time, as when the pid went to a new process.
+  sleep 0 & gone=$!
+  wait "$gone"
+  sleep 300 3>&- & live=$!
+  python3 - "$HOME/.claude/sessions" "$gone" "$A" "$live" "$B" <<'PY'
+import json, os, sys
+d, gone, a, live, b = sys.argv[1:6]
+for pid, sid in ((gone, a), (live, b)):
+    json.dump({"pid": int(pid), "sessionId": sid, "name": "stale", "cwd": "",
+               "procStart": "1"}, open(os.path.join(d, pid + ".json"), "w"))
+PY
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  kill "$live" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "already running"
+  wait_until 10 claude_running "$A"
+  wait_until 10 claude_running "$B"
+}
+
+@test "restore resumes a Claude session whose process exits while restore waits for it" {
+  [ "$(uname)" = Linux ] || skip "restore reads a process's environment only on Linux"
+  A="$(new_uuid)"; B="$(new_uuid)"; C="$(new_uuid)"; D="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  write_transcript "$C" "$HOME"; write_transcript "$D" "$HOME"
+  # A's and D's processes ignore the hangup when their terminal closes, so
+  # they are still running when restore starts, as a real Claude Code process
+  # may be while it shuts down after the server dies. A is the pane's own
+  # process. D is the child of the pane's shell, which exits on the hangup,
+  # as when claude is typed at a prompt.
+  tx new-window -d -t work -n one -c "$HOME" "trap '' HUP; exec claude --resume $A"
+  wait_until 10 claude_running "$A"
+  tx new-window -d -t work -n four -c "$HOME" "bash -c \"trap '' HUP; exec claude --resume $D\"; true"
+  wait_until 10 claude_running "$D"
+  claude_window two "$B"
+  claude_window three "$C"
+  tap save >/dev/null
+  tx kill-server
+  # The first processes of A and D are still running, with no terminal, in no
+  # tmux server.
+  claude_running "$A"
+  claude_running "$D"
+  # C runs again, with no terminal, from a pane of another server that still
+  # runs. It counts as running.
+  tmux -L tap-other new-session -d -s elsewhere -c "$HOME" "setsid -f claude --resume $C; exec sleep 300"
+  wait_until 10 claude_running "$C"
+  : > "$HOME/stub-launches.log"
+  # A and D exit while restore waits for them.
+  kill_later 2 "$(session_pid "$A")" "$(session_pid "$D")"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "(1 session(s) already running)"
+  assert_contains "$output" "claude session 'session-${C%%-*}' ($C)"
+  assert_contains "$(launches)" "--resume $A"
+  assert_contains "$(launches)" "--resume $B"
+  refute_contains "$(launches)" "--resume $C"
+  assert_contains "$(launches)" "--resume $D"
+  # restore resumed A and D only after their first processes were killed.
+  wait_until 5 grep -qF -- "$KILLED" "$HOME/stub-launches.log"
+  [ "$(launch_line "$KILLED")" -lt "$(launch_line "--resume $A")" ]
+  [ "$(launch_line "$KILLED")" -lt "$(launch_line "--resume $D")" ]
+}
+
+@test "restore resumes a Claude session whose process exits while restore waits for another one" {
+  [ "$(uname)" = Linux ] || skip "restore reads a process's environment only on Linux"
+  A="$(new_uuid)"; B="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  # A's process ignores the hangup when its terminal closes, and keeps
+  # running, so restore waits the whole 5 seconds for it.
+  tx new-window -d -t work -n one -c "$HOME" "trap '' HUP; exec claude --resume $A"
+  wait_until 10 claude_running "$A"
+  claude_window two "$B"
+  tap save >/dev/null
+  tx kill-server
+  claude_running "$A"
+  # B runs again in a plain terminal, so it doesn't look like it is exiting,
+  # and it exits while restore waits for A.
+  start_reaped_session "$B"
+  : > "$HOME/stub-launches.log"
+  kill_later 2 "$(session_pid "$B")"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "(1 session(s) already running)"
+  assert_contains "$output" "claude session 'session-${A%%-*}' ($A)"
+  refute_contains "$output" "claude session 'session-${B%%-*}' ($B)"
+  refute_contains "$(launches)" "--resume $A"
+  assert_contains "$(launches)" "--resume $B"
+}
+
+@test "restore doesn't resume a Claude session whose process outlives the tmux server it ran in and keeps running" {
+  [ "$(uname)" = Linux ] || skip "restore reads a process's environment only on Linux"
+  A="$(new_uuid)"; B="$(new_uuid)"; D="$(new_uuid)"; E="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  write_transcript "$D" "$HOME"; write_transcript "$E" "$HOME"
+  # A's and D's processes ignore the hangup when their terminal closes, and
+  # keep running, as an agent started with nohup does. A is the pane's own
+  # process. D is the child of the pane's shell.
+  tx new-window -d -t work -n one -c "$HOME" "trap '' HUP; exec claude --resume $A"
+  wait_until 10 claude_running "$A"
+  tx new-window -d -t work -n four -c "$HOME" "bash -c \"trap '' HUP; exec claude --resume $D\"; true"
+  wait_until 10 claude_running "$D"
+  claude_window two "$B"
+  claude_window five "$E"
+  tap save >/dev/null
+  tx kill-server
+  claude_running "$A"
+  claude_running "$D"
+  # E runs again, started with setsid from a pane of another server, so it has
+  # no terminal. That server then dies, and E keeps running.
+  tmux -L tap-other new-session -d -s elsewhere -c "$HOME" "setsid -f claude --resume $E; exec sleep 300"
+  wait_until 10 claude_running "$E"
+  tmux -L tap-other kill-server
+  claude_running "$E"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "(3 session(s) already running)"
+  assert_contains "$output" "claude session 'session-${A%%-*}' ($A)"
+  assert_contains "$output" "claude session 'session-${D%%-*}' ($D)"
+  assert_contains "$output" "claude session 'session-${E%%-*}' ($E)"
+  assert_contains "$output" "If one of them was still exiting, run tmux-agent-panes restore again within 2 minutes to resume it.
+After that, a save replaces the snapshot. Then use restore --at with the newest generation from before this restore, which list --all shows."
+  refute_contains "$(launches)" "--resume $A"
+  assert_contains "$(launches)" "--resume $B"
+  refute_contains "$(launches)" "--resume $D"
+  refute_contains "$(launches)" "--resume $E"
+  claude_running "$A"
+  claude_running "$D"
+  claude_running "$E"
+}
+
+@test "restore resumes a Claude session whose process has exited but not been reaped" {
+  A="$(new_uuid)"; B="$(new_uuid)"
+  write_transcript "$A" "$HOME"; write_transcript "$B" "$HOME"
+  claude_window one "$A"
+  claude_window two "$B"
+  tap save >/dev/null
+  tx kill-server
+  start_zombie_session "$A"
+  : > "$HOME/stub-launches.log"
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "already running"
+  assert_contains "$(launches)" "--resume $A"
+  assert_contains "$(launches)" "--resume $B"
 }
 
 # Start a process that looks like a running restore, a script named
@@ -474,6 +680,127 @@ PY2
   assert_contains "$(launches)" "--resume $B"
 }
 
+@test "a session name that tmux escapes comes back unchanged after each save and restore" {
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  # Backslashes, which tmux stores escaped. tmux 3.7 and later refuse a name
+  # with a tab or a control character, so the next test covers those.
+  tx new-session -d -s 'a\b\\c' -c "$HOME" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  name="$(tx list-sessions -F '#{session_name}' | grep -v '^work$')"
+  for round in 1 2; do
+    tap save >/dev/null
+    tx kill-server
+    run tap restore
+    [ "$status" -eq 0 ]
+    [ "$(tx list-sessions -F '#{session_name}')" = "$name" ]
+    wait_until 10 claude_running "$A"
+    clear_settling
+  done
+}
+
+@test "a window name that tmux escapes comes back unchanged after each save and restore" {
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  win="$(tx new-window -d -P -F '#{window_id}' -t work -n plain -c "$HOME" "claude --resume $A")"
+  wait_until 10 claude_running "$A"
+  # Named as a person names a window, with rename-window, which stores the
+  # name escaped on tmux 3.0 and later. tmux 3.7 and later also escape the
+  # name new-window -n gives, so there restore has to undo the escapes.
+  tx rename-window -t "$win" 'a\b\\c'
+  name="$(tx display-message -p -t "$win" '#{window_name}')"
+  for round in 1 2; do
+    tap save >/dev/null
+    tx kill-server
+    run tap restore
+    [ "$status" -eq 0 ]
+    [ "$(tx list-windows -a -F '#{window_name}')" = "$name" ]
+    wait_until 10 claude_running "$A"
+    clear_settling
+  done
+}
+
+@test "a saved name with an escaped tab and control character comes back, as saved where tmux refuses them" {
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  tx new-session -d -s plain -c "$HOME" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  # tmux 3.7 and later refuse a tab or a control character in a name, so
+  # there restore gives the name below as saved, and tmux escapes its
+  # backslashes.
+  # The probe's session holds no agent, so it isn't saved.
+  expected='a\tb\001c'
+  tx new-session -d -s $'probe\tname' 2>/dev/null || expected='a\\tb\\001c'
+  tap save >/dev/null
+  # The name tmux 3.2 to 3.6 report for a session named with a tab and a
+  # control character.
+  python3 - "$(snapshot)" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for s in d["sessions"]:
+    if s["name"] == "plain":
+        s["name"] = "a\\tb\\001c"
+json.dump(d, open(sys.argv[1], "w"))
+PY
+  tx kill-server
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(tx list-sessions -F '#{session_name}')" = "$expected" ]
+  wait_until 10 claude_running "$A"
+}
+
+# Giving the saved name instead is for a name tmux refuses. After any other
+# failure, tmux 3.2 to 3.6 would store the saved name escaped again.
+@test "restore stops when tmux fails to make a session for a reason other than its name" {
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  tx new-session -d -s 'a\b' -c "$HOME" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  tap save >/dev/null
+  tx kill-server
+  # The first session restore makes fails once, as when the client reaches a
+  # server that is exiting.
+  local link="$BATS_TEST_TMPDIR/path-tools/tmux" real
+  real="$(readlink "$link")"
+  rm "$link"
+  cat > "$link" <<EOF
+#!/bin/sh
+case " \$* " in
+  *" new-session -d -P "*)
+    if [ ! -e "$BATS_TEST_TMPDIR/failed-once" ]; then
+      : > "$BATS_TEST_TMPDIR/failed-once"
+      echo "server exited unexpectedly" >&2
+      exit 1
+    fi ;;
+esac
+exec "$real" "\$@"
+EOF
+  chmod +x "$link"
+
+  run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "server exited unexpectedly"
+  refute_contains "$(tx list-sessions -F '#{session_name}' 2>/dev/null || true)" 'a\\\\b'
+}
+
+# tmux before 3.2 stores a name as given, so a saved name with its escapes
+# undone can be the name of another session.
+@test "on a tmux that stores names as given, restore gives the saved name when its unescaped form is taken" {
+  tx new-session -d -s 'probe\q'
+  [ "$(tx list-sessions -F '#{session_name}' | grep '^probe')" = 'probe\q' ] ||
+    skip "this tmux escapes a session's name"
+  A="$(new_uuid)"; write_transcript "$A" "$HOME"
+  tx new-session -d -s 'a\\b' -c "$HOME" "claude --resume $A"
+  wait_until 10 claude_running "$A"
+  tap save >/dev/null
+  tx kill-session -t '=a\\b'
+  # The name the saved one has with its escapes undone, held by a session
+  # with no agent.
+  tx new-session -d -s 'a\b'
+
+  run tap restore
+  [ "$status" -eq 0 ]
+  [ "$(tx list-sessions -F '#{session_name}' | grep '^a' | sort)" = "$(printf '%s\n' 'a\\b' 'a\b' | sort)" ]
+  wait_until 10 claude_running "$A"
+}
+
 @test "the attach command restore prints quotes the session's name" {
   A="$(new_uuid)"; write_transcript "$A" "$HOME"
   tx new-session -d -s 'my $(work)' -c "$HOME" "claude --resume $A"
@@ -587,7 +914,8 @@ PY
 @test "restore's messages print no control character from a saved name or directory" {
   # A session id with no transcript, so restore warns, naming the pane, and a
   # directory that is gone, beside a checkout that isn't. The session's own
-  # name is plain, because tmux 3.8 refuses one with a control character.
+  # name is plain, because tmux 3.7 and later refuse one with a control
+  # character.
   make_checkout
   write_snapshot_with_escapes "$(new_uuid)"
   python3 - "$(snapshot)" "$CHECKOUT" <<'PY'
@@ -607,8 +935,8 @@ PY
 }
 
 @test "restore writes each control character in a saved name as a space, as save does" {
-  # tmux 3.8 refuses a session name with a control character, so restore
-  # builds the session under the name save would have recorded.
+  # tmux 3.7 and later refuse a session name with a control character, so
+  # restore builds the session under the name save would have recorded.
   write_snapshot_with_escapes "$(new_uuid)"
   tx kill-server
 
@@ -668,6 +996,33 @@ PY
   run tap restore --at "$first"
   [ "$status" -eq 0 ]
   [ "$(grep -c -- '--resume' "$HOME/stub-launches.log")" -eq 2 ]
+}
+
+@test "restore's advice for a session that was still exiting follows the settle time, and names the generation it restored" {
+  save_pair
+  gen="$(ls "$(SNAPSHOT_DIR)" | grep '\.[0-9]\{8\}-[0-9]\{6\}\.json$' | head -1 | sed 's/^state\.//; s/\.json$//')"
+  tx kill-server
+  # B runs outside tmux, so restore leaves it out and builds A's window.
+  claude_outside_tmux --resume "$B"
+  wait_until 10 claude_running "$B"
+
+  run env TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES=5 "$TOOL" restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "If one of them was still exiting, run tmux-agent-panes restore again within 5 minutes to resume it."
+
+  tx kill-server
+  run tap restore --at "$gen"
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "  claude session 'session-${B%%-*}' ($B)
+If one of them was still exiting, run tmux-agent-panes restore --at $gen again to resume it."
+  refute_contains "$output" "within"
+
+  # With no settle time, saves don't wait, so the advice is to run restore
+  # again before the next save.
+  tx kill-server
+  run env TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES=0 "$TOOL" restore
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "run tmux-agent-panes restore again to resume it, before the next save."
 }
 
 @test "a window of eight panes is restored whole into a fresh session" {
