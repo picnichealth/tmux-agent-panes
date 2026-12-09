@@ -55,10 +55,13 @@ launches() { cat "$HOME/stub-launches.log"; }
   [ "$output" = "already restored — all 2 session(s) in the snapshot are running:
   claude session 'session-${A%%-*}' ($A)
   claude session 'session-${B%%-*}' ($B)
-If one of them was still exiting, run tmux-agent-panes restore again to resume it, before the next save.
-After that save, which replaces the snapshot, use restore --at with the newest generation from before this restore, which list --all shows." ]
+If one of them was still exiting, run tmux-agent-panes restore again within 2 minutes to resume it.
+After that, a save replaces the snapshot. Then use restore --at with the newest generation from before this restore, which list --all shows." ]
   [ ! -s "$HOME/stub-launches.log" ]
   [ "$(tx list-panes -s -t work | wc -l | tr -d ' ')" -eq 2 ]
+  # The restore started the settle time, as the advice says.
+  run tap save
+  assert_contains "$output" "still settling"
 }
 
 # Run the Claude stub with the arguments given outside tmux, as in a plain
@@ -1014,8 +1017,8 @@ PY
 If one of them was still exiting, run tmux-agent-panes restore --at $gen again to resume it."
   refute_contains "$output" "within"
 
-  # With no settle time, saves don't wait, so the advice is the one for a
-  # restore that built no window.
+  # With no settle time, saves don't wait, so the advice is to run restore
+  # again before the next save.
   tx kill-server
   run env TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES=0 "$TOOL" restore
   [ "$status" -eq 0 ]

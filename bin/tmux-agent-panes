@@ -318,7 +318,9 @@ PY_BIN="$(python3 -I -c 'import sys; print(sys.executable)' 2>/dev/null || true)
 # panes it creates launch Claude asynchronously, so their SessionStart hooks —
 # and the layout change from each split — land after restore has returned.
 # Saves are skipped for that window meanwhile, because a half-rebuilt window is
-# not a truthful snapshot of anything.
+# not a truthful snapshot of anything. A restore that finds every saved
+# session running, and builds nothing, starts it too, so that running restore
+# again within it resumes a session whose process was still exiting.
 RESTORE_SETTLE_MINUTES="${TMUX_AGENT_PANES_RESTORE_SETTLE_MINUTES:-2}"
 
 # How many generations to keep per snapshot. Age is deliberately NOT part of
@@ -3344,9 +3346,10 @@ PY
 # A generation doesn't change, so the advice for one holds until the
 # generation is pruned. The snapshot is replaced by the next save that runs
 # after the restore settles, and it then holds only what runs in this
-# server. $3 is 1 when restore builds windows, which starts the settle time,
-# RESTORE_SETTLE_MINUTES, during which saves leave the snapshot alone. With
-# no window built, or no settle time, the next save can come at once.
+# server. Every restore that gets this far starts the settle time,
+# RESTORE_SETTLE_MINUTES, during which saves leave the snapshot alone, one
+# that builds no window included. With no settle time, the next save can come
+# at once.
 print_running_sessions() {
   local settle="$RESTORE_SETTLE_MINUTES" unit=minutes
   printf '%s' "$1"
@@ -3355,7 +3358,7 @@ print_running_sessions() {
     return 0
   fi
   case "$settle" in '' | *[!0-9]*) settle=0 ;; *) settle="$((10#$settle))" ;; esac
-  if [ "$3" = 1 ] && [ "$settle" -gt 0 ]; then
+  if [ "$settle" -gt 0 ]; then
     [ "$settle" -ne 1 ] || unit=minute
     echo "If one of them was still exiting, run tmux-agent-panes restore again within $settle $unit to resume it."
     echo "After that, a save replaces the snapshot. Then use restore --at with the newest generation from before this restore, which list --all shows."
@@ -3434,14 +3437,22 @@ cmd_restore() {
   done
 
   if [ -z "$plan_rows" ]; then
+    # Nothing is built, but the settle time starts all the same, so that a
+    # session left out because its process was still exiting can be resumed
+    # by running restore again within it. Without it, the next save would
+    # replace the snapshot with one that no longer holds the session.
+    if [ "$skipped" -gt 0 ]; then
+      mkdir -p "$SNAP_DIR"
+      : > "$(restore_marker "$STATE_NAME")"
+    fi
     if [ "$skipped" -gt 0 ] && [ -n "$left_note" ]; then
       echo "already restored — $skipped session(s) in the snapshot are running ($left_note):"
-      print_running_sessions "$running" "$at" 0
+      print_running_sessions "$running" "$at"
       return 0
     fi
     if [ "$skipped" -gt 0 ]; then
       echo "already restored — all $skipped session(s) in the snapshot are running:"
-      print_running_sessions "$running" "$at" 0
+      print_running_sessions "$running" "$at"
       return 0
     fi
     [ "$unlisted" -eq 0 ] ||
@@ -3454,7 +3465,7 @@ cmd_restore() {
   # at the end and doesn't print its summary.
   if [ "$skipped" -gt 0 ]; then
     echo "already running, so not resumed:"
-    print_running_sessions "$running" "$at" 1
+    print_running_sessions "$running" "$at"
   fi
 
   # Mark the restore in flight so the saves the next few seconds will trigger —
