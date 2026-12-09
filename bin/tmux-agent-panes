@@ -32,7 +32,8 @@
 #     antigravity_hook_missing grok_hook_via_claude grok_hook_via_cursor
 #     grok_hooks_managed_only timer_not_running opted_out
 #     no_snapshot_dir snapshot_missing legacy_snapshots sessions_outside_tmux
-#     sessions_not_in_snapshot_opted_out lock_scan_failed
+#     sessions_not_in_snapshot_opted_out background_session_no_pane
+#     lock_scan_failed
 #
 # ONE snapshot describes the whole state: every tmux session that holds agent
 # panes, its windows, and the panes in them. save replaces it, restore puts it
@@ -175,7 +176,7 @@ VERSION="0.4.0"
 # The newest snapshot format this copy reads. save writes format 1 unless the
 # snapshot holds something a copy that reads only format 1 would bring back
 # wrong. cmd_save, where a snapshot is written, has the rules.
-SNAPSHOT_VERSION=3
+SNAPSHOT_VERSION=4
 
 SNAP_DIR="${TMUX_AGENT_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
 # Overridable so the resolution logic can be exercised against a fixture
@@ -1065,6 +1066,73 @@ live_bg_job_for_session() {
     printf '%s' "$job"
     return 0
   done < <(bg_entries_for_session "$1")
+  return 0
+}
+
+# The job of registry file $1 when it is a background session's entry in the
+# file named after its own pid, $2, or fail. The job is the entry's jobId, or
+# else the first 8 characters of its session id, as bg_pids_for_job matches
+# it. Only an alphanumeric job is printed, because restore and doctor put it
+# on a command line.
+bg_entry_job() {
+  "$PY_BIN" -I -c '
+import json, re, sys
+try:
+    e = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+if not isinstance(e, dict) or e.get("kind") != "bg" or str(e.get("pid")) != sys.argv[2]:
+    sys.exit(1)
+job = str(e.get("jobId") or str(e.get("sessionId") or "")[:8])
+if not re.fullmatch(r"[0-9A-Za-z]+", job):
+    sys.exit(1)
+print(job)' "$1" "$2" 2>/dev/null
+}
+
+# Print "<session id><US><job><US><name><US><directory><US><config
+# directory>" for each live Claude background session whose id isn't in $1,
+# a space-delimited list with a space at each end. The default registry is
+# read, and then the registry of each listed config directory, whose path is
+# the last field, as the list spells it. save records these sessions, which
+# no pane of the server attaches to, and restore opens a window for each.
+#
+# A background session, such as a /fork's, runs under Claude Code's
+# background service, and its entry, kind "bg", records no tmux pane, parent
+# session or pane. Its entry counts when it is in the file named after its own
+# pid, and registry_session_for_pid finds that the pid and the start time
+# match a live process that hasn't exited. That process can run outside every
+# pane, so it isn't waited for as pids_running waits for one whose tmux
+# server died.
+#
+# Only a session whose transcript has a prompt is printed, as a pane needs one
+# to count toward a save. Whether Claude Code keeps background entries for
+# sessions that were never prompted isn't known. A session with two live
+# entries is printed once. The directory is where the session was launched,
+# from its transcript, or else the one its entry names.
+paneless_bg_sessions() {
+  local skip="$1" cdir rdir rf pid job info sid name cwd lcwd us=$'\x1f'
+  for cdir in "" ${EXTRA_DIRS[@]+"${EXTRA_DIRS[@]}"}; do
+    rdir="$REGISTRY_DIR"
+    [ -z "$cdir" ] || rdir="$cdir/sessions"
+    for rf in "$rdir"/*.json; do
+      [ -f "$rf" ] || continue
+      pid="$(basename "$rf" .json)"
+      case "$pid" in '' | *[!0-9]*) continue ;; esac
+      [ -n "$(proc_start_of "$pid")" ] || continue
+      job="$(bg_entry_job "$rf" "$pid")" || continue
+      info="$(in_claude_dir "$cdir" registry_session_for_pid "$pid" 2>/dev/null)" || continue
+      ! process_exited "$pid" || continue
+      sid="${info%%"$us"*}"
+      [[ "$sid" =~ ^$UUID_RE$ ]] || continue
+      case "$skip" in *" $sid "*) continue ;; esac
+      skip="$skip$sid "
+      agent_claude_has_activity "$sid" "$cdir" || continue
+      IFS="$us" read -r _ name cwd _ <<<"$info"
+      lcwd="$(agent_claude_launch_cwd "$sid" "$cdir" 2>/dev/null || true)"
+      [ -z "$lcwd" ] || cwd="$lcwd"
+      printf '%s\n' "$sid$us$job$us$name$us$cwd$us$cdir"
+    done
+  done
   return 0
 }
 
@@ -2527,6 +2595,9 @@ cmd_save() {
   prev_repos="$(snapshot_repos "$SNAP_DIR/$STATE_NAME.json" 2>/dev/null || true)"
 
   local rows="" total=0 unresolved=0 unidentified=0 substantive=0 isolated=0 ambiguous=0
+  # The session id of each Claude pane, so that a background session one of
+  # them attaches to isn't recorded again as a background session.
+  local pane_sids=" "
   local pane_path pane_title agent cpid tool uuid sname scwd sstatus cfg info info_rc active lcwd lcwd_rc live_cwd srepo
   while IFS=$'\t' read -r sess widx pane_id pane_pid group pane_title; do
     [ -n "$pane_pid" ] || continue
@@ -2542,6 +2613,7 @@ cmd_save() {
     pane_path="$(pane_path_of "$pane_id")"
     uuid="" sname="" scwd="" sstatus="" cfg="" info="" info_rc=0
     info="$("agent_${tool}_session_for_pid" "$cpid" "$pane_title" "$pane_path")" || info_rc=$?
+    [ "$tool" != claude ] || [ -z "${info%%$'\x1f'*}" ] || pane_sids+="${info%%$'\x1f'*} "
     # Only the Claude kind returns 3 and 4 today, for a pane on a config
     # directory that is neither the default nor listed, and for one that two
     # config directories hold.
@@ -2658,6 +2730,24 @@ cmd_save() {
     return 0
   fi
 
+  # Each live Claude background session that no pane of the server attaches
+  # to, such as a /fork whose pane never opened. tmux lists no pane for it, so
+  # the walk above can't find it. It is recorded beside the sessions, as a
+  # tab-delimited row of its own, and restore opens a window for it. It
+  # doesn't count toward the skips above: a server with no agent pane, or only
+  # fresh ones, is skipped as before.
+  local bg_rows="" bg_count=0 bg_line bg_sid bg_job bg_name bg_cwd bg_cfg
+  while IFS= read -r bg_line; do
+    [ -n "$bg_line" ] || continue
+    IFS=$'\x1f' read -r bg_sid bg_job bg_name bg_cwd bg_cfg <<<"$bg_line"
+    row=""
+    for field in "$bg_sid" "$bg_job" "$bg_name" "$bg_cwd" "$bg_cfg"; do
+      row+="${row:+$'\t'}$(sanitize_field "$field")"
+    done
+    bg_rows+="$row"$'\n'
+    bg_count=$((bg_count + 1))
+  done < <(paneless_bg_sessions "$pane_sids")
+
   acquire_snapshot_lock "$STATE_NAME" ||
     die "timed out waiting for the snapshot lock ($SNAP_DIR/$STATE_NAME.lock) — remove it if no save is running"
 
@@ -2706,13 +2796,17 @@ cmd_save() {
   #   copy that reads only those knows Claude and Codex, and can start any
   #   other pane as Claude. So a snapshot with a pane of a later kind is
   #   format 3.
+  # - Format 4 adds "background", a list of the Claude background sessions
+  #   that no pane attaches to. A copy that reads only formats 1 to 3 would
+  #   ignore it and leave those sessions out of a restore without a word, so
+  #   a snapshot that holds one is format 4.
   # - A snapshot with no "version" is version 1. Every snapshot written before
   #   the field existed has that format.
   # - restore and list refuse a snapshot newer than this copy reads, and say to
   #   update. save still writes over one, deliberately: the newer copy wrote a
   #   generation of each change it saved, so the newer file isn't lost, and a
   #   save that refused would leave the timer saving nothing.
-  TAP_LAYOUTS="$layouts" TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
+  TAP_LAYOUTS="$layouts" TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_BACKGROUND="$bg_rows" \
     "$PY_BIN" -I - "$staged" "$rowsfile" <<'PY'
 import json, os, re, sys, tempfile
 out, rowsfile = sys.argv[1:3]
@@ -2757,9 +2851,23 @@ for line in open(rowsfile).read().split("\n"):
         pane["config_dir"] = config_dir
     win["panes"].append(pane)
 
+# Sorted by session id, so a save that finds the same sessions writes the
+# same file, whatever order the registry lists them in.
+background = []
+for line in sorted(os.environ.get("TAP_BACKGROUND", "").split("\n")):
+    if not line.strip():
+        continue
+    sid, job, name, cwd, config_dir = [clean(f) for f in (line.split("\t") + [""] * 5)[:5]]
+    record = {"session_id": sid, "job_id": job, "name": name or None, "cwd": cwd}
+    if config_dir:
+        record["config_dir"] = config_dir
+    background.append(record)
+
 newest = int(os.environ["TAP_SNAPSHOT_VERSION"])
 saved_panes = [p for ws in sessions.values() for w in ws.values() for p in w["panes"]]
-if any(p["tool"] not in ("claude", "codex") for p in saved_panes):
+if background:
+    version = 4
+elif any(p["tool"] not in ("claude", "codex") for p in saved_panes):
     version = 3
 elif any("config_dir" in p for p in saved_panes):
     version = 2
@@ -2769,6 +2877,10 @@ state = {"version": min(newest, version), "sessions": [
     {"name": s, "windows": [w for _, w in sorted(ws.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)]}
     for s, ws in sorted(sessions.items())
 ]}
+# Written only when there is one, so a snapshot without one is the same as
+# before.
+if background:
+    state["background"] = background
 
 # Atomic: concurrent SessionStart hooks must not read a half-written file.
 d = os.path.dirname(out)
@@ -2783,9 +2895,11 @@ PY
   win_count="$("$PY_BIN" -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(s["windows"]) for s in d["sessions"]))' "$staged")"
   pane_count="$("$PY_BIN" -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(len(w["panes"]) for s in d["sessions"] for w in s["windows"]))' "$staged")"
 
+  local bg_note=""
+  [ "$bg_count" -eq 0 ] || bg_note=", and $bg_count background session(s) with no pane"
   if [ -f "$primary" ] && cmp -s "$staged" "$primary"; then
     rm -f "$staged"; release_snapshot_lock
-    echo "saved $pane_count pane(s) in $win_count window(s) -> $primary"
+    echo "saved $pane_count pane(s) in $win_count window(s)$bg_note -> $primary"
     echo "  (content unchanged — no new generation)"
     return 0
   fi
@@ -2796,7 +2910,7 @@ PY
   # layouts out of the undo history within hours.
   if [ -f "$primary" ] && snapshots_match_except_status "$staged" "$primary"; then
     mv -f "$staged" "$primary"; release_snapshot_lock
-    echo "saved $pane_count pane(s) in $win_count window(s) -> $primary"
+    echo "saved $pane_count pane(s) in $win_count window(s)$bg_note -> $primary"
     echo "  (only a pane status changed — no new generation)"
     return 0
   fi
@@ -2805,7 +2919,7 @@ PY
   write_generation "$primary" "$STATE_NAME" >/dev/null ||
     die "could not write a generation for the snapshot"
   release_snapshot_lock
-  echo "saved $pane_count pane(s) in $win_count window(s) -> $primary"
+  echo "saved $pane_count pane(s) in $win_count window(s)$bg_note -> $primary"
   [ "$unresolved" -eq 0 ] || echo "  ($unresolved pane(s) saved without a session id — see warnings)"
   prune_generations "$STATE_NAME"
 }
@@ -3258,21 +3372,24 @@ def by_hand(p):
     return f"cd {shlex.quote(cwd)} && {line}" if isinstance(cwd, str) and cwd else line
 
 
-def described(p):
+def described(p, background=False):
     """A pane that is running, as restore names it: its agent, its name or else
     its title, and its session id, each with its unprintable characters
-    escaped, so the description is one line."""
+    escaped, so the description is one line. A saved background session is
+    named as one."""
     label = p.get("name") or p.get("title") or ""
     named = f" '{shown(str(label))}'" if label else ""
-    return f"{shown(str(p.get('tool') or 'claude'))} session{named} ({shown(str(p.get('session_id')))})"
+    kind = " background" if background else ""
+    return f"{shown(str(p.get('tool') or 'claude'))}{kind} session{named} ({shown(str(p.get('session_id')))})"
 
 
-# First line is three counts: the panes skipped as already-live, the panes
-# skipped because their config directory is no longer listed, and the panes
-# skipped because their tool is no kind this copy knows. One line follows for
-# each pane skipped as already-live, describing it. The rest are the windows
-# to build. Emitting all of it on stdout rather than stderr keeps the whole
-# result in one command substitution.
+# First line is four counts: the panes skipped as already-live, the panes
+# skipped because their config directory is no longer listed, the panes
+# skipped because their tool is no kind this copy knows, and the windows for
+# background sessions, which come last. One line follows for each pane
+# skipped as already-live, describing it. The rest are the windows to build.
+# Emitting all of it on stdout rather than stderr keeps the whole result in
+# one command substitution.
 lines = []
 running = []
 skipped = 0
@@ -3330,7 +3447,39 @@ for sess in d.get("sessions", []):
                                   clean(win.get("name", "")), clean(win.get("layout", "")),
                                   str(len(win.get("panes", []))), *rows]))
 
-print(skipped, unlisted, unknown)
+# Each Claude background session that no pane attached to when it was saved,
+# such as a /fork whose pane never opened, gets a window of its own in the
+# tmux session named "background". The window is named after the session. Its
+# one pane is planned as a Claude pane, so agent_claude_plan_launch attaches
+# to the session while it runs in the background, and resumes it otherwise.
+# The rules on sessions that are already running apply to it as to a pane.
+# --session restores these only when it names "background".
+background = d.get("background") if not only or only == "background" else None
+bg_windows = 0
+for b in background if isinstance(background, list) else []:
+    if not isinstance(b, dict):
+        continue
+    sid = b.get("session_id") or ""
+    p = {"session_id": sid, "name": b.get("name"), "cwd": b.get("cwd"),
+         "title": b.get("name") or "", "tool": "claude", "config_dir": b.get("config_dir")}
+    if sid and sid in live:
+        skipped += 1
+        running.append(described(p, background=True))
+        continue
+    idx = config_index(p)
+    if idx is None:
+        unlisted += 1
+        print(f"  skip: background session '{shown(str(p['title']))}' was saved on config directory "
+              f"{shown(str(p.get('config_dir')))}, which {shown(os.environ.get('TAP_CONFIG_DIRS_FILE', 'the list'))} "
+              f"doesn't name — start it yourself: {shown(by_hand(p))}", file=sys.stderr)
+        continue
+    wname = b.get("name") or b.get("job_id") or str(sid)[:8]
+    row = "\x1f".join([clean(p.get(k) or "") for k in ("session_id", "name", "cwd")]
+                      + ["", clean(p["title"]), "claude", "", idx])
+    lines.append("\x1e".join(["background", "", clean(wname), "", "1", row]))
+    bg_windows += 1
+
+print(skipped, unlisted, unknown, bg_windows)
 for ln in running + lines:
     print(ln)
 
@@ -3420,11 +3569,12 @@ cmd_restore() {
     registry_live_sessions | while IFS= read -r sid; do printf '%s\t\n' "$sid"; done)"
   local plan
   plan="$(restore_plan "$file" "$live_map" "$only_session" "$listed")"
-  local skipped unlisted unknown left_note=""
-  read -r skipped unlisted unknown <<<"${plan%%$'\n'*}" || true
+  local skipped unlisted unknown background left_note=""
+  read -r skipped unlisted unknown background <<<"${plan%%$'\n'*}" || true
   case "$skipped" in ''|*[!0-9]*) skipped=0 ;; esac
   case "$unlisted" in ''|*[!0-9]*) unlisted=0 ;; esac
   case "$unknown" in ''|*[!0-9]*) unknown=0 ;; esac
+  case "$background" in ''|*[!0-9]*) background=0 ;; esac
   [ "$unlisted" -eq 0 ] || left_note="$unlisted pane(s) skipped for a config directory that is no longer listed"
   [ "$unknown" -eq 0 ] || left_note="${left_note:+$left_note, }$unknown pane(s) skipped for an agent this copy doesn't know"
   local plan_rows="" running="" n=0
@@ -3480,8 +3630,13 @@ cmd_restore() {
   # found or made are kept beside their saved names.
   local line sess sess_id widx wname layout saved_panes first_sess="" first_id="" placeholders="" made j given got
   local built=0 failed=0 sess_names=() sess_ids=()
+  # The windows for background sessions are the last $background rows, and
+  # bg_built counts those built, for the summary.
+  local rows_left bg_built=0
+  rows_left="$(printf '%s\n' "$plan_rows" | grep -c . || true)"
   while IFS= read -r line; do
     [ -n "$line" ] || continue
+    rows_left=$((rows_left - 1))
     # Split the whole row at once. Piping the tail through `tr` into a
     # `while read` doesn't work, because `printf '%s'` emits no trailing
     # newline, so `read` hits EOF and the loop body never runs.
@@ -3538,6 +3693,7 @@ cmd_restore() {
 
     if restore_one_window "$continue_busy" "$sess_id" "$wname" "$layout" "$saved_panes" "${panes[@]}"; then
       built=$((built + 1))
+      [ "$rows_left" -ge "$background" ] || bg_built=$((bg_built + 1))
     else
       failed=$((failed + 1))
       echo "  (incomplete: $(printable "$sess"):$widx '$(printable "$wname")')" >&2
@@ -3550,6 +3706,11 @@ cmd_restore() {
   done <<<"$placeholders"
 
   local summary="restored $built window(s)"
+  if [ "$bg_built" -eq 1 ]; then
+    summary="$summary (1 for a background session)"
+  elif [ "$bg_built" -gt 1 ]; then
+    summary="$summary ($bg_built for background sessions)"
+  fi
   [ "$skipped" -eq 0 ] || summary="$summary ($skipped session(s) already running)"
   [ -z "$left_note" ] || summary="$summary ($left_note)"
   [ "$failed" -eq 0 ] || summary="$summary, $failed failed"
@@ -3644,6 +3805,11 @@ def plural(n, word):
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
+class Snapshot(list):
+    """A snapshot's sessions, with its background sessions beside them."""
+    background = []
+
+
 def load(path):
     """The snapshot's sessions, or None for a format newer than this copy reads.
     The shell refuses a newer snapshot before this runs, so only a generation
@@ -3653,22 +3819,30 @@ def load(path):
     v = d.get("version", 1)
     if not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > SUPPORTED:
         return None
-    return d.get("sessions", [])
+    snap = Snapshot(d.get("sessions", []))
+    bg = d.get("background")
+    snap.background = [b for b in bg if isinstance(b, dict)] if isinstance(bg, list) else []
+    return snap
 
 
 def all_cwds(sessions):
     return [p.get("cwd", "") for s in sessions
-            for w in s.get("windows", []) for p in w.get("panes", [])]
+            for w in s.get("windows", []) for p in w.get("panes", [])] + [
+        b.get("cwd", "") for b in getattr(sessions, "background", [])]
 
 
 def headline(sessions, label):
     wins = sum(len(s.get("windows", [])) for s in sessions)
+    panes = sum(len(w.get("panes", [])) for s in sessions for w in s.get("windows", []))
+    bg = getattr(sessions, "background", [])
+    more = f", {plural(len(bg), 'background session')}" if bg else ""
     return (f"{label}  ·  {plural(len(sessions), 'session')}, "
-            f"{plural(wins, 'window')}, {plural(len(all_cwds(sessions)), 'pane')}")
+            f"{plural(wins, 'window')}, {plural(panes, 'pane')}{more}")
 
 
 def tree(sessions, common):
-    """Print one snapshot as a session > window > pane tree."""
+    """Print one snapshot as a session > window > pane tree, then its
+    background sessions."""
     for s in sessions:
         print(shown(s["name"]))
         windows = s.get("windows", [])
@@ -3713,6 +3887,22 @@ def tree(sessions, common):
                     # tree connectors are 3 wide each, then the 8-wide id field
                     # and its 2-space gutter.
                     print(f"{pad}{'   ' if plast else '│  '}{'':10}{tilde(cwd)}")
+    # The Claude background sessions that no pane attached to, which restore
+    # opens in windows of the tmux session "background".
+    bg = getattr(sessions, "background", [])
+    if bg:
+        print("background sessions with no pane, which restore opens in the tmux session 'background'")
+    for bi, b in enumerate(bg):
+        blast = bi == len(bg) - 1
+        sid = shown(str(b.get("session_id") or "")[:8]) or "—fresh—"
+        tag = "  (background)"
+        if b.get("config_dir"):
+            tag += f"  (config {tilde(str(b['config_dir']))})"
+        print(f"{'└─' if blast else '├─'} {sid:8}  {shown(str(b.get('name') or ''))}{tag}")
+        cwd = b.get("cwd", "")
+        if cwd and cwd != common:
+            # 13 spaces line the cwd up under the name, as for a pane.
+            print(f"{'   ' if blast else '│  '}{'':10}{tilde(str(cwd))}")
 
 
 saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(primary)))
@@ -5952,12 +6142,20 @@ cmd_doctor() {
     # checks that doctor counts it without waiting.
     # They are then split by whether the process is inside tmux, because the hook
     # skips a session that is not and its absence from a snapshot is not a fault.
+    # A background session is the exception. It is set aside, and once the
+    # panes are read it is either a session that a pane attaches to, which
+    # the pane already counts, or one that no pane attaches to, which save
+    # records wherever its process runs.
     # The socket of the tmux server doctor checks. A live session whose own
     # TMUX names another server is on a server that save doesn't record.
     local doctor_socket live_elsewhere="" pid_socket
     doctor_socket="$(tmux_cmd list-panes -a -F '#{socket_path}' 2>/dev/null | sed -n 1p || true)"
     local live_in_tmux="" live_outside="" unidentified_codex=0 unidentified_attach=0 unidentified_other="" rf pid info sid name cxpane_id cxpane cxpath cxtitle cxagent cxtool cxpid cxinfo
     local clpane clagent clpid cltool clrc rdir cdir live_rows="" live_pids bg start
+    # bg_live holds a line for each live background session: its session id,
+    # its job, its name and its config directory, joined by tabs. pane_sids
+    # holds the session id of each Claude pane, with a space at each end.
+    local bg_live="" pane_sids=" " bgjob
     # The default registry, then the registry of each listed config directory.
     # The guard on the array is for bash 3.2, as in cmd_list. Each line of
     # live_rows is a pid, 1 for a background session's entry or else 0, the
@@ -5975,19 +6173,31 @@ cmd_doctor() {
         sid="${info%%$'\x1f'*}"
         [ -n "$sid" ] || continue
         name="${info#*$'\x1f'}"; name="${name%%$'\x1f'*}"
-        bg=0
-        ! registry_entry_is_bg "$rf" || bg=1
-        live_rows="${live_rows}${pid}	${bg}	${start}	${sid}	${name:-(unnamed)}"$'\n'
+        bg=0 bgjob=""
+        if bgjob="$(bg_entry_job "$rf" "$pid")"; then
+          bg=1
+        elif ! registry_entry_is_bg "$rf"; then
+          bg=0
+        else
+          # A background entry whose job can't be read, or that is in the file
+          # of another pid, which no attach command can name.
+          bg=2
+        fi
+        live_rows="${live_rows}${pid}	${bg}	${start}	${sid}	${name:-(unnamed)}	${bgjob}	${cdir}"$'\n'
       done
     done
     live_pids=" $(printf '%s' "$live_rows" | awk -F '\t' '$2 == 0 { print $1 }' | sort -u | pids_running | tr '\n' ' ') "
-    while IFS=$'\t' read -r pid bg start sid name; do
+    while IFS=$'\t' read -r pid bg start sid name bgjob cdir; do
       [ -n "$pid" ] || continue
-      if [ "$bg" = 1 ]; then
+      if [ "$bg" != 0 ]; then
         # Asked after pids_running's wait, by the start time read before it,
         # so a process that exited or lost its pid during the wait doesn't
         # count.
         pid_runs_as "$pid" "$start" || continue
+        if [ "$bg" = 1 ]; then
+          bg_live="${bg_live}${sid}	${bgjob}	${name}	${cdir}"$'\n'
+          continue
+        fi
       else
         case "$live_pids" in *" $pid "*) ;; *) continue ;; esac
       fi
@@ -6074,6 +6284,7 @@ cmd_doctor() {
       clrc=0
       info="$(claude_session_for_pid "$clpid" 2>/dev/null)" || clrc=$?
       [ "$clrc" -ne 3 ] || continue
+      [ -z "${info%%$'\x1f'*}" ] || pane_sids+="${info%%$'\x1f'*} "
       # Status 5 is a pane whose config directory is unknown, which save
       # records with no id. No snapshot is expected to hold its session, so it
       # is counted by itself. A registry that Claude Code moved leaves every
@@ -6090,6 +6301,28 @@ cmd_doctor() {
       live_in_tmux="${live_in_tmux}${sid}	(unnamed)"$'\n'
     done < <(tmux_cmd list-panes -a -F '#{pane_pid}' 2>/dev/null || true)
 
+    # The live background sessions that no pane attaches to, as save finds
+    # them: one line each, of the session id, its name and the command that
+    # opens it in a pane, joined by tabs. save records each one, so each is
+    # expected in the snapshot, wherever its process runs. The command names
+    # the config directory as restore does, from the list.
+    local paneless="" bgline bgsid bgname bgcfg bgprefix
+    while IFS=$'\t' read -r bgsid bgjob bgname bgcfg; do
+      [ -n "$bgsid" ] || continue
+      case "$pane_sids" in *" $bgsid "*) continue ;; esac
+      bgprefix="claude"
+      if [ -n "$bgcfg" ]; then
+        for ((cfg_i = 0; cfg_i < ${#EXTRA_DIRS[@]}; cfg_i++)); do
+          [ "${EXTRA_DIRS[$cfg_i]}" = "$bgcfg" ] || continue
+          bgprefix="${EXTRA_CMDS[$cfg_i]}"
+          [ -n "$bgprefix" ] || bgprefix="env CLAUDE_CONFIG_DIR=$(shell_quote "$bgcfg") claude"
+        done
+      fi
+      bgline="${bgsid}	${bgname:-(unnamed)}	${bgprefix} attach ${bgjob}"
+      case $'\n'"$paneless" in *$'\n'"$bgsid	"*) continue ;; esac
+      paneless="${paneless}${bgline}"$'\n'
+    done <<<"$bg_live"
+
     # `|| py_rc=$?` matters: without it `set -e` ends the whole command at the
     # exit below, skipping the lock check and the summary in the one case doctor
     # exists to report.
@@ -6104,7 +6337,7 @@ cmd_doctor() {
         TAP_OPTED_OUT="$([ -e "$HOME/.claude/no-tmux-agent-panes" ] && echo 1 || echo 0)" \
         TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_CONFIG_DIRS="$listed" \
         TAP_UNKNOWN_CONFIG="$unknown_config" TAP_DOCTOR_JSON="$as_json" \
-        TAP_SNAP_DIR_EXISTS="$snap_dir_exists" \
+        TAP_SNAP_DIR_EXISTS="$snap_dir_exists" TAP_PANELESS="$paneless" \
         "$PY_BIN" -I - "$SNAP_DIR" <<'PY'
 import glob, json, os, re, shlex, sys, time
 snap_dir = sys.argv[1]
@@ -6175,6 +6408,10 @@ for f in primaries:
                         if not cfg.startswith('/') or (
                                 cfg not in config_dirs and os.path.realpath(cfg) not in config_dirs):
                             unlisted.append(cfg)
+        # The background sessions save recorded, which no pane attached to.
+        for b in d.get('background') or []:
+            if isinstance(b, dict) and b.get('session_id'):
+                saved_ids.add(b['session_id'])
     except Exception as err:
         unreadable.append((f, err))
 
@@ -6224,6 +6461,14 @@ def sessions(var):
     return out
 
 live, outside = sessions('TAP_LIVE_IN_TMUX'), sessions('TAP_LIVE_OUTSIDE')
+# The live background sessions that no pane attaches to. save records them,
+# so they are live sessions a snapshot is expected to hold.
+paneless = []
+for line in os.environ.get('TAP_PANELESS', '').split('\n'):
+    if line:
+        sid, name, command = (line.split('\t') + ['', ''])[:3]
+        paneless.append((sid, name, command))
+        live[sid] = name or '(unnamed)'
 # A background session with a pane attached to it is in tmux through that pane.
 outside = {k: v for k, v in outside.items() if k not in live}
 missing = {k: v for k, v in live.items() if k not in saved_ids}
@@ -6237,6 +6482,14 @@ unidentified_other = [k for k in os.environ.get('TAP_UNIDENTIFIED_OTHER', '').sp
 if not have_dir:
     missing, unidentified, unidentified_attach, unknown_config, unidentified_other = {}, 0, 0, 0, []
 
+if paneless:
+    # --json gives the command only. A name is free text, as below.
+    say(f"  --    {len(paneless)} live Claude background session(s) have no pane — restore opens each "
+        f"in a window of the tmux session 'background', or open one yourself:",
+        'warning', 'background_session_no_pane',
+        [f"          {command}" + ("" if as_json else
+                                   f"  # {''.join(c if c.isprintable() else repr(c)[1:-1] for c in name)}")
+         for _, name, command in paneless[:6]])
 if outside:
     say(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
         f"those on purpose, so a snapshot is not expected to hold them", 'warning', 'sessions_outside_tmux')
