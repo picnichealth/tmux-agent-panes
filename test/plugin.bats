@@ -130,7 +130,28 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "['SessionStart']" ]
   [ "${lines[1]}" = "1 False" ]
-  [ "${lines[2]}" = '1 "${CLAUDE_PLUGIN_ROOT}"/scripts/session-start 10' ]
+  [ "${lines[2]}" = '1 bash "${CLAUDE_PLUGIN_ROOT}/scripts/session-start" 10' ]
+}
+
+@test "the hooks.json command runs the hook through a shell, from a plugin root whose path holds a space" {
+  # Claude Code runs a hook's command through sh -c, and Grok runs a command
+  # that holds a space through sh -c too, once it has put the plugin's root in
+  # place of the variable.
+  root="$BATS_TEST_TMPDIR/pic nic/tmux-agent-panes"
+  copy_plugin "$root"
+  a="$(new_uuid)"; write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  command="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["hooks"]["SessionStart"][0]["hooks"][0]["command"])' "$REPO/hooks/hooks.json")"
+  run_hook env CLAUDE_PLUGIN_ROOT="$root" TMUX_AGENT_PANES_NO_TIMER=1 sh -c "$command"
+  [ "$HOOK_STATUS" -eq 0 ]
+  wait_until 20 no_hook_children
+  assert_contains "$(snapshot_panes)" "claude $a"
+  # Grok's form of the same command, with the root put in place.
+  rm "$(snapshot)"
+  run_hook env TMUX_AGENT_PANES_NO_TIMER=1 sh -c "${command//'${CLAUDE_PLUGIN_ROOT}'/$root}"
+  [ "$HOOK_STATUS" -eq 0 ]
+  wait_until 20 no_hook_children
+  assert_contains "$(snapshot_panes)" "claude $a"
 }
 
 @test "the hook does nothing outside tmux" {

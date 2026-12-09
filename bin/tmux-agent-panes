@@ -4612,10 +4612,12 @@ def is_save(handler, source_dir, plugin=None, root=None):
     runner/command.rs then runs a command through sh -c only when it holds a
     space, one of | & ; > < $, or starts with ~. Any other command is run as a
     path, from the hook file's directory when it is relative, and fails when
-    that path doesn't exist. So the plugin's command,
-    "${CLAUDE_PLUGIN_ROOT}"/scripts/session-start, which becomes
-    "<root>"/scripts/session-start with its quotes, runs only from a root
-    that holds such a character."""
+    that path doesn't exist. The plugin's command,
+    bash "${CLAUDE_PLUGIN_ROOT}/scripts/session-start", holds a space, so Grok
+    runs it through sh -c. The plugin in 0.4.0 and earlier ran
+    "${CLAUDE_PLUGIN_ROOT}"/scripts/session-start, which Grok runs as a path
+    that keeps its quotes, so it ran only from a root that holds such a
+    character."""
     command = handler.get("command")
     if handler.get("type") != "command" or not isinstance(command, str) or handler.get("args"):
         return False

@@ -980,31 +980,50 @@ PY
 
 # Install this repository as a Claude Code plugin, in directory $PLUGIN, as
 # Claude Code records an install from the picnicai marketplace, and enable it
-# in Claude Code's settings, or set it to $1.
+# in Claude Code's settings, or set it to $1. With PLUGIN_COMMAND set, the
+# plugin's hooks.json runs that command instead of the repository's.
 install_claude_plugin() {
   mkdir -p "$PLUGIN/.claude-plugin" "$PLUGIN/hooks"
   cp "$REPO/.claude-plugin/plugin.json" "$PLUGIN/.claude-plugin/"
   cp "$REPO/hooks/hooks.json" "$PLUGIN/hooks/"
+  if [ -n "${PLUGIN_COMMAND:-}" ]; then
+    python3 -c '
+import json, sys
+path, command = sys.argv[1:3]
+h = json.load(open(path))
+h["hooks"]["SessionStart"][0]["hooks"][0]["command"] = command
+json.dump(h, open(path, "w"))' "$PLUGIN/hooks/hooks.json" "$PLUGIN_COMMAND"
+  fi
   python3 -c 'import json, sys; json.dump({"version": 2, "plugins": {"tmux-agent-panes@picnicai": [{"scope": "user", "installPath": sys.argv[1], "version": "0.4.0"}]}}, open(sys.argv[2], "w"))' \
     "$PLUGIN" "$HOME/.claude/plugins/installed_plugins.json"
   printf '{"enabledPlugins": {"tmux-agent-panes@picnicai": %s}}\n' "${1:-true}" > "$HOME/.claude/settings.json"
 }
 
-@test "doctor counts the Claude Code plugin's save hook for Grok only where Grok can run its command" {
+@test "doctor counts the Claude Code plugin's save hook for Grok, which runs its command through a shell" {
   mkdir -p "$HOME/.grok" "$(SNAPSHOT_DIR)"
-  # Grok runs the plugins Claude Code enables. It runs the plugin's command,
-  # "<root>"/scripts/session-start, as a path rather than through a shell,
-  # because the command holds no space, and no file has that path.
+  # Grok runs the plugins Claude Code enables. The plugin's command holds a
+  # space, so Grok runs it through sh -c.
   PLUGIN="$HOME/.claude/plugins/cache/picnicai/tmux-agent-panes/0.4.0"
   install_claude_plugin
+  run tap doctor
+  assert_contains "$output" "ok    Grok save trigger installed in the tmux-agent-panes plugin (~/.claude/plugins/cache/picnicai/tmux-agent-panes/0.4.0/hooks/hooks.json)"
+  doctor_json
+  [ "$(jget hooks.grok)" = true ]
+
+  # A command with no space or shell character is run as a path, without a
+  # shell, so "<root>"/scripts/session-start keeps its quotes, and no file has
+  # that path.
+  rm -r "$HOME/.claude/plugins/cache"
+  PLUGIN_COMMAND='"${CLAUDE_PLUGIN_ROOT}"/scripts/session-start' install_claude_plugin
   doctor_json
   assert_warning grok_hook_missing
   [ "$(jget hooks.grok)" = false ]
 
-  # From a directory whose path holds a space, Grok runs it through a shell.
+  # From a directory whose path holds a space, Grok runs that command through
+  # a shell too.
   rm -r "$HOME/.claude/plugins/cache"
   PLUGIN="$HOME/.claude/plugins/cache/pic nic/tmux-agent-panes/0.4.0"
-  install_claude_plugin
+  PLUGIN_COMMAND='"${CLAUDE_PLUGIN_ROOT}"/scripts/session-start' install_claude_plugin
   run tap doctor
   assert_contains "$output" "ok    Grok save trigger installed in the tmux-agent-panes plugin (~/.claude/plugins/cache/pic nic/tmux-agent-panes/0.4.0/hooks/hooks.json)"
   doctor_json
