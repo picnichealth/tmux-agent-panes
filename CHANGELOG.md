@@ -6,6 +6,8 @@ Changes merged since the last release go under "Unreleased". A release renames t
 
 ## Unreleased
 
+## 0.5.0 (2026-12-09)
+
 **What can change for a script that calls the tool:**
 
 - `doctor` reads the Claude Code settings files that a session started in its directory loads. Run from a subdirectory of a checkout, it no longer reads the shared `.claude/settings.json` at the checkout's root, and it reads the local `.claude/settings.local.json` there. It also reads Claude Code's managed settings files, in `/etc/claude-code` on Linux and `/Library/Application Support/ClaudeCode` on macOS, which take precedence over the rest.
