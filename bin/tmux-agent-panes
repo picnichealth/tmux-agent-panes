@@ -39,6 +39,10 @@
 # panes, its windows, and the panes in them. save replaces it, restore puts it
 # back, and the two are exact inverses. Because the snapshot records the whole
 # state, a window you closed is absent from the next one and isn't rebuilt.
+# Beside the sessions, it records each live Claude background session that no
+# pane attaches to, such as a /fork whose pane never opened, and restore opens
+# a window for each one in the tmux session "background". See
+# paneless_bg_sessions.
 #
 # restore builds each window fresh and only then reapplies its saved layout, which
 # is what reproduces the window you lost. It behaves the same whether or not you
@@ -382,9 +386,11 @@ proc_start_of() {
 }
 
 # Whether a process is running inside tmux, read from its own environment.
-# `save` records only what `list-panes -a` returns, so a Claude session started
+# `save` records the panes `list-panes -a` returns, so a Claude session started
 # in a plain shell or an editor terminal is in no pane and can never reach a
-# snapshot — doctor uses this to avoid reporting those as missing. An
+# snapshot — doctor uses this to avoid reporting those as missing. A Claude
+# background session is the exception, which save records with no pane, and
+# doctor doesn't ask this about one. An
 # environment we cannot read counts as inside tmux, so an unknown case is still
 # reported rather than silently dropped.
 pid_in_tmux() {
@@ -1107,11 +1113,11 @@ print(job)' "$1" "$2" 2>/dev/null
 # pane, so it isn't waited for as pids_running waits for one whose tmux
 # server died.
 #
-# Only a session whose transcript has a prompt is printed, as a pane needs one
-# to count toward a save. Whether Claude Code keeps background entries for
-# sessions that were never prompted isn't known. A session with two live
-# entries is printed once. The directory is where the session was launched,
-# from its transcript, or else the one its entry names.
+# A session is printed whether or not its transcript has a prompt yet, as a
+# pane is recorded either way, and doctor counts every one as a live session
+# the snapshot should hold. A session with two live entries is printed once.
+# The directory is where the session was launched, from its transcript, or
+# else the one its entry names.
 paneless_bg_sessions() {
   local skip="$1" cdir rdir rf pid job info sid name cwd lcwd us=$'\x1f'
   for cdir in "" ${EXTRA_DIRS[@]+"${EXTRA_DIRS[@]}"}; do
@@ -1129,7 +1135,6 @@ paneless_bg_sessions() {
       [[ "$sid" =~ ^$UUID_RE$ ]] || continue
       case "$skip" in *" $sid "*) continue ;; esac
       skip="$skip$sid "
-      agent_claude_has_activity "$sid" "$cdir" || continue
       IFS="$us" read -r _ name cwd _ <<<"$info"
       lcwd="$(agent_claude_launch_cwd "$sid" "$cdir" 2>/dev/null || true)"
       [ -z "$lcwd" ] || cwd="$lcwd"

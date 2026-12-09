@@ -391,3 +391,18 @@ PY
   assert_contains "$(launches)" "$HOME :: --resume $Z"
   refute_contains "$(launches)" "attach"
 }
+
+@test "save records a live background session with no prompt yet, and doctor agrees" {
+  P="$(new_uuid)"; write_transcript "$P" "$HOME"
+  claude_window one "$P"
+  # A background session whose transcript has no prompt yet.
+  A="$(new_uuid)"; JOB="${A:0:8}"
+  write_transcript "$A" "$HOME" unprompted
+  start_bg_session "$A" "$JOB"
+  run tap save
+  [ "$status" -eq 0 ]
+  [ "$(snapshot_background)" = "$A $JOB forked $HOME -" ]
+  run tap doctor
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "all 2 live session(s) appear in a snapshot"
+}
