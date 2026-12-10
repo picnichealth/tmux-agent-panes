@@ -379,7 +379,7 @@ The warning codes:
 | `legacy_snapshots` | per-window snapshots from an old version are left over |
 | `sessions_outside_tmux` | live Claude sessions run outside tmux, where nothing saves them |
 | `sessions_not_in_snapshot_opted_out` | a live session in a tmux pane is in no snapshot while the opt-out marker exists, which turns saving off on purpose |
-| `background_session_no_pane` | a live Claude background session has no pane attached to it. `save` records it, and `restore` opens it in the tmux session `background`. The message gives the `claude attach <job>` command that opens it now |
+| `background_session_no_pane` | a live Claude background session has no pane attached to it. `save` records it, and `restore` opens it in the tmux session `background`. The message gives the `claude attach <job>` command that opens it now. For a session on a listed config directory with a launch command, it names the directory and leaves a placeholder where that launch command goes |
 | `lock_scan_failed` | doctor couldn't list the snapshot directory's lock directories, so whether a save left one behind is unknown |
 
 ## Testing

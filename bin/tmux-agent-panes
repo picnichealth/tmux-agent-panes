@@ -6364,7 +6364,11 @@ cmd_doctor() {
     # them: one line each, of the session id, its name and the command that
     # opens it in a pane, joined by tabs. save records each one, so each is
     # expected in the snapshot, wherever its process runs. The command names
-    # the config directory as restore does, from the list.
+    # the config directory as restore does, from the list. A directory's
+    # launch command can hold a secret, such as an API key, and the command is
+    # printed into `doctor --json`, which people paste into public issues. So
+    # for a directory with a launch command, the command names the directory
+    # and leaves a placeholder where the launch command goes.
     local paneless="" bgline bgsid bgname bgcfg bgprefix
     while IFS=$'\t' read -r bgsid bgjob bgname bgcfg; do
       [ -n "$bgsid" ] || continue
@@ -6373,8 +6377,11 @@ cmd_doctor() {
       if [ -n "$bgcfg" ]; then
         for ((cfg_i = 0; cfg_i < ${#EXTRA_DIRS[@]}; cfg_i++)); do
           [ "${EXTRA_DIRS[$cfg_i]}" = "$bgcfg" ] || continue
-          bgprefix="${EXTRA_CMDS[$cfg_i]}"
-          [ -n "$bgprefix" ] || bgprefix="env CLAUDE_CONFIG_DIR=$(shell_quote "$bgcfg") claude"
+          if [ -n "${EXTRA_CMDS[$cfg_i]}" ]; then
+            bgprefix="<the launch command listed for $(printable "${bgcfg/#$HOME/$tilde}")>"
+          else
+            bgprefix="env CLAUDE_CONFIG_DIR=$(shell_quote "$bgcfg") claude"
+          fi
         done
       fi
       bgline="${bgsid}	${bgname:-(unnamed)}	${bgprefix} attach ${bgjob}"
