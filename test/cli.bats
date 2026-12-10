@@ -269,7 +269,7 @@ PY
 # load before the current directory is searched, so no planted file shows that
 # a call there lacks -I.
 @test "every Python call in the scripts runs in isolated mode" {
-  run python_calls_without_isolation "$TOOL" "$DAEMON" "$REPO/scripts/session-start"
+  run python_calls_without_isolation "$TOOL" "$TOOL_LIB"/*.sh "$DAEMON" "$REPO/scripts/session-start"
   [ "$status" -eq 0 ]
   [ -z "$output" ]
 }
@@ -285,15 +285,15 @@ PY
     assert_contains "$output" "$new"
     [ "${#lines[@]}" -eq 1 ]
   done <<EOF
-$TOOL|"\$PY_BIN" -I "\$PY_DIR/cmd_save.py" "|"\$PY_BIN" - "
-$TOOL|"\$PY_BIN" -I "\$PY_DIR/cmd_save.py" "|"\$PY_BIN" "\$PY_DIR/cmd_save.py" "
-$TOOL|"\$PY_BIN" -I -c|"\${PY_BIN}" -c
-$TOOL|"\$PY_BIN" -I -c|\$PY_BIN -c
-$TOOL|python3 -I -c 'import sys; print(sys.executable)'|python3 -c 'import sys; print(sys.executable)'
+$TOOL_LIB/save.sh|"\$PY_BIN" -I "\$PY_DIR/cmd_save.py" "|"\$PY_BIN" - "
+$TOOL_LIB/save.sh|"\$PY_BIN" -I "\$PY_DIR/cmd_save.py" "|"\$PY_BIN" "\$PY_DIR/cmd_save.py" "
+$TOOL_LIB/sessions.sh|"\$PY_BIN" -I -c|"\${PY_BIN}" -c
+$TOOL_LIB/sessions.sh|"\$PY_BIN" -I -c|\$PY_BIN -c
+$TOOL_LIB/common.sh|python3 -I -c 'import sys; print(sys.executable)'|python3 -c 'import sys; print(sys.executable)'
 $DAEMON|python3 -I -c 'import os, sys, time|python3 <<<'import os, sys, time
 $DAEMON|python3 -I -c 'import os, sys, time|env -u TMUX LC_ALL=C python3 -c 'import os, sys, time
 $DAEMON|python3 -I -c 'import os, sys, time|xargs python3 -c 'import os, sys, time
-$TOOL|"\$PY_BIN" -I -c|"\$TIMEOUT_BIN" 10 "\$PY_BIN" -c
+$TOOL_LIB/sessions.sh|"\$PY_BIN" -I -c|"\$TIMEOUT_BIN" 10 "\$PY_BIN" -c
 $REPO/scripts/session-start|cd "\$HOME" 2>/dev/null|python3 "\$HOME/start.py" && cd "\$HOME" 2>/dev/null
 EOF
 }
@@ -304,7 +304,7 @@ EOF
 # any reason has to say so.
 @test "the isolated-mode check reads \$'...' strings, and fails on a file that ends inside a quote" {
   local copy="$BATS_TEST_TMPDIR/copy" tail
-  copy_with "$TOOL" "$copy" "python3 -I -c 'import sys" "printf '%s' \$'it\\'s'; python3 -c 'import sys"
+  copy_with "$TOOL_LIB/common.sh" "$copy" "python3 -I -c 'import sys" "printf '%s' \$'it\\'s'; python3 -c 'import sys"
   run python_calls_without_isolation "$copy"
   [ "$status" -eq 1 ]
   assert_contains "$output" "printf '%s' \$'it\\'s'; python3 -c"

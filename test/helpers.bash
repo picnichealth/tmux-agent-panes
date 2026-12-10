@@ -4,7 +4,9 @@
 
 REPO="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
 TOOL="$REPO/bin/tmux-agent-panes"
-# The files bin/tmux-agent-panes sources, and the Python they run.
+# The files bin/tmux-agent-panes sources, and the Python they run. The test
+# files read it.
+# shellcheck disable=SC2034
 TOOL_LIB="$REPO/lib/tmux-agent-panes"
 DAEMON="$REPO/bin/tmux-agent-panes-daemon"
 SOCK=tap-test

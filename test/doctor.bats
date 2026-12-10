@@ -1667,7 +1667,7 @@ age_by() {
 
 @test "every code doctor can report is listed in --help and the README" {
   code="$BATS_TEST_TMPDIR/code"
-  cat "$TOOL" "$TOOL_LIB"/py/*.py > "$code"
+  cat "$TOOL" "$TOOL_LIB"/*.sh "$TOOL_LIB"/py/*.py > "$code"
   codes="$(sed -n -E -e 's/.*say_(warn|info|warn_uncounted|info_under) ([a-z0-9_]+) ".*/\2/p' \
       -e "s/.*'(problem|warning)', '([a-z0-9_]+)'.*/\2/p" "$code" | sort -u)"
   # A pane with no session id, of a kind that has no check of its own, is
