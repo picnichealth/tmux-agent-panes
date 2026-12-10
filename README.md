@@ -1,11 +1,15 @@
-# tmux-agent-panes
+# tmux-agent-panes: preserve your cloud workspace's agents
 
-Snapshot every [Claude Code](https://code.claude.com/docs/en/overview), [Codex CLI](https://github.com/openai/codex), [Grok Build](https://docs.grok.com/build/overview) and [Antigravity CLI](https://antigravity.google/docs/cli-overview) pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.
+For working with terminal coding agents in Cloud workspaces. Agents ([Claude Code](https://code.claude.com/docs/en/overview), [Codex CLI](https://github.com/openai/codex), [Grok Build](https://docs.grok.com/build/overview) or [Antigravity CLI](https://antigravity.google/docs/cli-overview)) are run in [tmux](https://tmux.us/).
 
-Rebuilding a window of agent panes by hand means splitting each pane, remembering which session belonged where, and finding that session in the `/resume` picker. `tmux-agent-panes` does that for you.
+**`tmux-agent-panes` snapshots every agent pane in tmux, and put them back after a reboot or a dead tmux server, with each pane resuming its own session.**
+
+Previously, rebuilding a window of agent panes by hand means splitting each pane, remembering which session belonged where, and finding that session in the `/resume` picker. `tmux-agent-panes` does that for you, with **`tmux-agent-panes restore`**.
+
+## Interface
 
 ```
-tmux-agent-panes save                # snapshot the whole tmux state
+tmux-agent-panes save                # snapshot the whole tmux state (handled automatically by a hook)
 tmux-agent-panes list [--all]        # what is saved, and its generations
 tmux-agent-panes restore             # put it all back
 tmux-agent-panes doctor [--json]     # check that snapshotting is working
@@ -17,6 +21,8 @@ tmux-agent-panes doctor [--json]     # check that snapshotting is working
 - `ps` and `pgrep`, which most systems have, and which a minimal Linux container gets from procps. Without `pgrep`, `save` finds no agent in a pane and saves nothing, and `doctor` warns.
 - Linux or macOS
 - For the timer: `timeout` (GNU coreutils) or `gtimeout`. On macOS, `gtimeout` comes from Homebrew's `coreutils`.
+
+**Disclaimer:** This package has been mostly tested with Claude Code. Then, to lesser degrees, with Codex, Antigravity, etc.
 
 ## Install
 
