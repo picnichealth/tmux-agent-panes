@@ -147,13 +147,9 @@ cmd_doctor() {
     # on PATH while it switches to releases. Its content differs by design, so
     # what matters is the version it runs. The marker decides whether doctor
     # runs that script at all: a copy without it is never run.
-    local theirs tbin
-    tbin="$(command -v timeout || command -v gtimeout || true)"
-    if [ -n "$tbin" ]; then
-      theirs="$("$tbin" 10 "$onpath" --version 2>/dev/null || true)"
-    else
-      theirs="$("$onpath" --version 2>/dev/null || true)"
-    fi
+    # Limited, because a hand-off that hangs would otherwise hold doctor.
+    local theirs
+    theirs="$(run_limited 10 "$onpath" --version 2>/dev/null || true)"
     if [ "$theirs" = "tmux-agent-panes $VERSION" ]; then
       say_ok "PATH resolves tmux-agent-panes to a hand-off at $onpath, which runs this version ($VERSION)"
     else
@@ -561,7 +557,7 @@ cmd_doctor() {
   # doctor's server has panes. With TMUX_AGENT_PANES_SOCKET unset, also only
   # when the timer's server has none.
   timer_watches_another_server() {
-    local name out probe_bin
+    local name out
     [ -n "$daemon_pid" ] && [ -n "${TMUX:-}" ] && [ -f "$timer_server_file" ] || return 1
     [ "$(sed -n 1p "$timer_server_file" 2>/dev/null)" = "$daemon_pid" ] || return 1
     name="$(sed -n 2p "$timer_server_file" 2>/dev/null)"
@@ -586,14 +582,9 @@ cmd_doctor() {
     [ "$timer_path" != "$doctor_path" ] || return 1
     timer_server_differs=1
     [ -z "$TMUX_SOCKET" ] || return 0
-    # Bounded where timeout or gtimeout exists, because a server that has
-    # stopped answering would otherwise hold doctor.
-    probe_bin="$(command -v timeout || command -v gtimeout || true)"
-    if [ -n "$probe_bin" ]; then
-      out="$("$probe_bin" 10 env -u TMUX -u TMUX_PANE tmux -u -S "$timer_path" list-panes -a 2>/dev/null)" || out=""
-    else
-      out="$(env -u TMUX -u TMUX_PANE tmux -u -S "$timer_path" list-panes -a 2>/dev/null)" || out=""
-    fi
+    # Limited, because a server that has stopped answering would otherwise
+    # hold doctor.
+    out="$(run_limited 10 env -u TMUX -u TMUX_PANE tmux -u -S "$timer_path" list-panes -a 2>/dev/null)" || out=""
     [ -z "$out" ]
   }
   # Whether the timer can reach the tmux server it should: yes, no, or empty
@@ -637,9 +628,7 @@ cmd_doctor() {
     # checks are made in this shell, whose environment can differ from the one
     # Claude Code runs the hook in.
     local interval="${TMUX_AGENT_PANES_SYNC_INTERVAL:-300}"
-    if ! command -v timeout >/dev/null 2>&1 && ! command -v gtimeout >/dev/null 2>&1; then
-      say_warn timer_no_timeout_command "timer not running, and the plugin can't start it: neither timeout nor gtimeout is on PATH (install GNU coreutils)"
-    elif case "$interval" in '' | *[!0-9]*) true ;; *) [ "$interval" -lt 1 ] ;; esac; then
+    if case "$interval" in '' | *[!0-9]*) true ;; *) [ "$interval" -lt 1 ] ;; esac; then
       say_warn timer_bad_interval "timer not running, and the plugin can't start it: TMUX_AGENT_PANES_SYNC_INTERVAL is '$interval', not a whole number of seconds of 1 or more"
     else
       say_info timer_not_running "timer not running — the plugin starts it the next time a Claude Code session starts in a tmux pane"

@@ -46,10 +46,9 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y tmux
 
-      # coreutils provides gtimeout, which the timer needs on macOS.
-      - name: Install tmux, coreutils and bash (macOS)
+      - name: Install tmux and bash (macOS)
         if: runner.os == 'macOS'
-        run: brew install tmux coreutils bash
+        run: brew install tmux bash
 
       # `#!/usr/bin/env bash` finds whichever bash is first on PATH. The bash 5
       # job puts Homebrew's first, and the bash 3.2 job the system's.

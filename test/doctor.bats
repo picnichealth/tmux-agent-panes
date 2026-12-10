@@ -569,6 +569,23 @@ doctor_in_pane() { TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= tap doctor;
   assert_contains "$output" "'$SOCK' if it was started with tmux -L $SOCK"
 }
 
+@test "doctor stops its probe of the timer's tmux server when it hangs, with no timeout or gtimeout on PATH" {
+  doctor_limited_copy "$BATS_TEST_TMPDIR/limited" 2
+  env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
+  wait_until 10 timer_server_recorded
+  # A tmux that hangs for the probe, which names the timer's socket with -S,
+  # and runs the real tmux for every other call.
+  mkdir -p "$HOME/hanging-tmux"
+  printf '#!/bin/sh\ncase " $* " in *" -S "*) echo "$$" > "%s/probe.pid"; exec "%s" 60 ;; esac\nexec "%s" "$@"\n' \
+    "$HOME" "$(type -P sleep)" "$(type -P tmux)" > "$HOME/hanging-tmux/tmux"
+  chmod +x "$HOME/hanging-tmux/tmux"
+  TMUX="$(test_pane_tmux)" TMUX_AGENT_PANES_SOCKET= PATH="$HOME/hanging-tmux:$(path_without timeout gtimeout)" \
+    run run_limited 30 "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes" doctor
+  [ "$status" -ne 124 ]
+  assert_contains "$output" "which has no panes"
+  wait_until 5 bash -c "! kill -0 $(cat "$HOME/probe.pid") 2>/dev/null"
+}
+
 @test "doctor warns when the timer watches another server than TMUX_AGENT_PANES_SOCKET names" {
   # doctor itself runs with the variable set, so it reaches only that server.
   env -u TMUX_AGENT_PANES_SOCKET TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
@@ -987,6 +1004,32 @@ handoff_on_path() {
   refute_contains "$output" "DIFFERENT content"
 }
 
+# A copy of the scripts in directory $1, whose doctor gives each of its two
+# probes, of a hand-off's version and of the timer's tmux server, $2 seconds in
+# place of 10, so that a test of a probe that hangs waits seconds.
+doctor_limited_copy() {
+  mkdir -p "$1"
+  cp -R "$REPO/bin" "$REPO/lib" "$1/"
+  python3 -I - "$REPO/lib/tmux-agent-panes/doctor.sh" "$1/lib/tmux-agent-panes/doctor.sh" "$2" <<'PY'
+import sys
+src, dst, limit = sys.argv[1:4]
+text = open(src).read()
+for probe in (' 10 "$onpath" --version', ' 10 env -u TMUX'):
+    assert text.count(probe) == 1, probe
+    text = text.replace(probe, probe.replace(' 10 ', ' %s ' % limit))
+open(dst, "w").write(text)
+PY
+}
+
+@test "doctor stops a hand-off on PATH whose version check hangs, with no timeout or gtimeout on PATH" {
+  doctor_limited_copy "$BATS_TEST_TMPDIR/limited" 2
+  handoff_on_path "echo \"\$\$\" > '$HOME/handoff.pid'; exec '$(type -P sleep)' 60"
+  PATH="$HOME/pathbin:$(path_without timeout gtimeout)" run run_limited 30 "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes" doctor
+  [ "$status" -ne 124 ]
+  assert_contains "$output" "a copy that reported no version"
+  wait_until 5 bash -c "! kill -0 $(cat "$HOME/handoff.pid") 2>/dev/null"
+}
+
 @test "doctor doesn't run an unmarked copy on PATH, and warns that it differs" {
   mkdir -p "$HOME/pathbin"
   printf '#!/usr/bin/env bash\ntouch "%s/ran"\necho "tmux-agent-panes 0.0.0"\n' "$HOME" \
@@ -1000,12 +1043,6 @@ handoff_on_path() {
 @test "doctor warns when pgrep is missing" {
   PATH="$(path_without pgrep)" run tap doctor
   assert_contains "$output" "WARN  pgrep missing"
-}
-
-@test "doctor says why the plugin's timer can't start without timeout or gtimeout" {
-  install_plugin_records
-  PATH="$(path_without timeout gtimeout)" run tap doctor
-  assert_contains "$output" "WARN  timer not running, and the plugin can't start it: neither timeout nor gtimeout is on PATH"
 }
 
 @test "doctor says why the plugin's timer can't start with a bad interval" {
@@ -1293,8 +1330,6 @@ PY
 
 @test "doctor --json says why the plugin's timer can't start" {
   install_plugin_records
-  PATH="$(path_without timeout gtimeout)" doctor_json
-  assert_problem timer_no_timeout_command
   TMUX_AGENT_PANES_SYNC_INTERVAL=0 doctor_json
   assert_problem timer_bad_interval
 }
@@ -1765,7 +1800,7 @@ spaced_copy() {
   mkdir -p "$SPACED"
   cp -R "$REPO/bin" "$REPO/lib" "$SPACED/"
 }
-spaced_doctor() { "$TIMEOUT_BIN" 60 "$SPACED/bin/tmux-agent-panes" doctor; }
+spaced_doctor() { run_limited 60 "$SPACED/bin/tmux-agent-panes" doctor; }
 
 # The command after $1 on its line of $output, read back as a shell reads it,
 # must be the copy's daemon with the argument $2.

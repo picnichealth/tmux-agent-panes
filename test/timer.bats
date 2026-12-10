@@ -235,6 +235,7 @@ log_has() { daemon_log | grep -qF "$1"; }
 @test "stop ends a timer in the middle of a slow save at once, and the save with it" {
   slow="$BATS_TEST_TMPDIR/slow"
   mkdir -p "$slow/bin"
+  cp -R "$REPO/lib" "$slow/"
   cp "$DAEMON" "$slow/bin/"
   printf '#!/usr/bin/env bash\necho "$$" > "%s/save.pid"\nexec sleep 37\n' "$HOME" > "$slow/bin/tmux-agent-panes"
   chmod +x "$slow/bin/tmux-agent-panes"
@@ -267,9 +268,9 @@ log_has() { daemon_log | grep -qF "$1"; }
 @test "restart leaves a running timer alone when it couldn't start another" {
   TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
   first="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
-  PATH="$(path_without timeout gtimeout)" TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" restart
+  PATH="$(path_without tmux)" TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" restart
   [ "$status" -eq 0 ]
-  assert_contains "$output" "Neither 'timeout' nor 'gtimeout' is on PATH"
+  assert_contains "$output" "tmux is not installed"
   assert_contains "$output" "Leaving the running daemon alone (PID: $first)"
   kill -0 "$first"
   [ "$(timers_running)" -eq 1 ]
@@ -327,4 +328,64 @@ log_has() { daemon_log | grep -qF "$1"; }
     [ ! -e "$LOGFILE.trim" ] || echo "left $LOGFILE.trim"' _ "$DAEMON" "$log"
   [ "$status" -eq 0 ]
   [ "$output" = "5 6 7 " ]
+}
+
+@test "the timer starts and saves with no timeout or gtimeout on PATH" {
+  a="$(new_uuid)"
+  write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  PATH="$(path_without timeout gtimeout)" TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$DAEMON" start
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Daemon started"
+  wait_until 15 log_has "saved 1 pane(s)"
+}
+
+# A copy of the scripts in directory $1, whose timer gives the probe of the
+# tmux server $2 seconds and a save $3 seconds, so that a test of a probe or a
+# save that runs over waits seconds rather than a minute.
+limited_copy() {
+  mkdir -p "$1"
+  cp -R "$REPO/bin" "$REPO/lib" "$1/"
+  sed -e "s/^PROBE_LIMIT_SECONDS=10\$/PROBE_LIMIT_SECONDS=$2/" -e "s/^SAVE_LIMIT_SECONDS=60\$/SAVE_LIMIT_SECONDS=$3/" \
+    "$REPO/bin/tmux-agent-panes-daemon" > "$1/bin/tmux-agent-panes-daemon"
+}
+
+# True once every pid listed in file $1 is gone.
+all_gone() {
+  local pid
+  for pid in $(cat "$1"); do ! kill -0 "$pid" 2>/dev/null || return 1; done
+}
+
+@test "a probe of the tmux server that runs over is stopped and logged, and the next cycle runs" {
+  limited_copy "$BATS_TEST_TMPDIR/limited" 2 60
+  # A tmux that records its pid, then hangs.
+  mkdir -p "$HOME/hanging-tmux"
+  printf '#!/bin/sh\necho "$$" >> "%s/probe.pids"\nexec "%s" 60\n' "$HOME" "$(type -P sleep)" > "$HOME/hanging-tmux/tmux"
+  chmod +x "$HOME/hanging-tmux/tmux"
+  PATH="$HOME/hanging-tmux:$(path_without timeout gtimeout)" TMUX_AGENT_PANES_SYNC_INTERVAL=1 \
+    run "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  wait_until 15 log_has "the tmux server didn't answer within 2 seconds — skipping this cycle"
+  # A second probe is the next cycle, and by then the first has been stopped.
+  wait_until 15 bash -c "[ \"\$(wc -l < '$HOME/probe.pids')\" -ge 2 ]"
+  first="$(sed -n 1p "$HOME/probe.pids")"
+  wait_until 5 bash -c "! kill -0 $first 2>/dev/null"
+  "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes-daemon" stop >/dev/null
+  wait_until 5 all_gone "$HOME/probe.pids"
+}
+
+@test "a save that runs over is stopped and logged, and the next cycle runs" {
+  limited_copy "$BATS_TEST_TMPDIR/limited" 10 2
+  # A tool whose save records its pid, then hangs.
+  printf '#!/bin/sh\necho "$$" >> "%s/save.pids"\nexec "%s" 60\n' "$HOME" "$(type -P sleep)" \
+    > "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes"
+  PATH="$(path_without timeout gtimeout)" TMUX_AGENT_PANES_SYNC_INTERVAL=1 \
+    run "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  wait_until 15 log_has "save didn't finish within 2 seconds and was stopped"
+  wait_until 15 bash -c "[ \"\$(wc -l < '$HOME/save.pids')\" -ge 2 ]"
+  first="$(sed -n 1p "$HOME/save.pids")"
+  wait_until 5 bash -c "! kill -0 $first 2>/dev/null"
+  "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes-daemon" stop >/dev/null
+  wait_until 5 all_gone "$HOME/save.pids"
 }

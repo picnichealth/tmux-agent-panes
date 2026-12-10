@@ -10,7 +10,10 @@ TOOL="$REPO/bin/tmux-agent-panes"
 TOOL_LIB="$REPO/lib/tmux-agent-panes"
 DAEMON="$REPO/bin/tmux-agent-panes-daemon"
 SOCK=tap-test
-TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
+# The tool's run_limited, which tap and the helpers below use to limit how
+# long a command runs.
+# shellcheck source=lib/tmux-agent-panes/run-limited.sh
+. "$TOOL_LIB/run-limited.sh"
 
 # Give the test its own HOME and tmux socket directory, so nothing it does can
 # reach the user's tmux server, snapshots, Claude Code sessions or timer.
@@ -78,7 +81,7 @@ isolate() {
   # `#!/usr/bin/env bash`.
   local cmd found tools="$BATS_TEST_TMPDIR/path-tools"
   mkdir -p "$tools"
-  for cmd in bash tmux python3 git timeout gtimeout script; do
+  for cmd in bash tmux python3 git script; do
     found="$(type -P "$cmd" 2>/dev/null)" || continue
     case "$found" in /*) ln -s "$found" "$tools/$cmd" ;; esac
   done
@@ -181,9 +184,7 @@ cleanup() {
 tx() { tmux -L "$SOCK" "$@"; }
 
 # Run the tool with a time limit, so a hang fails the test instead of the run.
-tap() {
-  if [ -n "$TIMEOUT_BIN" ]; then "$TIMEOUT_BIN" 60 "$TOOL" "$@"; else "$TOOL" "$@"; fi
-}
+tap() { run_limited 60 "$TOOL" "$@"; }
 
 new_uuid() { python3 -c 'import uuid; print(uuid.uuid4())'; }
 
@@ -430,9 +431,9 @@ racy_mkdir() {
 # Run restore with a terminal for its output, which is when it attaches.
 restore_on_a_terminal() {
   if [ "$(uname -s)" = Darwin ]; then
-    "$TIMEOUT_BIN" 30 script -q /dev/null "$TOOL" restore
+    run_limited 30 script -q /dev/null "$TOOL" restore
   else
-    "$TIMEOUT_BIN" 30 script -qec "$TOOL restore" /dev/null
+    run_limited 30 script -qec "$TOOL restore" /dev/null
   fi
 }
 

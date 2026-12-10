@@ -6,6 +6,14 @@ Changes merged since the last release go under "Unreleased". A release renames t
 
 ## Unreleased
 
+- The tool no longer needs `timeout` or `gtimeout`. It sets its own time limits in bash, so on macOS it no longer needs Homebrew's coreutils. The timer starts without them, and still stops a save after 60 seconds and its check of the tmux server after 10. The plugin's hook now always limits its save to 60 seconds, where it used to run the save without a limit when neither command was installed. `doctor`'s two checks that run another program, of a hand-off's version and of the timer's tmux server, are always limited to 10 seconds.
+- When a save runs over its limit, the timer's log now says `save didn't finish within 60 seconds and was stopped`, where it said `save failed`.
+- `tmux-agent-panes-daemon` now needs the `lib/` directory beside its `bin/` directory, as `tmux-agent-panes` does. A copy of the daemon without it declines to start, and says that `lib/tmux-agent-panes/run-limited.sh` is missing.
+
+**What can change for a script that calls the tool:**
+
+- `doctor` no longer reports `timer_no_timeout_command`, the problem for a timer that couldn't start without `timeout` or `gtimeout`. `doctor --json` keeps `schema` 1.
+
 ## 0.5.2 (2026-12-10)
 
 - No change in what the commands do.

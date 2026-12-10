@@ -41,11 +41,7 @@ bg_session_gone() { ! kill -0 "$BG_PID" 2>/dev/null; }
 # registries, and on Linux nothing else reaches that path.
 without_environment() {
   local run_it='source "$1"; shift; claude_env_config_dir() { return 1; }; load_config_dirs; "$@"'
-  if [ -n "$TIMEOUT_BIN" ]; then
-    "$TIMEOUT_BIN" 60 bash -c "$run_it" _ "$TOOL" "$@"
-  else
-    bash -c "$run_it" _ "$TOOL" "$@"
-  fi
+  run_limited 60 bash -c "$run_it" _ "$TOOL" "$@"
 }
 
 # A prompted session on a listed directory and one on the default directory,
