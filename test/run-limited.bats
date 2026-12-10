@@ -182,6 +182,19 @@ SLEEP="$(type -P sleep)"
   done
 }
 
+# A status that arrives while a read times out can be split. The watcher's
+# timed read waits for the empty line before the status, which can't be split.
+# When a timeout drops that empty line, the status line that follows it is
+# read whole.
+@test "the watcher reads a status line that arrives in two pieces, or without the empty line before it" {
+  run bash -c '. "$1"; { "$2" 0.5; printf "\n4"; "$2" 1.5; printf "2\n"; } | run_limited_watch 10 "$$"' \
+    _ "$TOOL_LIB/run-limited.sh" "$SLEEP"
+  [ "$output" = 42 ]
+  run bash -c '. "$1"; { "$2" 1.5; printf "42\n"; } | run_limited_watch 10 "$$"' \
+    _ "$TOOL_LIB/run-limited.sh" "$SLEEP"
+  [ "$output" = 42 ]
+}
+
 # The watcher signals its group with `kill 0`, so a process group of its own
 # is what keeps the signals from the caller.
 @test "the watcher signals only a process group of its own" {

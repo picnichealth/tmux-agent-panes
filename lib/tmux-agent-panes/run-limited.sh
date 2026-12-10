@@ -96,7 +96,7 @@ run_limited() {
       {
         trap : TERM
         ( "$@" ) <&8 >&9 2>&7 7>&- 8<&- 9>&-
-        echo "$?"
+        printf '\n%s\n' "$?"
       } 2>/dev/null | run_limited_watch "$limit" "$caller" 7>&- 8<&- 9>&- &
       wait
     )"
@@ -114,11 +114,21 @@ run_limited() {
 # safely. The stderr of the subshell before it goes to /dev/null, so that
 # bash's "Terminated" and "Killed" notices for the command don't reach the
 # caller. The command's own stderr does.
+#
+# The subshell writes an empty line, then the status on a line of its own.
+# A read can time out partway through a line, as when the status arrives just
+# as the second ends: bash 5 then keeps the characters it read in the
+# variable, and bash 3.2 drops them, so the next read gets the rest of the
+# line. An empty line can't be split, so the watcher waits for it with
+# `read -t`, then reads the status line without a timeout, since it is
+# already in the pipe. If a timeout drops the empty line itself, the next
+# line read is the status.
 run_limited_watch() {
   local limit="$1" caller="$2" status ticks=0 overrun=0
   trap '' TERM PIPE
   while :; do
     if read -r -t 1 status; then
+      [ -n "$status" ] || read -r status
       printf '%s\n' "$status"
       return 0
     fi
