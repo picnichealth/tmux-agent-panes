@@ -6,6 +6,13 @@ Changes merged since the last release go under "Unreleased". A release renames t
 
 ## Unreleased
 
+## 0.5.1 (2026-12-10)
+
+**Fixes:**
+
+- `doctor` no longer warns `codex_hook_missing` when a Codex hook's command names its script through `${VAR:-default}`, such as `"${CODEX_HOME:-$HOME/.codex}/hooks/save-panes.sh"`. 0.5.0 didn't expand that form, so it didn't see that the hook runs the script.
+- `doctor`'s warning `background_session_no_pane` no longer prints a listed config directory's launch command, which can hold a secret. For a session on such a directory, the warning names the directory and leaves a placeholder where its launch command goes.
+
 ## 0.5.0 (2026-12-09)
 
 **What can change for a script that calls the tool:**
