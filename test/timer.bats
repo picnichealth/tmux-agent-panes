@@ -171,7 +171,7 @@ log_has() { daemon_log | grep -qF "$1"; }
   # A timer keeps the directory it was started in. Once that is a deleted
   # worktree, every save it starts fails to read its directory.
   mkdir -p "$BATS_TEST_TMPDIR/worktree"
-  cp -R "$REPO/bin" "$BATS_TEST_TMPDIR/worktree/"
+  cp -R "$REPO/bin" "$REPO/lib" "$BATS_TEST_TMPDIR/worktree/"
   ( cd "$BATS_TEST_TMPDIR/worktree" &&
     TMUX_AGENT_PANES_SYNC_INTERVAL=300 bin/tmux-agent-panes-daemon start >/dev/null )
   pid="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"

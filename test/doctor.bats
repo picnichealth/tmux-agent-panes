@@ -941,7 +941,7 @@ PY
 @test "doctor warns when the timer's script has been deleted" {
   old="$BATS_TEST_TMPDIR/old copy"
   mkdir -p "$old"
-  cp -R "$REPO/bin" "$old/"
+  cp -R "$REPO/bin" "$REPO/lib" "$old/"
   TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   rm -rf "$old"
   run tap doctor
@@ -1268,7 +1268,7 @@ PY
 @test "doctor --json reports a timer whose script was deleted as a problem" {
   old="$BATS_TEST_TMPDIR/old copy"
   mkdir -p "$old"
-  cp -R "$REPO/bin" "$old/"
+  cp -R "$REPO/bin" "$REPO/lib" "$old/"
   TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   rm -rf "$old"
   doctor_json
@@ -1773,7 +1773,7 @@ assert_hint_runs_daemon() {
   spaced_copy
   old="$BATS_TEST_TMPDIR/old"
   mkdir -p "$old"
-  cp -R "$REPO/bin" "$old/"
+  cp -R "$REPO/bin" "$REPO/lib" "$old/"
   TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   rm -rf "$old"
   run spaced_doctor
