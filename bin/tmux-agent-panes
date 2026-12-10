@@ -5300,7 +5300,7 @@ def entries(path):
 # such as `if`, and a wrapper such as `env`, `exec` or `nohup`. When the
 # program is a shell or another interpreter, the script is its first argument
 # that isn't an option, and the command string of `sh -c` is read the same
-# way. A word is the script when, with ~ and $VAR expanded from doctor's own
+# way. A word is the script when, expanded by expand() below from doctor's own
 # environment, it is an absolute path to the same file. So the script's name
 # in an echo, in a comment, or inside another file's name doesn't count.
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "mksh"}
@@ -5365,11 +5365,62 @@ def scripts_run(words, depth=0):
         for inner in simple_commands(args[j]):
             yield from scripts_run(inner, depth + 1)
 
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+def expand(word):
+    """word with a leading ~ and the parameter expansions $VAR, ${VAR},
+    ${VAR-default} and ${VAR:-default} expanded, as a POSIX shell expands
+    them: an unset variable gives an empty string, ${VAR-default} gives the
+    default when VAR is unset, and ${VAR:-default} when it is unset or empty.
+    The default is expanded the same way. Every other expansion, such as
+    ${VAR%/} or $(…), is left as written, so a word that holds one doesn't
+    name a file. os.path.expandvars reads none of the forms with a default."""
+    word = os.path.expanduser(word) if word.startswith("~") else word
+    out, i = [], 0
+    while i < len(word):
+        if word[i] != "$":
+            out.append(word[i])
+            i += 1
+            continue
+        name = NAME.match(word, i + 1)
+        if name:
+            out.append(os.environ.get(name.group(), ""))
+            i = name.end()
+            continue
+        name = NAME.match(word, i + 2) if word.startswith("{", i + 1) else None
+        # The } that closes this ${, past any ${…} nested in its default.
+        end, depth, j = None, 1, i + 2
+        while name and j < len(word):
+            if word.startswith("${", j):
+                depth, j = depth + 1, j + 2
+                continue
+            if word[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = j
+                    break
+            j += 1
+        if end is not None:
+            value, rest = os.environ.get(name.group()), word[name.end():end]
+            if rest == "":
+                out.append(value or "")
+            elif rest.startswith(":-"):
+                out.append(value if value else expand(rest[2:]))
+            elif rest.startswith("-"):
+                out.append(value if value is not None else expand(rest[1:]))
+            else:
+                out.append(word[i:end + 1])
+            i = end + 1
+            continue
+        out.append("$")
+        i += 1
+    return "".join(out)
+
 def runs(command, path):
     target = os.path.realpath(path)
     for words in simple_commands(command):
         for word in scripts_run(words):
-            word = os.path.expandvars(os.path.expanduser(word))
+            word = expand(word)
             if os.path.isabs(word) and os.path.realpath(word) == target:
                 return True
     return False
