@@ -87,6 +87,52 @@ PY
   done
 }
 
+@test "doctor counts a Codex hook script named through \${VAR:-default}, as a shell expands it" {
+  mkdir -p "$HOME/.codex/hooks/example"
+  printf '#!/bin/sh\n%s save\n' "$TOOL" > "$HOME/.codex/hooks/example/codex-hook.sh"
+  hook_command() {
+    python3 -c 'import json, sys; json.dump({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": sys.argv[1]}]}]}}, open(sys.argv[2], "w"))' \
+      "$1" "${CODEX_HOME:-$HOME/.codex}/hooks.json"
+  }
+  local cmd
+  # With CODEX_HOME unset, each of these names the script in ~/.codex.
+  for cmd in '"${CODEX_HOME:-$HOME/.codex}/hooks/example/codex-hook.sh"' \
+      '${CODEX_HOME-$HOME/.codex}/hooks/example/codex-hook.sh' \
+      'sh "${HOME}/.codex/hooks/example/codex-hook.sh"' \
+      '${NO_SUCH_VAR:-~/.codex}/hooks/example/codex-hook.sh' \
+      '${NO_SUCH_VAR:-${HOME}/.codex}/hooks/example/codex-hook.sh' \
+      '$NO_SUCH_VAR$HOME/.codex/hooks/example/codex-hook.sh'; do
+    hook_command "$cmd"
+    run tap doctor
+    assert_contains "$output" "Codex save trigger found in ~/.codex/hooks/example/codex-hook.sh" || { echo "not counted: $cmd"; return 1; }
+  done
+  # A parameter expansion of another form is left as written, so it doesn't count.
+  for cmd in '"${CODEX_HOME:=$HOME/.codex}/hooks/example/codex-hook.sh"' \
+      '"${HOME%/}/.codex/hooks/example/codex-hook.sh"'; do
+    hook_command "$cmd"
+    run tap doctor
+    assert_contains "$output" "Codex SessionStart save trigger not installed" || { echo "counted: $cmd"; return 1; }
+  done
+
+  # Set but empty, CODEX_HOME takes the default only with the colon.
+  export CODEX_HOME=""
+  hook_command '"${CODEX_HOME:-$HOME/.codex}/hooks/example/codex-hook.sh"'
+  run tap doctor
+  assert_contains "$output" "Codex save trigger found in ~/.codex/hooks/example/codex-hook.sh"
+  hook_command '"${CODEX_HOME-$HOME/.codex}/hooks/example/codex-hook.sh"'
+  run tap doctor
+  assert_contains "$output" "Codex SessionStart save trigger not installed"
+
+  # Set, CODEX_HOME names the script in its own directory.
+  export CODEX_HOME="$HOME/codex-elsewhere"
+  mv "$HOME/.codex" "$CODEX_HOME"
+  hook_command '"${CODEX_HOME:-$HOME/.codex}/hooks/example/codex-hook.sh"'
+  run tap doctor
+  assert_contains "$output" "Codex save trigger found in ~/codex-elsewhere/hooks/example/codex-hook.sh"
+  doctor_json
+  [ "$(jget hooks.codex)" = true ]
+}
+
 @test "doctor counts only a Claude Code SessionStart hook's command as a save trigger" {
   # The tool's name in a status message, or in a prompt hook, runs nothing.
   python3 - "$HOME/.claude/settings.json" "$TOOL" <<'PY'

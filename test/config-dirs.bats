@@ -623,12 +623,41 @@ EOF
   assert_warning config_dirs_line_unneeded
 }
 
+@test "doctor's warning for a background session with no pane leaves out a listed directory's launch command" {
+  local a b job_a job_b warning
+  a="$(new_uuid)"; job_a="${a:0:8}"
+  b="$(new_uuid)"; job_b="${b:0:8}"
+  mkdir -p "$WORK" "$SECOND" "$(SNAPSHOT_DIR)"
+  # A launch command can hold a secret, which doctor --json mustn't print.
+  list_config_dirs "$WORK" "$SECOND=claude-second --api-key=example-secret-text"
+  CLAUDE_DIR="$WORK" write_transcript "$a" "$HOME"
+  CLAUDE_DIR="$WORK" start_bg_session "$a" "$job_a"
+  CLAUDE_DIR="$SECOND" write_transcript "$b" "$HOME"
+  CLAUDE_DIR="$SECOND" start_bg_session "$b" "$job_b"
+
+  run tap doctor
+  # The warning, and the lines under it.
+  warning="$(printf '%s\n' "$output" | awk '/have no pane/ {on = 1; print; next} on && /^          / {print; next} {on = 0}')"
+  assert_contains "$warning" "2 live Claude background session(s) have no pane"
+  assert_contains "$warning" "env CLAUDE_CONFIG_DIR=$WORK claude attach $job_a"
+  assert_contains "$warning" "<the launch command listed for ~/.claude-second> attach $job_b"
+  refute_contains "$warning" "example-secret-text"
+
+  doctor_json
+  assert_warning background_session_no_pane
+  assert_contains "$(jmessage warnings background_session_no_pane)" "<the launch command listed for ~/.claude-second> attach $job_b"
+  refute_contains "$JSON" "example-secret-text"
+}
+
 @test "doctor shows a listed directory's launch command" {
   mkdir -p "$SECOND" "$(SNAPSHOT_DIR)"
   list_config_dirs "$SECOND=claude-second --verbose"
 
   run tap doctor
   assert_contains "$output" "config directory ~/.claude-second is listed — its panes are saved, and restored with: claude-second --verbose"
+  # The line that shows it isn't a finding, so doctor --json leaves it out.
+  doctor_json
+  refute_contains "$JSON" "--verbose"
 }
 
 @test "doctor says when a listed config directory has no save hook, and finds one in its settings" {

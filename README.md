@@ -46,7 +46,7 @@ The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the
 The plugin doesn't put `tmux-agent-panes` on your shell's `PATH`. Claude Code adds the plugin's `bin/` only to the commands Claude itself runs. To run `restore`, `list` and `doctor` from a shell, as after a reboot, clone this repository and put its `bin/` on your `PATH`:
 
 ```bash
-git clone --branch v0.5.0 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
+git clone --branch v0.5.1 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
 export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell profile
 ```
 
@@ -288,7 +288,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 `tmux-agent-panes doctor --json` runs the same checks and prints one JSON object on stdout, and nothing else. It exits 0 when there are no problems and non-zero otherwise, as plain `doctor` does. For example:
 
 ```json
-{"schema": 1, "version": "0.5.0", "ok": false,
+{"schema": 1, "version": "0.5.1", "ok": false,
  "problems": [{"code": "leftover_locks", "message": "leftover lock directories older than 60s: 1 — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
  "warnings": [{"code": "no_save_hook", "message": "no SessionStart hook found — a save then depends on the timer, or on you running `save` yourself"}],
  "opted_out": false,
@@ -379,7 +379,7 @@ The warning codes:
 | `legacy_snapshots` | per-window snapshots from an old version are left over |
 | `sessions_outside_tmux` | live Claude sessions run outside tmux, where nothing saves them |
 | `sessions_not_in_snapshot_opted_out` | a live session in a tmux pane is in no snapshot while the opt-out marker exists, which turns saving off on purpose |
-| `background_session_no_pane` | a live Claude background session has no pane attached to it. `save` records it, and `restore` opens it in the tmux session `background`. The message gives the `claude attach <job>` command that opens it now |
+| `background_session_no_pane` | a live Claude background session has no pane attached to it. `save` records it, and `restore` opens it in the tmux session `background`. The message gives the `claude attach <job>` command that opens it now. For a session on a listed config directory with a launch command, it names the directory and leaves a placeholder where that launch command goes |
 | `lock_scan_failed` | doctor couldn't list the snapshot directory's lock directories, so whether a save left one behind is unknown |
 
 ## Testing

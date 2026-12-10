@@ -176,7 +176,7 @@ set -euo pipefail
 
 # The release workflow refuses a tag that doesn't match this, so a release
 # always reports the version it was tagged as. CONTRIBUTING.md has the steps.
-VERSION="0.5.0"
+VERSION="0.5.1"
 # The newest snapshot format this copy reads. save writes format 1 unless the
 # snapshot holds something a copy that reads only format 1 would bring back
 # wrong. cmd_save, where a snapshot is written, has the rules.
@@ -5300,7 +5300,7 @@ def entries(path):
 # such as `if`, and a wrapper such as `env`, `exec` or `nohup`. When the
 # program is a shell or another interpreter, the script is its first argument
 # that isn't an option, and the command string of `sh -c` is read the same
-# way. A word is the script when, with ~ and $VAR expanded from doctor's own
+# way. A word is the script when, expanded by expand() below from doctor's own
 # environment, it is an absolute path to the same file. So the script's name
 # in an echo, in a comment, or inside another file's name doesn't count.
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "mksh"}
@@ -5365,11 +5365,62 @@ def scripts_run(words, depth=0):
         for inner in simple_commands(args[j]):
             yield from scripts_run(inner, depth + 1)
 
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+def expand(word):
+    """word with a leading ~ and the parameter expansions $VAR, ${VAR},
+    ${VAR-default} and ${VAR:-default} expanded, as a POSIX shell expands
+    them: an unset variable gives an empty string, ${VAR-default} gives the
+    default when VAR is unset, and ${VAR:-default} when it is unset or empty.
+    The default is expanded the same way. Every other expansion, such as
+    ${VAR%/} or $(…), is left as written, so a word that holds one doesn't
+    name a file. os.path.expandvars reads none of the forms with a default."""
+    word = os.path.expanduser(word) if word.startswith("~") else word
+    out, i = [], 0
+    while i < len(word):
+        if word[i] != "$":
+            out.append(word[i])
+            i += 1
+            continue
+        name = NAME.match(word, i + 1)
+        if name:
+            out.append(os.environ.get(name.group(), ""))
+            i = name.end()
+            continue
+        name = NAME.match(word, i + 2) if word.startswith("{", i + 1) else None
+        # The } that closes this ${, past any ${…} nested in its default.
+        end, depth, j = None, 1, i + 2
+        while name and j < len(word):
+            if word.startswith("${", j):
+                depth, j = depth + 1, j + 2
+                continue
+            if word[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = j
+                    break
+            j += 1
+        if end is not None:
+            value, rest = os.environ.get(name.group()), word[name.end():end]
+            if rest == "":
+                out.append(value or "")
+            elif rest.startswith(":-"):
+                out.append(value if value else expand(rest[2:]))
+            elif rest.startswith("-"):
+                out.append(value if value is not None else expand(rest[1:]))
+            else:
+                out.append(word[i:end + 1])
+            i = end + 1
+            continue
+        out.append("$")
+        i += 1
+    return "".join(out)
+
 def runs(command, path):
     target = os.path.realpath(path)
     for words in simple_commands(command):
         for word in scripts_run(words):
-            word = os.path.expandvars(os.path.expanduser(word))
+            word = expand(word)
             if os.path.isabs(word) and os.path.realpath(word) == target:
                 return True
     return False
@@ -6313,7 +6364,11 @@ cmd_doctor() {
     # them: one line each, of the session id, its name and the command that
     # opens it in a pane, joined by tabs. save records each one, so each is
     # expected in the snapshot, wherever its process runs. The command names
-    # the config directory as restore does, from the list.
+    # the config directory as restore does, from the list. A directory's
+    # launch command can hold a secret, such as an API key, and the command is
+    # printed into `doctor --json`, which people paste into public issues. So
+    # for a directory with a launch command, the command names the directory
+    # and leaves a placeholder where the launch command goes.
     local paneless="" bgline bgsid bgname bgcfg bgprefix
     while IFS=$'\t' read -r bgsid bgjob bgname bgcfg; do
       [ -n "$bgsid" ] || continue
@@ -6322,8 +6377,11 @@ cmd_doctor() {
       if [ -n "$bgcfg" ]; then
         for ((cfg_i = 0; cfg_i < ${#EXTRA_DIRS[@]}; cfg_i++)); do
           [ "${EXTRA_DIRS[$cfg_i]}" = "$bgcfg" ] || continue
-          bgprefix="${EXTRA_CMDS[$cfg_i]}"
-          [ -n "$bgprefix" ] || bgprefix="env CLAUDE_CONFIG_DIR=$(shell_quote "$bgcfg") claude"
+          if [ -n "${EXTRA_CMDS[$cfg_i]}" ]; then
+            bgprefix="<the launch command listed for $(printable "${bgcfg/#$HOME/$tilde}")>"
+          else
+            bgprefix="env CLAUDE_CONFIG_DIR=$(shell_quote "$bgcfg") claude"
+          fi
         done
       fi
       bgline="${bgsid}	${bgname:-(unnamed)}	${bgprefix} attach ${bgjob}"
