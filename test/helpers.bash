@@ -4,6 +4,8 @@
 
 REPO="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
 TOOL="$REPO/bin/tmux-agent-panes"
+# The files bin/tmux-agent-panes sources, and the Python they run.
+TOOL_LIB="$REPO/lib/tmux-agent-panes"
 DAEMON="$REPO/bin/tmux-agent-panes-daemon"
 SOCK=tap-test
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"

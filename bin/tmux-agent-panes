@@ -182,6 +182,26 @@ VERSION="0.5.1"
 # wrong. cmd_save, where a snapshot is written, has the rules.
 SNAPSHOT_VERSION=4
 
+# The tool's other files are in lib/tmux-agent-panes, beside the bin directory
+# that holds this script. A symlink to this script, such as one on PATH, is
+# followed to the real file first. The loop stands in for `readlink -f`, which
+# older macOS releases don't have. BASH_SOURCE names this file even when a
+# test sources it, where $0 names the shell instead.
+lib_dir_of() {
+  local f="$1" d
+  while [ -L "$f" ]; do
+    d="$(CDPATH='' cd -P "$(dirname "$f")" && pwd)" || return 1
+    f="$(readlink "$f")" || return 1
+    case "$f" in /*) ;; *) f="$d/$f" ;; esac
+  done
+  d="$(CDPATH='' cd -P "$(dirname "$f")/.." && pwd)" || return 1
+  printf '%s\n' "$d/lib/tmux-agent-panes"
+}
+if ! LIB_DIR="$(lib_dir_of "${BASH_SOURCE[0]}")" || [ ! -d "$LIB_DIR" ]; then
+  echo "tmux-agent-panes: can't find lib/tmux-agent-panes beside the bin directory of ${BASH_SOURCE[0]}" >&2
+  exit 1
+fi
+
 SNAP_DIR="${TMUX_AGENT_PANES_DIR:-$HOME/.claude/tmux-snapshots}"
 # Overridable so the resolution logic can be exercised against a fixture
 # directory without writing into the live registry.
@@ -318,6 +338,14 @@ require_tmux() {
 # PYTHON* environment variables. test/cli.bats checks that every call has it.
 PY_BIN="$(python3 -I -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
 { [ -n "$PY_BIN" ] && [ -x "$PY_BIN" ]; } || PY_BIN="python3"
+
+# The Python that takes more than one line is in a file of its own under
+# PY_DIR, named after the bash function that runs it. Under -I, Python leaves
+# the script's own directory off the module path as well, so one of these
+# files can't import another. Each file is self-contained for that reason.
+# Sharing a module would mean adding PY_DIR to the path by hand, and the
+# import would write a __pycache__ directory into the install.
+PY_DIR="$LIB_DIR/py"
 
 # A restore is "settling" for this long after it starts building panes. The
 # panes it creates launch Claude asynchronously, so their SessionStart hooks —
@@ -840,46 +868,7 @@ claude_has_registry_file() {
 # <start>. Its own function because a here-document inside a command
 # substitution is parsed unreliably by bash 3.2, the macOS system bash.
 registry_entry_info() {
-  "$PY_BIN" -I - "$1" "$2" "$3" "$UNAME" <<'PY'
-import json, re, sys
-f, pid, start, uname = sys.argv[1:5]
-try:
-    d = json.load(open(f))
-except Exception:
-    sys.exit(1)
-if str(d.get("pid")) != pid:
-    sys.exit(1)
-ps = str(d.get("procStart") or "")
-if ps and start:
-    if uname == "Darwin":
-        # Registry procStart is UTC ctime; `ps -o lstart=` is the same instant
-        # in local time. Compare as epoch seconds, not as strings.
-        import datetime
-        try:
-            reg = datetime.datetime.strptime(
-                " ".join(ps.split()), "%a %b %d %H:%M:%S %Y"
-            ).replace(tzinfo=datetime.timezone.utc).timestamp()
-            loc = datetime.datetime.strptime(
-                " ".join(start.split()), "%a %b %d %H:%M:%S %Y"
-            ).astimezone().timestamp()
-        except ValueError:
-            sys.exit(1)
-        if abs(reg - loc) > 2:
-            sys.exit(1)
-    elif ps != start:
-        sys.exit(1)
-# \x1f-joined, not tab: with a whitespace IFS (tab), bash `read` collapses
-# empty fields, shifting name/cwd left whenever sessionId is empty. \x1f is
-# non-whitespace, so empty fields survive. Tabs are still replaced because
-# cmd_save's rows file is tab-delimited.
-print('\x1f'.join(str(d.get(k) or '').replace('\t', ' ').replace('\x1f', ' ')
-                  for k in ("sessionId", "name", "cwd", "status")))
-# The second line is the background job this entry parked its conversation
-# in, or empty. Only a non-background entry is followed, so the recursion
-# below ends at the background entry.
-job = str(d.get("parkedJobId") or "")
-print(job if d.get("kind") != "bg" and re.fullmatch(r"[0-9A-Za-z]+", job) else "")
-PY
+  "$PY_BIN" -I "$PY_DIR/registry_entry_info.py" "$1" "$2" "$3" "$UNAME"
 }
 
 # Print "sessionId<US>name<US>cwd<US>status" for a live claude PID from its
@@ -1011,51 +1000,14 @@ attach_job_of_pid() {
 # fallback match for an entry that carries no jobId.
 bg_pids_for_job() {
   [ -d "$REGISTRY_DIR" ] || return 0
-  "$PY_BIN" -I - "$REGISTRY_DIR" "$1" <<'PY'
-import json, os, sys
-d, job = sys.argv[1:3]
-found = []
-for name in os.listdir(d):
-    if not name.endswith(".json"):
-        continue
-    try:
-        e = json.load(open(os.path.join(d, name)))
-    except Exception:
-        continue
-    # Only an entry in the file named after its own pid. An entry that names
-    # another pid could name the process that asked, and the caller, which
-    # follows each pid printed here, would then follow it again without end.
-    if e.get("kind") != "bg" or name != f"{e.get('pid')}.json" or not str(e.get("pid") or "").isdigit():
-        continue
-    # The prefix fallback needs a full-length job id: a shorter word taken from
-    # an ordinary command line would match any session that starts with it.
-    if e.get("jobId") == job or (len(job) >= 8 and str(e.get("sessionId") or "").startswith(job)):
-        found.append((e.get("startedAt") or 0, str(e["pid"])))
-for _, pid in sorted(found, reverse=True):
-    print(pid)
-PY
+  "$PY_BIN" -I "$PY_DIR/bg_pids_for_job.py" "$REGISTRY_DIR" "$1"
 }
 
 # "<pid><TAB><job>" for each registry entry that lists session $1 as running in
 # the background. A function rather than inline in live_bg_job_for_session's
 # process substitution, for the bash 3.2 reason at snapshot_repos.
 bg_entries_for_session() {
-  "$PY_BIN" -I - "$REGISTRY_DIR" "$1" <<'PY'
-import json, os, re, sys
-d, sid = sys.argv[1:3]
-for name in os.listdir(d):
-    if not name.endswith(".json"):
-        continue
-    try:
-        e = json.load(open(os.path.join(d, name)))
-    except Exception:
-        continue
-    job = str(e.get("jobId") or sid[:8])
-    # Only an entry in the file named after its own pid, as in bg_pids_for_job.
-    if (e.get("kind") == "bg" and e.get("sessionId") == sid and name == f"{e.get('pid')}.json"
-            and str(e.get("pid") or "").isdigit() and re.fullmatch(r"[0-9A-Za-z]+", job)):
-        print(f"{e['pid']}\t{job}")
-PY
+  "$PY_BIN" -I "$PY_DIR/bg_entries_for_session.py" "$REGISTRY_DIR" "$1"
 }
 
 # The job id of session $1 when it is running live as a background session, or
@@ -1084,18 +1036,7 @@ live_bg_job_for_session() {
 # it. Only an alphanumeric job is printed, because restore and doctor put it
 # on a command line.
 bg_entry_job() {
-  "$PY_BIN" -I -c '
-import json, re, sys
-try:
-    e = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(1)
-if not isinstance(e, dict) or e.get("kind") != "bg" or str(e.get("pid")) != sys.argv[2]:
-    sys.exit(1)
-job = str(e.get("jobId") or str(e.get("sessionId") or "")[:8])
-if not re.fullmatch(r"[0-9A-Za-z]+", job):
-    sys.exit(1)
-print(job)' "$1" "$2" 2>/dev/null
+  "$PY_BIN" -I "$PY_DIR/bg_entry_job.py" "$1" "$2" 2>/dev/null
 }
 
 # Print "<session id><US><job><US><name><US><directory><US><config
@@ -1201,44 +1142,7 @@ codex_session_by_name() {
   server="$("$PY_BIN" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' \
     "$codex_home/app-server-daemon/daemon.pid" 2>/dev/null)" || return 2
   [ "$(comm_of "$server")" = "codex" ] || return 2
-  id="$(open_paths_of "$server" | "$PY_BIN" -I -c '
-import glob, os, re, sqlite3, sys, urllib.parse
-
-home, title, cwd, resumed = sys.argv[1:5]
-ids = re.findall(r"rollout-.*-([0-9a-fA-F-]{36})\.jsonl$", sys.stdin.read(), re.M)
-# The number in the file name is the schema version, so take the highest.
-dbs = sorted(glob.glob(os.path.join(home, "state_*.sqlite")),
-             key=lambda p: [int(n) for n in re.findall(r"\d+", os.path.basename(p))])
-if not dbs:
-    sys.exit(2)
-# The title is "<name> | <project>". A spinner comes first while a turn runs, and
-# "[ ! ] Action Required | " while Codex waits for an answer. Codex cuts a name
-# over 48 characters to 45 and "...".
-shown = re.sub(r"^\W*(Action Required \| )?\W*", "", title).rsplit(" | ", 1)[0]
-def as_shown(name):
-    return re.sub(r"^\W+", "", name if len(name) <= 48 else name[:45] + "...")
-db = sqlite3.connect("file:" + urllib.parse.quote(dbs[-1]) + "?mode=ro", uri=True)
-# A server that holds no rollouts leaves nothing to match by name, but the
-# checks on the command-line id below still apply.
-rows = []
-if ids:
-    marks = ",".join("?" * len(ids))
-    rows = [(i, name) for i, name, thread_cwd in db.execute(
-        "select id, name, cwd from threads where id in (%s) and archived = 0 "
-        "and id not in (select child_thread_id from thread_spawn_edges)" % marks, ids)
-        if os.path.realpath(thread_cwd) == os.path.realpath(cwd)]
-found = [i for i, name in rows if name and as_shown(name) == shown]
-if len(found) == 1:
-    print(found[0])
-    sys.exit(0)
-if found:
-    sys.exit(2)
-named = db.execute("select name from threads where id = ?", (resumed,)).fetchone()
-if named and named[0] and as_shown(named[0]) != shown:
-    sys.exit(2)
-if resumed and not (named and named[0]) and any(not name and i != resumed for i, name in rows):
-    sys.exit(2)
-' "$codex_home" "$title" "$cwd" "$resumed" 2>/dev/null)" || return 2
+  id="$(open_paths_of "$server" | "$PY_BIN" -I "$PY_DIR/codex_session_by_name.py" "$codex_home" "$title" "$cwd" "$resumed" 2>/dev/null)" || return 2
   [ -n "$id" ] || return 1
   path="$(codex_rollout_for_session "$id")"
   [ -n "$path" ] || return 2
@@ -1269,13 +1173,7 @@ codex_session_from_open_files() {
     base="$(basename "$path" .jsonl)"
     uuid="$(printf '%s' "$base" | grep -oE "${UUID_RE}\$" || true)"
     [ -n "$uuid" ] || continue
-    owner="$(head -n 1 "$path" 2>/dev/null | "$PY_BIN" -I -c '
-import json, sys
-try:
-    print(json.loads(sys.stdin.readline()).get("payload", {}).get("session_id") or "")
-except Exception:
-    print("")
-' 2>/dev/null || true)"
+    owner="$(head -n 1 "$path" 2>/dev/null | "$PY_BIN" -I "$PY_DIR/codex_session_from_open_files.py" 2>/dev/null || true)"
     if [ -n "$owner" ] && [ "$owner" != "$uuid" ] &&
        printf '%s' "$owner" | grep -qE "^${UUID_RE}\$"; then
       owner_path="$(codex_rollout_for_session "$owner")"
@@ -1400,13 +1298,7 @@ codex_launch_cwd_for_session() {
   local f cwd
   f="$(codex_rollout_for_session "$1")"
   [ -n "$f" ] || return 1
-  cwd="$(head -n 1 "$f" 2>/dev/null | "$PY_BIN" -I -c '
-import json, sys
-try:
-    print(json.loads(sys.stdin.readline()).get("payload", {}).get("cwd") or "")
-except Exception:
-    print("")
-' 2>/dev/null)" || return 3
+  cwd="$(head -n 1 "$f" 2>/dev/null | "$PY_BIN" -I "$PY_DIR/codex_launch_cwd_for_session.py" 2>/dev/null)" || return 3
   [ -n "$cwd" ] || return 2
   printf '%s\n' "$cwd"
 }
@@ -1453,20 +1345,7 @@ launch_cwd_for_session() {
   # `set -o pipefail` the SIGPIPE that follows becomes the pipeline's status —
   # which would report a read failure on exactly the long transcripts the bound
   # exists for. The scan is over at most 200 lines either way.
-  cwd="$(head -n 200 "$f" 2>/dev/null | "$PY_BIN" -I -c '
-import json, sys
-found = ""
-for line in sys.stdin:
-    if found:
-        continue
-    try:
-        cwd = json.loads(line).get("cwd")
-    except Exception:
-        continue
-    if cwd:
-        found = cwd
-print(found)
-' 2>/dev/null)" || return 3
+  cwd="$(head -n 200 "$f" 2>/dev/null | "$PY_BIN" -I "$PY_DIR/launch_cwd_for_session.py" 2>/dev/null)" || return 3
   [ -n "$cwd" ] || return 2
   printf '%s\n' "$cwd"
 }
@@ -1843,57 +1722,7 @@ grok_sessions_for_pid() {
   [ -f "$file" ] || return 1
   start="$(proc_start_of "$1")"
   [ -n "$start" ] || return 1
-  "$PY_BIN" -I - "$file" "$1" "$start" "$UNAME" "$UUID_RE" <<'PY'
-import datetime, json, re, sys
-path, pid, start, uname, uuid_re = sys.argv[1:6]
-try:
-    entries = json.load(open(path))
-except Exception:
-    sys.exit(3)
-if not isinstance(entries, list):
-    sys.exit(3)
-
-
-def opened(entry):
-    """An entry's opened_at in seconds since 1970, or None when it has no
-    timestamp of the form 2026-01-31T12:00:00.123456789Z."""
-    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)",
-                     entry.get("opened_at") if isinstance(entry.get("opened_at"), str) else "")
-    if not m:
-        return None
-    try:
-        whole = datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")
-    except ValueError:
-        return None
-    zone = m.group(3)
-    offset = 0 if zone == "Z" else (1 if zone[0] == "+" else -1) * (int(zone[1:3]) * 3600 + int(zone[4:6]) * 60)
-    return whole.replace(tzinfo=datetime.timezone.utc).timestamp() - offset + float(m.group(2) or 0)
-
-
-mine = [e for e in entries if isinstance(e, dict) and str(e.get("pid")) == pid
-        and re.fullmatch(uuid_re, str(e.get("session_id") or ""))]
-if uname == "Darwin":
-    # `ps -o lstart=` gives the start in local time, to the second.
-    try:
-        began = datetime.datetime.strptime(" ".join(start.split()), "%a %b %d %H:%M:%S %Y").astimezone().timestamp()
-    except ValueError:
-        sys.exit(3)
-    mine = [e for e in mine if opened(e) is None or opened(e) >= began - 2]
-    unchecked = any(opened(e) is None for e in mine)
-else:
-    mine = [e for e in mine if str(e.get("pid_start")) == " ".join(start.split())]
-    unchecked = False
-if not mine:
-    sys.exit(1)
-times = [opened(e) for e in mine]
-if unchecked or (len(mine) > 1 and (None in times or len(set(times)) < len(times))):
-    for e in mine:
-        print(e["session_id"])
-    sys.exit(4)
-for _, e in sorted(zip(times, mine), key=lambda pair: pair[0] or 0, reverse=True):
-    cwd = e.get("cwd") if isinstance(e.get("cwd"), str) else ""
-    print(e["session_id"] + "\x1f" + " ".join(cwd.split("\t")).replace("\x1f", " ").replace("\n", " "))
-PY
+  "$PY_BIN" -I "$PY_DIR/grok_sessions_for_pid.py" "$file" "$1" "$start" "$UNAME" "$UUID_RE"
 }
 
 # The command that starts Grok. A GROK_HOME in this tool's own environment
@@ -1944,12 +1773,7 @@ agent_grok_launch_cwd() {
   local dir cwd
   dir="$(grok_session_dir "$1")"
   { [ -n "$dir" ] && [ -f "$dir/summary.json" ]; } || return 1
-  cwd="$("$PY_BIN" -I -c '
-import json, sys
-info = json.load(open(sys.argv[1])).get("info")
-cwd = info.get("cwd") if isinstance(info, dict) else None
-print(cwd if isinstance(cwd, str) else "")
-' "$dir/summary.json" 2>/dev/null)" || return 3
+  cwd="$("$PY_BIN" -I "$PY_DIR/agent_grok_launch_cwd.py" "$dir/summary.json" 2>/dev/null)" || return 3
   [ -n "$cwd" ] || return 2
   printf '%s\n' "$cwd"
 }
@@ -1962,14 +1786,7 @@ agent_grok_has_activity() {
   local dir
   dir="$(grok_session_dir "$1")"
   [ -n "$dir" ] || return 1
-  "$PY_BIN" -I -c '
-import json, sys
-try:
-    turn = json.load(open(sys.argv[1])).get("next_trace_turn")
-except Exception:
-    turn = None
-sys.exit(0 if isinstance(turn, int) and not isinstance(turn, bool) and turn > 0 else 1)
-' "$dir/summary.json" 2>/dev/null && return 0
+  "$PY_BIN" -I "$PY_DIR/agent_grok_has_activity.py" "$dir/summary.json" 2>/dev/null && return 0
   [ -f "$dir/chat_history.jsonl" ] && grep -m1 -q '"role": *"assistant"' "$dir/chat_history.jsonl"
 }
 
@@ -2012,38 +1829,14 @@ agy_conversations_for_pid() {
 # A conversation it doesn't list, or a database that can't be read, leaves the
 # conversation in.
 agy_top_level_conversations() {
-  "$PY_BIN" -I - "$(agy_home)/conversation_summaries.db" "$@" <<'PY'
-import sqlite3, sys, urllib.parse
-path, ids = sys.argv[1], sys.argv[2:]
-children = set()
-try:
-    db = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True)
-    marks = ",".join("?" * len(ids))
-    children = {i for i, parent in db.execute(
-        "select conversation_id, parent_conversation_id from conversation_summaries "
-        "where conversation_id in (%s)" % marks, ids) if parent}
-except Exception:
-    pass
-for i in ids:
-    if i not in children:
-        print(i)
-PY
+  "$PY_BIN" -I "$PY_DIR/agy_top_level_conversations.py" "$(agy_home)/conversation_summaries.db" "$@"
 }
 
 # The title the summaries database has for conversation $1, or nothing. It
 # becomes the pane's name, because agy leaves the pane's title alone, and list
 # would otherwise show the same host name for every agy pane.
 agy_conversation_title() {
-  "$PY_BIN" -I -c '
-import sqlite3, sys, urllib.parse
-try:
-    db = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True)
-    row = db.execute("select title from conversation_summaries "
-                     "where conversation_id = ?", (sys.argv[2],)).fetchone()
-except Exception:
-    row = None
-print(" ".join(str(row[0]).replace("\x1f", " ").split()) if row and row[0] else "")
-' "$(agy_home)/conversation_summaries.db" "$1" 2>/dev/null || true
+  "$PY_BIN" -I "$PY_DIR/agy_conversation_title.py" "$(agy_home)/conversation_summaries.db" "$1" 2>/dev/null || true
 }
 
 # The conversation is the one whose lock the process holds. A process that
@@ -2088,28 +1881,7 @@ agent_antigravity_launch_cwd() {
   local db
   db="$(agy_home)/conversation_summaries.db"
   [ -f "$db" ] || return 1
-  "$PY_BIN" -I -c '
-import json, sqlite3, sys, urllib.parse
-path, conversation = sys.argv[1:3]
-try:
-    db = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True)
-    row = db.execute("select workspace_uris from conversation_summaries "
-                     "where conversation_id = ?", (conversation,)).fetchone()
-except Exception:
-    sys.exit(3)
-if not row:
-    sys.exit(1)
-try:
-    uris = json.loads(row[0] or "[]")
-except Exception:
-    uris = []
-for uri in uris if isinstance(uris, list) else []:
-    parts = urllib.parse.urlparse(uri) if isinstance(uri, str) else None
-    if parts and parts.scheme == "file" and parts.path:
-        print(urllib.parse.unquote(parts.path))
-        sys.exit(0)
-sys.exit(2)
-' "$db" "$1" 2>/dev/null
+  "$PY_BIN" -I "$PY_DIR/agent_antigravity_launch_cwd.py" "$db" "$1" 2>/dev/null
 }
 
 # A conversation's file holds one step for each message. `/new` makes the file
@@ -2120,15 +1892,7 @@ agent_antigravity_has_activity() {
   local file
   file="$(agy_home)/conversations/$1.db"
   [ -f "$file" ] || return 1
-  "$PY_BIN" -I -c '
-import sqlite3, sys, urllib.parse
-try:
-    db = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True)
-    steps = db.execute("select count(*) from steps").fetchone()[0]
-except Exception:
-    sys.exit(0)
-sys.exit(0 if steps > 0 else 1)
-' "$file" 2>/dev/null
+  "$PY_BIN" -I "$PY_DIR/agent_antigravity_has_activity.py" "$file" 2>/dev/null
 }
 
 agent_antigravity_unresolved_note() {
@@ -2198,13 +1962,7 @@ LOCK_STALE_SECONDS=60
 # way depends on the find. macOS's rounds up, and some Linux builds, such as
 # bfs, round down, so `-mmin +1` would fire anywhere from one to two minutes.
 age_seconds() {
-  "$PY_BIN" -I - "$1" <<'PY'
-import os, sys, time
-try:
-    print(int(time.time() - os.stat(sys.argv[1]).st_mtime))
-except OSError:
-    pass
-PY
+  "$PY_BIN" -I "$PY_DIR/age_seconds.py" "$1"
 }
 
 # Create directory $1, and fail if it already exists: the test-and-set every
@@ -2286,26 +2044,7 @@ release_snapshot_lock() { cleanup_snapshot_lock; }
 # overwrite a same-second generation, which a burst of saves after a restore
 # produces.
 write_generation() {
-  "$PY_BIN" -I - "$1" "$SNAP_DIR" "$2" <<'PY'
-import datetime, errno, os, sys
-src, snapdir, name = sys.argv[1:4]
-ts = datetime.datetime.now(datetime.timezone.utc)
-data = open(src).read()
-for _ in range(120):
-    path = os.path.join(snapdir, f"{name}.{ts.strftime('%Y%m%d-%H%M%S')}.json")
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except OSError as err:
-        if err.errno != errno.EEXIST:
-            raise
-        ts += datetime.timedelta(seconds=1)
-        continue
-    with os.fdopen(fd, "w") as f:
-        f.write(data)
-    print(path)
-    sys.exit(0)
-sys.exit(1)
-PY
+  "$PY_BIN" -I "$PY_DIR/write_generation.py" "$1" "$SNAP_DIR" "$2"
 }
 
 restore_marker() { printf '%s/.%s.restoring' "$SNAP_DIR" "$1"; }
@@ -2424,16 +2163,7 @@ prune_generations() {
 # number of 1 or more, and nothing for a file that can't be parsed, which the
 # caller's own reader then reports.
 snapshot_version_of() {
-  "$PY_BIN" -I -c '
-import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-v = d.get("version", 1) if isinstance(d, dict) else 1
-ok = isinstance(v, int) and not isinstance(v, bool) and v >= 1
-print(v if ok else "invalid")
-' "$1"
+  "$PY_BIN" -I "$PY_DIR/snapshot_version_of.py" "$1"
 }
 
 # Exit with a message when snapshot $1 is in a format newer than this copy
@@ -2455,25 +2185,7 @@ refuse_newer_snapshot() {
 # one. A missing "version" counts as 1, so the first save after an upgrade
 # writes no generation just for adding the field.
 snapshots_match_except_status() {
-  "$PY_BIN" -I - "$1" "$2" <<'PY'
-import json, sys
-
-def load(path):
-    try:
-        with open(path) as f:
-            state = json.load(f)
-    except Exception:
-        return None
-    state.setdefault("version", 1)
-    for session in state.get("sessions", []):
-        for window in session.get("windows", []):
-            for pane in window.get("panes", []):
-                pane.pop("status", None)
-    return state
-
-a, b = load(sys.argv[1]), load(sys.argv[2])
-sys.exit(0 if a is not None and a == b else 1)
-PY
+  "$PY_BIN" -I "$PY_DIR/snapshots_match_except_status.py" "$1" "$2"
 }
 
 
@@ -2485,23 +2197,7 @@ PY
 # parenthesis in the Python can end the substitution early, and the script then
 # fails to parse at all. Keep every heredoc out of $(...) for the same reason.
 snapshot_repos() {
-  TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" "$PY_BIN" -I - "$1" <<'PY'
-import json, os, sys
-try:
-    state = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-# A newer format may mean something else by these fields, so it gives none.
-v = state.get("version", 1)
-if not isinstance(v, int) or v > int(os.environ["TAP_SNAPSHOT_VERSION"]):
-    sys.exit(0)
-for session in state.get("sessions", []):
-    for window in session.get("windows", []):
-        for pane in window.get("panes", []):
-            sid, repo = pane.get("session_id"), pane.get("repo")
-            if sid and repo:
-                print(f"{sid}\t{repo}")
-PY
+  TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" "$PY_BIN" -I "$PY_DIR/snapshot_repos.py" "$1"
 }
 
 cmd_save() {
@@ -2815,88 +2511,7 @@ cmd_save() {
   #   generation of each change it saved, so the newer file isn't lost, and a
   #   save that refused would leave the timer saving nothing.
   TAP_LAYOUTS="$layouts" TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_BACKGROUND="$bg_rows" \
-    "$PY_BIN" -I - "$staged" "$rowsfile" <<'PY'
-import json, os, re, sys, tempfile
-out, rowsfile = sys.argv[1:3]
-
-# Each field with a space in place of each character that ends a line or a
-# record: the control characters, which the shell replaced already, and the
-# Unicode line and paragraph separators. Split on "\n" only, because
-# splitlines() also splits on those characters, and a session name holding one
-# became a pane of its own.
-def clean(field):
-    return re.sub("[\x00-\x1f\x7f\x85\u2028\u2029]", " ", field)
-
-layouts, names = {}, {}
-for line in os.environ.get("TAP_LAYOUTS", "").split("\n"):
-    parts = line.split("\t", 3)
-    if len(parts) == 4:
-        # Keyed on cleaned values, as the rows below are.
-        key = (clean(parts[0]), clean(parts[1]))
-        layouts[key] = parts[2]
-        names[key] = clean(parts[3])
-
-sessions = {}
-for line in open(rowsfile).read().split("\n"):
-    if not line.strip():
-        continue
-    parts = [clean(f) for f in (line.split("\t") + [""] * 11)[:11]]
-    sess, widx, uuid, name, cwd, repo, title, active, tool, status, config_dir = parts
-    wname = names.get((sess, widx), "")
-    # Strip the status prefix Claude puts on a pane title (spinner braille, "✳ ").
-    title = re.sub(r"^[\s✀-➿⠀-⣿*·]+", "", title) or title
-    win = sessions.setdefault(sess, {}).setdefault(widx, {
-        "index": widx, "name": wname,
-        "layout": layouts.get((sess, widx), ""), "panes": [],
-    })
-    pane = {"session_id": uuid or None, "name": name or None,
-            "cwd": cwd, "repo": repo, "title": title,
-            "active": active == "1", "tool": tool or "claude",
-            "status": status or None}
-    # An optional field, written only for a pane on a listed config directory,
-    # so a snapshot of panes on the default one is the same as before.
-    if config_dir:
-        pane["config_dir"] = config_dir
-    win["panes"].append(pane)
-
-# Sorted by session id, so a save that finds the same sessions writes the
-# same file, whatever order the registry lists them in.
-background = []
-for line in sorted(os.environ.get("TAP_BACKGROUND", "").split("\n")):
-    if not line.strip():
-        continue
-    sid, job, name, cwd, config_dir = [clean(f) for f in (line.split("\t") + [""] * 5)[:5]]
-    record = {"session_id": sid, "job_id": job, "name": name or None, "cwd": cwd}
-    if config_dir:
-        record["config_dir"] = config_dir
-    background.append(record)
-
-newest = int(os.environ["TAP_SNAPSHOT_VERSION"])
-saved_panes = [p for ws in sessions.values() for w in ws.values() for p in w["panes"]]
-if background:
-    version = 4
-elif any(p["tool"] not in ("claude", "codex") for p in saved_panes):
-    version = 3
-elif any("config_dir" in p for p in saved_panes):
-    version = 2
-else:
-    version = 1
-state = {"version": min(newest, version), "sessions": [
-    {"name": s, "windows": [w for _, w in sorted(ws.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)]}
-    for s, ws in sorted(sessions.items())
-]}
-# Written only when there is one, so a snapshot without one is the same as
-# before.
-if background:
-    state["background"] = background
-
-# Atomic: concurrent SessionStart hooks must not read a half-written file.
-d = os.path.dirname(out)
-fd, tmp = tempfile.mkstemp(dir=d, prefix=".state.", suffix=".json")
-with os.fdopen(fd, "w") as f:
-    json.dump(state, f, indent=2)
-os.replace(tmp, out)
-PY
+    "$PY_BIN" -I "$PY_DIR/cmd_save.py" "$staged" "$rowsfile"
   cleanup_save_rowsfile
 
   local win_count pane_count
@@ -2938,11 +2553,7 @@ PY
 # while working). Left on, the filter matches no session, and the pane sits in
 # an empty picker.
 title_for_resume() {
-  "$PY_BIN" -I -c '
-import re, sys
-t = re.sub(r"^(\[[^\]]*\]\s*)+", "", sys.argv[1])
-print(re.sub(r"^[\u2733\u2800-\u28ff]\s*", "", t).strip())
-' "$1"
+  "$PY_BIN" -I "$PY_DIR/title_for_resume.py" "$1"
 }
 
 # Value $1 written so that tmux takes it as one argument. tmux ends a command
@@ -2975,22 +2586,7 @@ tmux_literal() { tmux_arg "${1//\#/##}"; }
 # Prints the name and then an x, so a caller's $(...) keeps a final newline,
 # and the caller removes the x.
 name_unescaped() {
-  "$PY_BIN" -I - "$1" <<'PY'
-import os, re, sys
-name = os.fsencode(sys.argv[1])
-named = {b"\\": b"\\", b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n",
-         b"r": b"\r", b"s": b" ", b"t": b"\t", b"v": b"\v"}
-
-def one(m):
-    s = m.group(1)
-    if s[:1] in (b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7"):
-        n = int(s, 8)
-        # A NUL can't be passed to tmux, so \0 is left as it is.
-        return bytes([n]) if 0 < n < 256 else m.group(0)
-    return named.get(s, m.group(0))
-
-sys.stdout.buffer.write(re.sub(rb"\\([0-7]{1,3}|.)", one, name, flags=re.S) + b"x")
-PY
+  "$PY_BIN" -I "$PY_DIR/name_unescaped.py" "$1"
 }
 
 quote_resume_arg() {
@@ -3094,17 +2690,7 @@ registry_live_sessions() {
   done
   file="$(grok_home)/active_sessions.json"
   if [ -f "$file" ]; then
-    for pid in $("$PY_BIN" -I -c '
-import json, sys
-try:
-    entries = json.load(open(sys.argv[1]))
-except Exception:
-    entries = []
-if not isinstance(entries, list):
-    entries = []
-pids = {str(e.get("pid")) for e in entries if isinstance(e, dict)}
-print("\n".join(p for p in sorted(pids) if p.isdigit()))
-' "$file" 2>/dev/null || true); do
+    for pid in $("$PY_BIN" -I "$PY_DIR/registry_live_sessions.py" "$file" 2>/dev/null || true); do
       while IFS= read -r info; do
         sid="${info%%$'\x1f'*}"
         [ -z "$sid" ] || rows="$rows$pid	$sid"$'\n'
@@ -3317,181 +2903,7 @@ restore_plan() {
   for entry in $AGENT_KINDS; do kinds="$kinds ${entry%%:*}"; done
   TAP_LIVE_PANES="$2" TAP_ONLY_SESSION="$3" TAP_CONFIG_DIRS="$4" TAP_CONFIG_DIRS_FILE="$CONFIG_DIRS_FILE" \
     TAP_AGENT_KINDS="$kinds" \
-    "$PY_BIN" -I - "$1" <<'PY'
-import json, os, re, shlex, sys
-# Only the ids are used. live_agent_panes also reports the window each live
-# session sits in, but a window's missing panes are deliberately not rejoined to
-# the window holding its survivors, so the window is discarded here — see "A
-# partly-live window gets its missing panes in a new window" in README.md.
-live = set()
-for line in os.environ.get("TAP_LIVE_PANES", "").split("\n"):
-    sid, _, _win = line.partition("\t")
-    if sid:
-        live.add(sid)
-only = os.environ.get("TAP_ONLY_SESSION", "")
-d = json.load(open(sys.argv[1]))
-
-listed = [l for l in os.environ.get("TAP_CONFIG_DIRS", "").split("\n") if l]
-kinds = os.environ.get("TAP_AGENT_KINDS", "").split()
-default_dir = os.path.join(os.path.expanduser("~"), ".claude")
-
-
-def shown(s):
-    """s with each character that can't be printed written as a visible escape."""
-    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in s)
-
-
-def clean(field):
-    """field as a string, with a space for each character that ends a line or
-    a record, as save's clean() writes it. The shell splits this output into
-    windows at each newline, into fields at each \x1e and \x1f, so such a
-    character in an edited snapshot would add a window or a pane of its own,
-    which no check for running sessions saw."""
-    return re.sub("[\x00-\x1f\x7f\x85\u2028\u2029]", " ", str(field))
-
-
-def config_index(p):
-    """Where a pane's config directory is in the list, as a string: "" for the
-    default directory, and None for a directory the list doesn't name. Compared
-    by canonical path too, as save compares a process's directory."""
-    cfg = p.get("config_dir")
-    if not cfg or (p.get("tool") or "claude") != "claude":
-        return ""
-    if not isinstance(cfg, str) or not cfg.startswith("/"):
-        return None
-    cfg = cfg.rstrip("/")
-    real = os.path.realpath(cfg)
-    if cfg == default_dir or real == os.path.realpath(default_dir):
-        return ""
-    for i, l in enumerate(listed):
-        if cfg == l or real == os.path.realpath(l):
-            return str(i)
-    return None
-
-
-def by_hand(p):
-    """The line that starts an unlisted pane's session by hand."""
-    cfg = p.get("config_dir")
-    line = f"env CLAUDE_CONFIG_DIR={shlex.quote(cfg)} claude" if isinstance(cfg, str) else "claude"
-    sid = p.get("session_id") or ""
-    if isinstance(sid, str) and re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", sid):
-        line += f" --resume {sid}"
-    cwd = p.get("cwd")
-    return f"cd {shlex.quote(cwd)} && {line}" if isinstance(cwd, str) and cwd else line
-
-
-def described(p, background=False):
-    """A pane that is running, as restore names it: its agent, its name or else
-    its title, and its session id, each with its unprintable characters
-    escaped, so the description is one line. A saved background session is
-    named as one."""
-    label = p.get("name") or p.get("title") or ""
-    named = f" '{shown(str(label))}'" if label else ""
-    kind = " background" if background else ""
-    return f"{shown(str(p.get('tool') or 'claude'))}{kind} session{named} ({shown(str(p.get('session_id')))})"
-
-
-# First line is four counts: the panes skipped as already-live, the panes
-# skipped because their config directory is no longer listed, the panes
-# skipped because their tool is no kind this copy knows, and the windows for
-# background sessions, which come last. One line follows for each pane
-# skipped as already-live, describing it. The rest are the windows to build.
-# Emitting all of it on stdout rather than stderr keeps the whole result in
-# one command substitution.
-lines = []
-running = []
-skipped = 0
-unlisted = 0
-unknown = 0
-for sess in d.get("sessions", []):
-    if only and sess.get("name") != only:
-        continue
-    for win in sess.get("windows", []):
-        keep = []
-        for p in win.get("panes", []):
-            sid = p.get("session_id") or ""
-            # A pane with no id cannot be matched, so it is always rebuilt: it
-            # resumes into the picker, which is visible, where dropping it would
-            # silently lose a pane.
-            if sid and sid in live:
-                skipped += 1
-                running.append(described(p))
-                continue
-            # Starting such a pane as another agent would open the wrong
-            # conversation, or none. A pane with no recorded tool is a Claude
-            # one, as the rows below say.
-            tool = p.get("tool") or "claude"
-            if tool not in kinds:
-                unknown += 1
-                label = p.get("name") or p.get("title") or ""
-                print(f"  skip: pane '{shown(str(label))}' was saved as a '{shown(str(tool))}' pane, "
-                      "an agent this copy of tmux-agent-panes doesn't know — update it to restore the pane",
-                      file=sys.stderr)
-                continue
-            # A saved directory is used only while the list names it, so an
-            # edited snapshot can't put a pane on a directory the user didn't
-            # choose. The pane is reported, and not started.
-            idx = config_index(p)
-            if idx is None:
-                unlisted += 1
-                label = p.get("name") or p.get("title") or ""
-                print(f"  skip: pane '{shown(str(label))}' was saved on config directory "
-                      f"{shown(str(p.get('config_dir')))}, which {shown(os.environ.get('TAP_CONFIG_DIRS_FILE', 'the list'))} "
-                      f"doesn't name — start it yourself: {shown(by_hand(p))}", file=sys.stderr)
-                continue
-            p["_config_index"] = idx
-            keep.append(p)
-        if not keep:
-            continue
-        # \x1f-joined, not tab: bash `read` collapses empty tab-delimited
-        # fields, which would shift cwd into the session-id slot.
-        # A pane with no recorded tool is a claude one: every snapshot written
-        # before codex panes existed is Claude-only.
-        rows = ["\x1f".join([clean(p.get(k) or "")
-                             for k in ("session_id", "name", "cwd", "repo", "title")]
-                            + [clean(p.get("tool") or "claude"), clean(p.get("status") or ""),
-                               p["_config_index"]]) for p in keep]
-        lines.append("\x1e".join([clean(sess["name"]), clean(win.get("index", "")),
-                                  clean(win.get("name", "")), clean(win.get("layout", "")),
-                                  str(len(win.get("panes", []))), *rows]))
-
-# Each Claude background session that no pane attached to when it was saved,
-# such as a /fork whose pane never opened, gets a window of its own in the
-# tmux session named "background". The window is named after the session. Its
-# one pane is planned as a Claude pane, so agent_claude_plan_launch attaches
-# to the session while it runs in the background, and resumes it otherwise.
-# The rules on sessions that are already running apply to it as to a pane.
-# --session restores these only when it names "background".
-background = d.get("background") if not only or only == "background" else None
-bg_windows = 0
-for b in background if isinstance(background, list) else []:
-    if not isinstance(b, dict):
-        continue
-    sid = b.get("session_id") or ""
-    p = {"session_id": sid, "name": b.get("name"), "cwd": b.get("cwd"),
-         "title": b.get("name") or "", "tool": "claude", "config_dir": b.get("config_dir")}
-    if sid and sid in live:
-        skipped += 1
-        running.append(described(p, background=True))
-        continue
-    idx = config_index(p)
-    if idx is None:
-        unlisted += 1
-        print(f"  skip: background session '{shown(str(p['title']))}' was saved on config directory "
-              f"{shown(str(p.get('config_dir')))}, which {shown(os.environ.get('TAP_CONFIG_DIRS_FILE', 'the list'))} "
-              f"doesn't name — start it yourself: {shown(by_hand(p))}", file=sys.stderr)
-        continue
-    wname = b.get("name") or b.get("job_id") or str(sid)[:8]
-    row = "\x1f".join([clean(p.get(k) or "") for k in ("session_id", "name", "cwd")]
-                      + ["", clean(p["title"]), "claude", "", idx])
-    lines.append("\x1e".join(["background", "", clean(wname), "", "1", row]))
-    bg_windows += 1
-
-print(skipped, unlisted, unknown, bg_windows)
-for ln in running + lines:
-    print(ln)
-
-PY
+    "$PY_BIN" -I "$PY_DIR/restore_plan.py" "$1"
 }
 
 # Print the sessions restore leaves out because they run, which restore_plan
@@ -3787,190 +3199,7 @@ cmd_list() {
   # The empty-array guard is for bash 3.2, where "${gens[@]}" on an empty array
   # is an unbound-variable error under `set -u`.
   TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" \
-    "$PY_BIN" -I - "$show_all" "$primary" ${gens[@]+"${gens[@]}"} <<'PY'
-import json, os, sys, time
-
-show_all = sys.argv[1] == "1"
-primary = sys.argv[2]
-gens = sys.argv[3:]
-HOME = os.path.expanduser("~")
-SUPPORTED = int(os.environ["TAP_SNAPSHOT_VERSION"])
-
-
-def shown(s):
-    """s with each character that can't be printed, such as the escape that
-    starts a terminal escape sequence, written as a visible escape instead."""
-    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in s)
-
-
-def tilde(p):
-    if p == HOME:
-        return "~"
-    return shown("~" + p[len(HOME):] if p.startswith(HOME + os.sep) else p)
-
-
-def plural(n, word):
-    return f"{n} {word}" if n == 1 else f"{n} {word}s"
-
-
-class Snapshot(list):
-    """A snapshot's sessions, with its background sessions beside them."""
-    background = []
-
-
-def load(path):
-    """The snapshot's sessions, or None for a format newer than this copy reads.
-    The shell refuses a newer snapshot before this runs, so only a generation
-    can be None: one left by a newer copy before this one saved again."""
-    with open(path) as f:
-        d = json.load(f)
-    v = d.get("version", 1)
-    if not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > SUPPORTED:
-        return None
-    snap = Snapshot(d.get("sessions", []))
-    bg = d.get("background")
-    snap.background = [b for b in bg if isinstance(b, dict)] if isinstance(bg, list) else []
-    return snap
-
-
-def all_cwds(sessions):
-    return [p.get("cwd", "") for s in sessions
-            for w in s.get("windows", []) for p in w.get("panes", [])] + [
-        b.get("cwd", "") for b in getattr(sessions, "background", [])]
-
-
-def headline(sessions, label):
-    wins = sum(len(s.get("windows", [])) for s in sessions)
-    panes = sum(len(w.get("panes", [])) for s in sessions for w in s.get("windows", []))
-    bg = getattr(sessions, "background", [])
-    more = f", {plural(len(bg), 'background session')}" if bg else ""
-    return (f"{label}  ·  {plural(len(sessions), 'session')}, "
-            f"{plural(wins, 'window')}, {plural(panes, 'pane')}{more}")
-
-
-def tree(sessions, common):
-    """Print one snapshot as a session > window > pane tree, then its
-    background sessions."""
-    for s in sessions:
-        print(shown(s["name"]))
-        windows = s.get("windows", [])
-        for wi, w in enumerate(windows):
-            wlast = wi == len(windows) - 1
-            idx = w.get("index", "")
-            # tmux names a window after its session by default here, so printing
-            # both would say the same thing twice. Show the name only once
-            # someone has renamed the window to something meaningful.
-            name = w.get("name") or ""
-            label = (f":{shown(str(idx))}" if name in ("", f"{s['name']}_{idx}")
-                     else f":{shown(str(idx))}  {shown(name)}")
-            print(f"{'└─' if wlast else '├─'} {label}")
-            pad = "   " if wlast else "│  "
-            ps = w.get("panes", [])
-            for pi, p in enumerate(ps):
-                plast = pi == len(ps) - 1
-                sid = shown(str(p.get("session_id") or "")[:8]) or "—fresh—"
-                # A pane whose session was never prompted has no transcript to
-                # resume, so restore opens the picker for it rather than the
-                # conversation. Worth seeing here, before you rely on it.
-                tag = "" if p.get("active", True) else "  (never prompted)"
-                # Claude is the default and stays unlabelled; anything else is
-                # named, because which tool a pane will come back as is the one
-                # thing you cannot read off the name or the id.
-                if (p.get("tool") or "claude") != "claude":
-                    tag = f"  [{shown(str(p['tool']))}]" + tag
-                # Panes saved as busy. restore --continue-busy prompts the busy
-                # panes of the current snapshot only, because it refuses --at,
-                # and skips one that resumes by name through the picker.
-                if p.get("status") == "busy":
-                    tag += "  (busy)"
-                # Which account a pane comes back on, for a pane on a listed
-                # config directory.
-                if p.get("config_dir"):
-                    tag += f"  (config {tilde(str(p['config_dir']))})"
-                print(f"{pad}{'└─' if plast else '├─'} {sid:8}  "
-                      f"{shown(p.get('name') or p.get('title') or '')}{tag}")
-                cwd = p.get("cwd", "")
-                if cwd and cwd != common:
-                    # 10 spaces lines the cwd up under the pane name: the two
-                    # tree connectors are 3 wide each, then the 8-wide id field
-                    # and its 2-space gutter.
-                    print(f"{pad}{'   ' if plast else '│  '}{'':10}{tilde(cwd)}")
-    # The Claude background sessions that no pane attached to, which restore
-    # opens in windows of the tmux session "background".
-    bg = getattr(sessions, "background", [])
-    if bg:
-        print("background sessions with no pane, which restore opens in the tmux session 'background'")
-    for bi, b in enumerate(bg):
-        blast = bi == len(bg) - 1
-        sid = shown(str(b.get("session_id") or "")[:8]) or "—fresh—"
-        tag = "  (background)"
-        if b.get("config_dir"):
-            tag += f"  (config {tilde(str(b['config_dir']))})"
-        print(f"{'└─' if blast else '├─'} {sid:8}  {shown(str(b.get('name') or ''))}{tag}")
-        cwd = b.get("cwd", "")
-        if cwd and cwd != common:
-            # 13 spaces line the cwd up under the name, as for a pane.
-            print(f"{'   ' if blast else '│  '}{'':10}{tilde(str(cwd))}")
-
-
-saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(primary)))
-blocks = [(load(primary), f"snapshot  saved {saved}")]
-if show_all:
-    for path in gens:
-        ts = os.path.basename(path)[:-len(".json")].split(".")[-1]
-        # A generation is written in place, so one whose write was cut short
-        # is left truncated. It is listed as unreadable, and the rest still are.
-        try:
-            block = load(path)
-        except (OSError, ValueError, AttributeError) as err:
-            block = err
-        blocks.append((block, f"generation {ts}"))
-
-# A cwd shared by more than one pane becomes the default: stated once up top,
-# omitted per pane. Every pane sharing one checkout is the normal case, and
-# repeating it buries the pane that is somewhere else — which is the one that
-# matters, because a pane in a worktree may not come back on restore. Counted
-# across every block about to print, not just the newest: a moment when one
-# pane is open would otherwise flip the whole listing back to repeating it.
-cwds = [c for block, _ in blocks if isinstance(block, list) for c in all_cwds(block)]
-common = ""
-if cwds:
-    top = max(set(cwds), key=cwds.count)
-    if cwds.count(top) > 1:
-        common = top
-
-sessions, label = blocks[0]
-print(headline(sessions, label))
-if common:
-    everywhere = cwds.count(common) == len(cwds)
-    print(f"{'all panes in' if everywhere else 'cwd is'} {tilde(common)}"
-          f"{'' if everywhere else ' unless shown'}")
-print()
-tree(sessions, common)
-
-if not gens:
-    sys.exit(0)
-
-# Generations are the undo buffer for `save`, not part of the daily view: you
-# reach for one only when the newest snapshot recorded something worse than
-# what preceded it. So the default collapses them to a count.
-if not show_all:
-    it = "it" if len(gens) == 1 else "them"
-    print(f"\n… and {plural(len(gens), 'generation')} (list --all to see {it})")
-    sys.exit(0)
-
-print(f"\n{plural(len(gens), 'generation')}, newest first — restore one with --at <ts>")
-for block, label in blocks[1:]:
-    print()
-    if block is None:
-        print(f"{label}  ·  written by a newer tmux-agent-panes — update to list or restore it")
-        continue
-    if isinstance(block, Exception):
-        print(f"{label}  ·  unreadable ({shown(str(block))})")
-        continue
-    print(headline(block, label))
-    tree(block, common)
-PY
+    "$PY_BIN" -I "$PY_DIR/cmd_list.py" "$show_all" "$primary" ${gens[@]+"${gens[@]}"}
 }
 
 # What doctor needs to know about Claude Code's save triggers, one
@@ -4007,161 +3236,7 @@ PY
 # .claude/settings.json is the user's. Its plugin setting is still applied at
 # every position, because a later one takes precedence.
 claude_hook_sources() {
-  "$PY_BIN" -I - "$@" <<'PY'
-import json, os, re, sys
-
-# What a SessionStart group runs: the command of each of its command hooks,
-# and the args of one in exec form, which Claude Code's hooks page describes.
-# A matcher, a status message or a prompt that names this tool runs nothing.
-# The page also says `if` is evaluated only on tool events, and that on any
-# other event a hook with `if` set doesn't run. So a hook with `if` counts
-# only when conditional is true, which asks for those hooks alone.
-def commands(group, conditional=False):
-    hooks = group.get("hooks")
-    for h in hooks if isinstance(hooks, list) else []:
-        if not isinstance(h, dict) or h.get("type") != "command":
-            continue
-        if (h.get("if") is not None) != conditional:
-            continue
-        if isinstance(h.get("command"), str):
-            yield h["command"]
-        if isinstance(h.get("args"), list):
-            yield from (a for a in h["args"] if isinstance(a, str))
-
-def ours(key):
-    return isinstance(key, str) and key.split("@", 1)[0] == "tmux-agent-panes"
-
-# The session starts that happen inside a running session, in the same pane,
-# that doctor checks a save hook's matcher for. Claude Code's hooks page names
-# the source of each: /clear fires clear, compaction fires compact, /resume
-# inside a session fires resume, as --resume does at launch, and /branch fires
-# fork, as --fork-session does at launch. Its commands page says /branch
-# switches the session into the new branch.
-IN_PANE = ("clear", "compact", "resume", "fork")
-
-# The starts of IN_PANE that a SessionStart matcher leaves out. Claude Code's
-# hooks page gives the rules. No matcher, "" and "*" match every start. A
-# matcher of only letters, digits, _, -, spaces, commas and | is a list of
-# exact names. Any other matcher is a regular expression, matched anywhere in
-# the name. One that Python can't compile is taken as matching, because
-# doctor can't tell.
-def left_out(m):
-    if m is None or m in ("", "*") or not isinstance(m, str):
-        return []
-    if re.fullmatch(r"[A-Za-z0-9_\- ,|]*", m):
-        names = {n.strip() for n in re.split(r"[|,]", m)}
-        return [n for n in IN_PANE if n not in names]
-    try:
-        r = re.compile(m)
-    except re.error:
-        return []
-    return [n for n in IN_PANE if not r.search(n)]
-
-def listed(names):
-    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
-
-installed, projects, args = sys.argv[1], sys.argv[2], sys.argv[3:]
-files = args[:args.index("--managed")] if "--managed" in args else args
-managed = args[len(files) + 1:]
-here = {os.path.realpath(p) for p in projects.splitlines() if p}
-seen = set()
-saving = []  # each settings file with a save hook, its save hooks, and whether it is managed
-disable_all = None  # disableAllHooks after precedence, and whether a managed file set it
-managed_only = False
-managed_enabled = []  # each managed file's enabledPlugins entry for this tool, reported below
-for f, is_managed in [(f, False) for f in files] + [(f, True) for f in managed]:
-    tag = "managed-" if is_managed else ""
-    first = os.path.realpath(f) not in seen
-    seen.add(os.path.realpath(f))
-    if not os.path.isfile(f):
-        continue
-    try:
-        d = json.load(open(f))
-    except Exception:
-        if first:
-            print(f"unreadable\t{f}")
-        continue
-    if not isinstance(d, dict):
-        continue
-    hooks = d.get("hooks")
-    groups = hooks.get("SessionStart") if isinstance(hooks, dict) else None
-    ours_groups = [g for g in groups if isinstance(g, dict)
-                   and any("tmux-agent-panes" in s for s in commands(g))] if isinstance(groups, list) else []
-    if first and ours_groups:
-        print(f"{tag}hook\t{f}")
-        saving.append((f, ours_groups, is_managed))
-    if first and isinstance(groups, list) and any(
-            isinstance(g, dict) and any("tmux-agent-panes" in s for s in commands(g, True))
-            for g in groups):
-        print(f"conditional\t{f}")
-    # Claude Code applies the value left after settings precedence, so a
-    # later file's value is reported too, as for the plugin's setting below.
-    if isinstance(d.get("disableAllHooks"), bool):
-        print(f"{tag}disable\t{f}\t{str(d['disableAllHooks']).lower()}")
-        disable_all = (d["disableAllHooks"], is_managed)
-    # Claude Code's settings reference gives allowManagedHooksOnly a managed
-    # scope. Its managed settings page merges the managed files in order, and
-    # a later file's single value replaces an earlier one's, so the last file
-    # that sets it decides.
-    if is_managed and isinstance(d.get("allowManagedHooksOnly"), bool):
-        print(f"managed-only\t{f}\t{str(d['allowManagedHooksOnly']).lower()}")
-        managed_only = d["allowManagedHooksOnly"]
-    plugins = d.get("enabledPlugins")
-    if isinstance(plugins, dict):
-        for k, v in plugins.items():
-            if ours(k) and isinstance(v, bool):
-                if is_managed:
-                    managed_enabled.append((f, k, v))
-                else:
-                    print(f"enabled\t{f}\t{str(v).lower()}")
-# Which save hooks run. Claude Code's settings reference says disableAllHooks
-# in managed settings turns off every hook, managed ones included, and in any
-# other file turns off every hook but the managed ones. allowManagedHooksOnly
-# also leaves only the managed ones.
-if disable_all and disable_all[0] and disable_all[1]:
-    saving = []
-elif (disable_all and disable_all[0]) or managed_only:
-    saving = [s for s in saving if s[2]]
-# A start is left out only when every save hook in every settings file leaves
-# it out, so one hook on startup and another on clear, compact, resume and
-# fork cover those starts between them, in one file or in two.
-every = [g for _, saves, _ in saving for g in saves]
-missed = [n for n in IN_PANE
-          if every and all(n in left_out(g.get("matcher")) for g in every)]
-for f, saves, _ in saving if missed else []:
-    matchers = "', '".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(g.get("matcher"))) for g in saves)
-    print(f"narrow\t{f}\t{matchers}\t{listed(missed)}")
-try:
-    records = json.load(open(installed)).get("plugins") or {}
-except Exception:
-    records = {}
-# The plugin can be installed more than once: for the user, and for each
-# project, which the entry names by its projectPath. An install that applies
-# here wins over one that doesn't.
-found = []
-for k, entries in records.items():
-    if ours(k) and isinstance(entries, list):
-        for e in entries:
-            if not isinstance(e, dict):
-                continue
-            path = e.get("projectPath")
-            applies = e.get("scope") == "user" or (
-                isinstance(path, str) and os.path.realpath(path) in here)
-            found.append((applies, k, e))
-installed_id = None
-if found:
-    applies, installed_id, e = sorted(found, key=lambda x: not x[0])[0]
-    print(f"installed\t{installed_id}\t{e.get('version') or ''}\t{e.get('scope') or ''}\t{'yes' if applies else 'no'}")
-# Claude Code's settings reference says managed settings force a plugin on by
-# its full plugin@marketplace id, and a plugin with the same name from another
-# marketplace stays blocked. So with the plugin installed, a managed entry
-# counts only for the installed id. With none installed, each one is reported,
-# so doctor can say the plugin is enabled but not installed. They come after
-# every other file's, which they override.
-for mf, mk, mv in managed_enabled:
-    if installed_id is None or mk == installed_id:
-        print(f"managed-enabled\t{mf}\t{str(mv).lower()}")
-PY
+  "$PY_BIN" -I "$PY_DIR/claude_hook_sources.py" "$@"
 }
 
 # The system directory of Claude Code's managed settings files, which
@@ -4285,40 +3360,8 @@ grok_system_dir() { printf '%s\n' "${TMUX_AGENT_PANES_GROK_SYSTEM_DIR:-/etc/grok
 grok_managed_only_file() {
   local dir
   dir="$(grok_system_dir)"
-  "$PY_BIN" -I - "$dir/requirements.toml" "$dir/managed_config.toml" \
-    "$(claude_managed_dir)/managed-settings.json" "$1/requirements.toml" "$1/managed_config.toml" <<'PY'
-import json, re, sys
-KEYS = ("allow_managed_hooks_only", "allowManagedHooksOnly")
-
-def toml_sets(path):
-    try:
-        lines = open(path, errors="replace").read().split("\n")
-    except OSError:
-        return False
-    for line in lines:
-        line = line.strip()
-        if line.startswith("["):
-            return False
-        m = re.fullmatch(r"""["']?([A-Za-z_]+)["']?\s*=\s*(.*)""", line)
-        if not m or m.group(1) not in KEYS:
-            continue
-        value = re.fullmatch(r"(true|false)\s*(#.*)?", m.group(2))
-        if not value or value.group(1) == "true":
-            return True
-    return False
-
-def json_sets(path):
-    try:
-        d = json.load(open(path))
-    except Exception:
-        return False
-    return isinstance(d, dict) and any(k in d and d[k] is not False for k in KEYS)
-
-for path in sys.argv[1:]:
-    if (json_sets if path.endswith(".json") else toml_sets)(path):
-        print(path)
-        break
-PY
+  "$PY_BIN" -I "$PY_DIR/grok_managed_only_file.py" "$dir/requirements.toml" "$dir/managed_config.toml" \
+    "$(claude_managed_dir)/managed-settings.json" "$1/requirements.toml" "$1/managed_config.toml"
 }
 
 # True when Grok's compatibility with $1, claude or cursor, is off for hooks,
@@ -4351,37 +3394,8 @@ PY
 grok_compat_off() {
   local sys_dir
   sys_dir="$(grok_system_dir)"
-  "$PY_BIN" -I - "$1" "$sys_dir/requirements.toml" "$2/requirements.toml" "$2/config.toml" \
-    "$2/managed_config.toml" "$sys_dir/managed_config.toml" <<'PY'
-import os, re, sys
-which, *paths = sys.argv[1:]
-value = os.environ.get(f"GROK_{which.upper()}_HOOKS_ENABLED", "").strip().lower()
-if value in ("0", "false", "no", "off", "disabled"):
-    sys.exit(0)
-if value in ("1", "true", "yes", "on", "enabled"):
-    sys.exit(1)
-# The files come in the order they win, so the first that sets the switch
-# decides.
-for path in paths:
-    try:
-        lines = open(path, errors="replace").read().split("\n")
-    except OSError:
-        continue
-    table = ""
-    for line in lines:
-        line = line.strip()
-        # A [[...]] header starts an array of tables, and its keys are its own.
-        header = re.fullmatch(r"\[\[?([^\[\]]*)\]\]?(\s*#.*)?", line)
-        if header:
-            table = re.sub(r"[\s\"']", "", header.group(1))
-            continue
-        m = re.fullmatch(r"([A-Za-z0-9_.\"' -]+?)\s*=\s*(true|false)(\s*#.*)?", line)
-        if m:
-            key = re.sub(r"[\s\"']", "", m.group(1))
-            if (table + "." + key if table else key) == f"compat.{which}.hooks":
-                sys.exit(0 if m.group(2) == "false" else 1)
-sys.exit(1)
-PY
+  "$PY_BIN" -I "$PY_DIR/grok_compat_off.py" "$1" "$sys_dir/requirements.toml" "$2/requirements.toml" "$2/config.toml" \
+    "$2/managed_config.toml" "$sys_dir/managed_config.toml"
 }
 
 # The save hooks Grok would run for a session started in this directory, read
@@ -4441,746 +3455,7 @@ PY
 #     isn't counted, and a plugin there that has the name of one read here
 #     isn't seen to replace it.
 grok_save_triggers() {
-  "$PY_BIN" -I - "$@" <<'PY'
-import hashlib, itertools, json, os, re, sys
-
-grok_home, system_dir, top, claude_on, cursor_on = sys.argv[1:6]
-home = os.environ.get("HOME", "")
-cwd = os.getcwd()
-TOOL = "tmux-agent-panes"
-
-
-class Bad(Exception):
-    pass
-
-
-class Other:
-    """A TOML value that is neither a string, an integer, a Boolean, an
-    array nor a table, such as a float or a date."""
-
-
-# A reader for the TOML that Grok's files hold. Python reads TOML only from
-# 3.11 on. It reads tables, arrays of tables, dotted and quoted keys, the four
-# kinds of string, arrays and inline tables over several lines, and Booleans
-# and integers. Any other value is read as an Other. It raises Bad where the
-# file isn't TOML, and Grok then skips the file, as Grok does.
-class Toml:
-    BARE = re.compile(r"[A-Za-z0-9_-]+")
-    SCALAR = re.compile(r"[0-9A-Za-z_:.+-]+(?: [0-9][0-9:.+Z-]*)?")
-    ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\", "e": "\x1b"}
-
-    def __init__(self, text):
-        self.s, self.i = text, 0
-
-    def peek(self):
-        return self.s[self.i:self.i + 1]
-
-    def ws(self):
-        while self.peek() in (" ", "\t"):
-            self.i += 1
-
-    def ws_comment(self):
-        self.ws()
-        if self.peek() == "#":
-            j = self.s.find("\n", self.i)
-            self.i = len(self.s) if j < 0 else j
-
-    def ws_lines(self):
-        while True:
-            self.ws_comment()
-            if self.peek() not in ("\n", "\r"):
-                return
-            self.i += 1
-
-    def key(self):
-        parts = []
-        while True:
-            self.ws()
-            c = self.peek()
-            if c == '"':
-                parts.append(self.basic())
-            elif c == "'":
-                parts.append(self.literal())
-            else:
-                m = self.BARE.match(self.s, self.i)
-                if not m:
-                    raise Bad
-                parts.append(m.group())
-                self.i = m.end()
-            self.ws()
-            if self.peek() != ".":
-                return parts
-            self.i += 1
-
-    def escape(self):
-        e = self.s[self.i + 1:self.i + 2]
-        if e in self.ESCAPES:
-            self.i += 2
-            return self.ESCAPES[e]
-        n = {"u": 4, "U": 8, "x": 2}.get(e)
-        digits = self.s[self.i + 2:self.i + 2 + (n or 0)]
-        if not n or not re.fullmatch(r"[0-9A-Fa-f]{%d}" % n, digits):
-            raise Bad
-        self.i += 2 + n
-        try:
-            return chr(int(digits, 16))
-        except (ValueError, OverflowError):
-            raise Bad
-
-    def closing(self, quote):
-        """Past a closing triple quote, with up to two more quotes that
-        belong to the string."""
-        j, extra = self.i + 3, 0
-        while extra < 2 and self.s.startswith(quote, j):
-            j, extra = j + 1, extra + 1
-        self.i = j
-        return quote * extra
-
-    def basic(self):
-        out = []
-        if self.s.startswith('"""', self.i):
-            self.i += 3
-            self.i += 2 if self.s.startswith("\r\n", self.i) else self.s.startswith("\n", self.i)
-            while True:
-                if self.i >= len(self.s):
-                    raise Bad
-                if self.s.startswith('"""', self.i):
-                    out.append(self.closing('"'))
-                    return "".join(out)
-                c = self.s[self.i]
-                if c == "\\" and self.s[self.i + 1:self.i + 2] in (" ", "\t", "\r", "\n"):
-                    self.i += 1
-                    while self.peek() in (" ", "\t", "\r", "\n"):
-                        self.i += 1
-                elif c == "\\":
-                    out.append(self.escape())
-                else:
-                    out.append(c)
-                    self.i += 1
-        self.i += 1
-        while True:
-            c = self.peek()
-            if c in ("", "\n"):
-                raise Bad
-            if c == '"':
-                self.i += 1
-                return "".join(out)
-            if c == "\\":
-                out.append(self.escape())
-            else:
-                out.append(c)
-                self.i += 1
-
-    def literal(self):
-        if self.s.startswith("'''", self.i):
-            self.i += 3
-            self.i += 2 if self.s.startswith("\r\n", self.i) else self.s.startswith("\n", self.i)
-            j = self.s.find("'''", self.i)
-            if j < 0:
-                raise Bad
-            body, self.i = self.s[self.i:j], j
-            return body + self.closing("'")
-        self.i += 1
-        j = self.s.find("'", self.i)
-        if j < 0 or "\n" in self.s[self.i:j]:
-            raise Bad
-        body, self.i = self.s[self.i:j], j + 1
-        return body
-
-    def value(self):
-        c = self.peek()
-        if c == '"':
-            return self.basic()
-        if c == "'":
-            return self.literal()
-        if c == "[":
-            self.i += 1
-            out = []
-            while True:
-                self.ws_lines()
-                if self.peek() == "]":
-                    self.i += 1
-                    return out
-                out.append(self.value())
-                self.ws_lines()
-                if self.peek() == ",":
-                    self.i += 1
-                elif self.peek() == "]":
-                    self.i += 1
-                    return out
-                else:
-                    raise Bad
-        if c == "{":
-            self.i += 1
-            out = {}
-            while True:
-                self.ws_lines()
-                if self.peek() == "}":
-                    self.i += 1
-                    return out
-                k = self.key()
-                if self.peek() != "=":
-                    raise Bad
-                self.i += 1
-                self.ws()
-                self.assign(out, k, self.value())
-                self.ws_lines()
-                if self.peek() == ",":
-                    self.i += 1
-                elif self.peek() == "}":
-                    self.i += 1
-                    return out
-                else:
-                    raise Bad
-        m = self.SCALAR.match(self.s, self.i)
-        if not m:
-            raise Bad
-        self.i = m.end()
-        word = m.group().rstrip()
-        if word in ("true", "false"):
-            return word == "true"
-        if re.fullmatch(r"[+-]?(0|[1-9](_?[0-9])*)", word):
-            return int(word.replace("_", ""))
-        return Other()
-
-    def walk(self, table, keys):
-        for k in keys:
-            v = table.setdefault(k, {})
-            if isinstance(v, list):
-                if not v or not isinstance(v[-1], dict):
-                    raise Bad
-                v = v[-1]
-            if not isinstance(v, dict):
-                raise Bad
-            table = v
-        return table
-
-    def assign(self, table, keys, value):
-        table = self.walk(table, keys[:-1])
-        if keys[-1] in table:
-            raise Bad
-        table[keys[-1]] = value
-
-    def parse(self):
-        root = current = {}
-        while True:
-            self.ws_lines()
-            if self.i >= len(self.s):
-                return root
-            if self.s.startswith("[[", self.i):
-                self.i += 2
-                k = self.key()
-                if not self.s.startswith("]]", self.i):
-                    raise Bad
-                self.i += 2
-                parent = self.walk(root, k[:-1])
-                tables = parent.setdefault(k[-1], [])
-                if not isinstance(tables, list):
-                    raise Bad
-                current = {}
-                tables.append(current)
-            elif self.peek() == "[":
-                self.i += 1
-                k = self.key()
-                if self.peek() != "]":
-                    raise Bad
-                self.i += 1
-                current = self.walk(root, k)
-            else:
-                k = self.key()
-                if self.peek() != "=":
-                    raise Bad
-                self.i += 1
-                self.ws()
-                self.assign(current, k, self.value())
-            self.ws_comment()
-            if self.peek() not in ("", "\n", "\r"):
-                raise Bad
-
-
-def read_toml(path):
-    """The table in TOML file path, or None when it is missing or isn't
-    TOML."""
-    try:
-        return Toml(open(path, errors="replace").read()).parse()
-    except (OSError, Bad, RecursionError):
-        return None
-
-
-def read_json(path):
-    try:
-        return json.load(open(path))
-    except Exception:
-        return None
-
-
-# The names Grok accepts for each event, from event.rs. A key that isn't one
-# of them is skipped.
-SESSION_START = ("SessionStart", "session_start", "sessionStart")
-EVENTS = set(SESSION_START) | {
-    "UserPromptSubmit", "user_prompt_submit", "beforeSubmitPrompt",
-    "PreToolUse", "pre_tool_use", "preToolUse", "beforeShellExecution", "beforeMCPExecution", "beforeReadFile",
-    "PostToolUse", "post_tool_use", "postToolUse", "afterShellExecution", "afterMCPExecution",
-    "afterFileEdit", "afterAgentResponse", "afterAgentThought",
-    "PostToolUseFailure", "post_tool_use_failure", "postToolUseFailure",
-    "PermissionDenied", "permission_denied", "permissionDenied", "Stop", "stop",
-    "StopFailure", "stop_failure", "stopFailure", "StopCancelled", "stop_cancelled", "stopCancelled",
-    "Notification", "notification", "SubagentStart", "subagent_start", "subagentStart",
-    "SubagentStop", "subagent_stop", "subagentStop", "SubagentEnd", "subagent_end", "subagentEnd",
-    "PreCompact", "pre_compact", "preCompact", "PostCompact", "post_compact", "postCompact",
-    "SessionEnd", "session_end", "sessionEnd",
-}
-
-
-def groups_of(value):
-    """The matcher groups of one event, checked as Grok's MatcherGroup and
-    RawHandler types are: a group is a table with a list of handlers under
-    hooks, and a handler has a string type. Raises Bad otherwise."""
-    if not isinstance(value, list):
-        raise Bad
-    out = []
-    for group in value:
-        if not isinstance(group, dict):
-            raise Bad
-        matcher = group.get("matcher")
-        handlers = group.get("hooks")
-        if matcher is not None and not isinstance(matcher, str) or not isinstance(handlers, list):
-            raise Bad
-        for h in handlers:
-            if not isinstance(h, dict) or not isinstance(h.get("type"), str):
-                raise Bad
-            if any(h.get(f) is not None and not isinstance(h.get(f), str) for f in ("command", "url")):
-                raise Bad
-            timeout = h.get("timeout")
-            if timeout is not None and not (type(timeout) is int and timeout >= 0):
-                raise Bad
-            env = h.get("env")
-            if env is not None and not (isinstance(env, dict) and all(isinstance(v, str) for v in env.values())):
-                raise Bad
-        out.append((matcher or "", handlers))
-    return out
-
-
-def session_start_groups(hooks, strict):
-    """The SessionStart groups of a hooks table, by the name each is under, or
-    None when Grok loads nothing from it. A JSON file is strict: one
-    malformed event drops the whole file. A TOML file drops only that event."""
-    if not isinstance(hooks, dict):
-        return None
-    found = []
-    for key, value in hooks.items():
-        if key not in EVENTS:
-            continue
-        try:
-            groups = groups_of(value)
-        except Bad:
-            if strict:
-                return None
-            continue
-        if key in SESSION_START:
-            found.append((key, groups))
-    return found
-
-
-def specs_of(found, prefix):
-    """Each SessionStart handler of found as (name candidates, matcher,
-    handler). Grok numbers the groups of all the event's names together, in
-    the order of a hash map, so with two names in one file each order is a
-    candidate."""
-    out = {}
-    for order in itertools.permutations(range(len(found))):
-        g = 0
-        for index in order:
-            key, groups = found[index]
-            for local, (matcher, handlers) in enumerate(groups):
-                for h_index, handler in enumerate(handlers):
-                    spot = (index, local, h_index)
-                    names = out.setdefault(spot, (set(), matcher, handler))[0]
-                    names.add(f"{prefix}:session_start[{g}].hooks[{h_index}]")
-                g += 1
-    return [out[spot] for spot in sorted(out)]
-
-
-def builds(handler):
-    """Whether Grok makes a hook of a handler: a command with its command, or
-    an http hook with its URL. build_one_spec drops any other, and the hook
-    after it keeps its position."""
-    kind = handler.get("type")
-    return (kind == "command" and isinstance(handler.get("command"), str)
-            or kind == "http" and isinstance(handler.get("url"), str))
-
-
-def is_save(handler, source_dir, plugin=None, root=None):
-    """Whether a handler runs this tool's save: a command that names the
-    tool, or the session-start script of this tool's own plugin. Grok runs
-    the command alone, so a Claude Code hook whose args hold the rest of its
-    command line doesn't save under Grok.
-
-    Grok puts a plugin's root in place of ${CLAUDE_PLUGIN_ROOT} and
-    ${GROK_PLUGIN_ROOT} when it loads the hook. run_command_hook in
-    runner/command.rs then runs a command through sh -c only when it holds a
-    space, one of | & ; > < $, or starts with ~. Any other command is run as a
-    path, from the hook file's directory when it is relative, and fails when
-    that path doesn't exist. The plugin's command,
-    bash "${CLAUDE_PLUGIN_ROOT}/scripts/session-start", holds a space, so Grok
-    runs it through sh -c. The plugin in 0.4.0 and earlier ran
-    "${CLAUDE_PLUGIN_ROOT}"/scripts/session-start, which Grok runs as a path
-    that keeps its quotes, so it ran only from a root that holds such a
-    character."""
-    command = handler.get("command")
-    if handler.get("type") != "command" or not isinstance(command, str) or handler.get("args"):
-        return False
-    if not (TOOL in command or (plugin == TOOL and "scripts/session-start" in command)):
-        return False
-    if root is not None:
-        command = command.replace("${CLAUDE_PLUGIN_ROOT}", root).replace("${GROK_PLUGIN_ROOT}", root)
-    if any(c in command for c in " |&;><$") or command.startswith("~"):
-        return True
-    return os.path.exists(command if os.path.isabs(command) else os.path.join(source_dir, command))
-
-
-def stem(path):
-    name = os.path.basename(path)
-    return name[:-len(".json")] if name.endswith(".json") else os.path.splitext(name)[0]
-
-
-def hook_file_names(directory):
-    """The hook files Grok reads from a directory: its *.json files, not
-    hidden, not an editor's backup, sorted."""
-    try:
-        names = os.listdir(directory)
-    except OSError:
-        return []
-    keep = [n for n in names if n.endswith(".json") and len(n) > 5 and not n.startswith(".")
-            and not n.endswith(("~", ".swp", ".swo")) and os.path.isfile(os.path.join(directory, n))]
-    return [os.path.join(directory, n) for n in sorted(keep)]
-
-
-# A source is a file, the category doctor reports it under, its name prefix,
-# its rank when Grok keeps one copy of a hook it finds twice, and whether
-# Grok runs its hooks whatever the disabled-hooks file says.
-def file_sources(path, category, scope):
-    if os.path.isdir(path):
-        files = hook_file_names(path)
-    else:
-        files = [path]
-    return [(f, category, f"{scope}/{stem(f)}") for f in files]
-
-
-def configured_paths():
-    """The absolute paths in Grok's hooks-paths file, as
-    resolve_global_hook_sources reads them."""
-    try:
-        lines = open(os.path.join(grok_home, "hooks-paths"), errors="replace").read().splitlines()
-    except OSError:
-        return []
-    out = []
-    for line in lines:
-        line = line.strip()
-        if line and os.path.isabs(line) and line not in out:
-            out.append(line)
-    return out
-
-
-def claude_imported():
-    config = read_toml(os.path.join(grok_home, "config.toml")) or {}
-    compat = config.get("claude_compat")
-    return isinstance(compat, dict) and compat.get("imported") is True
-
-
-def disabled_names():
-    try:
-        lines = open(os.path.join(grok_home, "disabled-hooks"), errors="replace").read().splitlines()
-    except OSError:
-        return set()
-    return {l.strip() for l in lines if l.strip() and not l.strip().startswith("#")}
-
-
-def merged_config():
-    """Grok's [plugins] settings, from its config files in the order Grok's
-    configuration reference merges them, a later file's value replacing an
-    earlier one's: /etc/grok's managed_config.toml, the one in Grok's home
-    directory, config.toml, the requirements.toml in Grok's home directory,
-    then /etc/grok's. When a file can't be read as TOML here, no plugin
-    counts, because that file's lists could disable one."""
-    merged = {}
-    for path in (os.path.join(system_dir, "managed_config.toml"), os.path.join(grok_home, "managed_config.toml"),
-                 os.path.join(grok_home, "config.toml"), os.path.join(grok_home, "requirements.toml"),
-                 os.path.join(system_dir, "requirements.toml")):
-        if not os.path.isfile(path):
-            continue
-        table = read_toml(path)
-        if table is None:
-            return None
-        plugins = table.get("plugins")
-        if isinstance(plugins, dict):
-            merged.update(plugins)
-    return merged
-
-
-def string_list(table, key):
-    value = table.get(key) if isinstance(table, dict) else None
-    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
-
-
-def plugin_lists(config):
-    """The names and ids that enable or disable a plugin, as
-    resolve_effective_plugins_config gathers them: Grok's lists, the disabled
-    lists of a project's .grok/config.toml files, and, until Grok imports
-    Claude Code's settings, the enabledPlugins in ~/.claude/settings.json
-    that Grok's lists don't name."""
-    enabled = string_list(config, "enabled")
-    disabled = string_list(config, "disabled")
-    directory = os.path.realpath(cwd)
-    while True:
-        path = os.path.join(directory, ".grok", "config.toml")
-        if os.path.isfile(path) and os.path.realpath(path) != os.path.realpath(os.path.join(grok_home, "config.toml")):
-            disabled += string_list((read_toml(path) or {}).get("plugins"), "disabled")
-        if not top or directory == os.path.realpath(top) or os.path.dirname(directory) == directory:
-            break
-        directory = os.path.dirname(directory)
-    if not claude_imported():
-        settings = read_json(os.path.join(home, ".claude", "settings.json"))
-        plugins = settings.get("enabledPlugins") if isinstance(settings, dict) else None
-        state = {}
-        for key, value in (plugins.items() if isinstance(plugins, dict) else []):
-            name = key.split("@")[0]
-            if name and isinstance(value, bool):
-                state[name] = state.get(name, True) and value
-        for name, on in state.items():
-            if name not in enabled and name not in disabled:
-                (enabled if on else disabled).append(name)
-    return set(enabled), set(disabled)
-
-
-PLUGIN_NAME = re.compile(r"[a-z0-9-]{1,64}")
-
-
-def valid_plugin_name(name):
-    return isinstance(name, str) and bool(PLUGIN_NAME.fullmatch(name)) and not name.startswith("-") and not name.endswith("-")
-
-
-def manifest_of(root):
-    """The plugin's manifest, as load_manifest reads it, a table with only a
-    name for a plugin found by its directories, or None when Grok skips the
-    directory."""
-    for rel in ("plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json"):
-        path = os.path.join(root, rel)
-        if not os.path.isfile(path):
-            continue
-        m = read_json(path)
-        if not isinstance(m, dict) or not valid_plugin_name(m.get("name")):
-            return None
-        text = ("version", "description", "homepage", "repository", "license")
-        if any(m.get(k) is not None and not isinstance(m.get(k), str) for k in text):
-            return None
-        author = m.get("author")
-        if author is not None and not (isinstance(author, dict) and all(
-                author.get(k) is None or isinstance(author.get(k), str) for k in ("name", "email", "url"))):
-            return None
-        if "keywords" in m and not (isinstance(m["keywords"], list) and all(isinstance(k, str) for k in m["keywords"])):
-            return None
-        for k in ("skills", "commands", "agents"):
-            v = m.get(k)
-            if v is not None and not isinstance(v, str) and not (isinstance(v, list) and all(isinstance(p, str) for p in v)):
-                return None
-        return m
-    name = re.sub(r"[^a-z0-9-]", "-", os.path.basename(root.rstrip("/")).lower()).strip("-")
-    parts = (os.path.isdir(os.path.join(root, "skills")) or os.path.isdir(os.path.join(root, "commands"))
-             or os.path.isdir(os.path.join(root, "agents")) or os.path.isfile(os.path.join(root, ".mcp.json"))
-             or os.path.isfile(os.path.join(root, ".lsp.json")) or os.path.isfile(os.path.join(root, "hooks", "hooks.json")))
-    if not name or len(name) > 64 or not parts:
-        return None
-    return {"name": name}
-
-
-def plugin_roots(config):
-    """The directories of the plugins Grok finds for the user, in the order
-    discover_plugins finds them: the subdirectories of its own plugins
-    directory and of ~/.claude/plugins, then the plugins in its install
-    registry, then those in Claude Code's install record that are visible
-    from this directory. Each is (root, name from the install record or
-    None)."""
-    roots = []
-    for parent in (os.path.join(grok_home, "plugins"), os.path.join(home, ".claude", "plugins")):
-        try:
-            names = sorted(os.listdir(parent))
-        except OSError:
-            names = []
-        roots += [(os.path.join(parent, n), None) for n in names if os.path.isdir(os.path.join(parent, n))]
-    install_dir = config.get("install_dir") if isinstance(config, dict) else None
-    if isinstance(install_dir, str):
-        install_dir = os.path.join(home, install_dir[2:]) if install_dir.startswith("~/") else install_dir
-    else:
-        install_dir = os.path.join(grok_home, "installed-plugins")
-    registry = read_json(os.path.join(install_dir, "registry.json"))
-    repos = registry.get("repos") if isinstance(registry, dict) else None
-    for repo in (repos.values() if isinstance(repos, dict) else []):
-        if not isinstance(repo, dict) or not isinstance(repo.get("path"), str) or not isinstance(repo.get("plugins"), dict):
-            continue
-        for plugin in repo["plugins"].values():
-            subdir = plugin.get("subdir") if isinstance(plugin, dict) else None
-            if isinstance(subdir, str):
-                if os.path.isabs(subdir) or ".." in subdir.split("/"):
-                    continue
-                roots.append((os.path.join(repo["path"], subdir), None))
-            else:
-                roots.append((repo["path"], None))
-    record = read_json(os.path.join(home, ".claude", "plugins", "installed_plugins.json"))
-    plugins = record.get("plugins") if isinstance(record, dict) else None
-    entries = plugins.items() if isinstance(plugins, dict) else []
-    for key, installs in entries:
-        if not isinstance(installs, list):
-            continue
-        for install in installs:
-            if not isinstance(install, dict) or not isinstance(install.get("installPath"), str):
-                continue
-            scope, project = install.get("scope"), install.get("projectPath")
-            if scope in ("local", "project") or project:
-                if not isinstance(project, str) or not project:
-                    continue
-                here, there = os.path.realpath(cwd), os.path.realpath(project)
-                if here != there and not here.startswith(there.rstrip("/") + "/"):
-                    continue
-            roots.append((install["installPath"], key.split("@")[0]))
-    return roots
-
-
-def plugin_specs():
-    """The SessionStart hooks of the plugins Grok runs for the user: each
-    plugin it finds whose name or id a list enables and none disables. The
-    first plugin of each name wins, as resolve_name_conflicts keeps it
-    among plugins of one scope."""
-    config = merged_config()
-    if config is None:
-        return []
-    enabled, disabled = plugin_lists(config)
-    seen, names, specs = set(), set(), []
-    for root, record_name in plugin_roots(config):
-        if not os.path.isdir(root):
-            continue
-        canonical = os.path.realpath(root)
-        if canonical in seen:
-            continue
-        seen.add(canonical)
-        manifest = manifest_of(root)
-        if manifest is None:
-            continue
-        name = record_name or manifest["name"]
-        if name in names:
-            continue
-        names.add(name)
-        plugin_id = f"user/{hashlib.sha256(canonical.encode()).hexdigest()[:8]}/{name}"
-        if not (enabled & {name, plugin_id}) or disabled & {name, plugin_id}:
-            continue
-        hooks = manifest.get("hooks")
-        if isinstance(hooks, str):
-            path = os.path.join(root, hooks)
-            inside = os.path.realpath(path).startswith(canonical.rstrip("/") + "/")
-            data, where = (read_json(path) if inside and os.path.isfile(path) else None), path
-        elif hooks is not None:
-            data, where = hooks, os.path.join(root, "plugin.json")
-        else:
-            where = os.path.join(root, "hooks", "hooks.json")
-            data = read_json(where)
-        if not isinstance(data, dict) or "hooks" not in data:
-            continue
-        found = session_start_groups(data["hooks"], strict=True)
-        for spot_names, matcher, handler in specs_of(found or [], f"plugin/{name}/{stem(where)}"):
-            specs.append([spot_names, matcher, handler, "plugin", where, 1, False, name, root])
-    return specs
-
-
-def model(signed):
-    """The SessionStart save hooks Grok would run, in its order, as rows of
-    category, path and plugin, given whether the requirements.toml in Grok's
-    home directory matches its signature. Also the save hooks the
-    disabled-hooks file turns off, as rows of category disabled."""
-    specs = []  # each: [names, matcher, handler, category, path, rank, policy, plugin, plugin root]
-    layers = [
-        (os.path.join(system_dir, "requirements.toml"), "enforced", "requirements/system", 6, True),
-        (os.path.join(grok_home, "requirements.toml"), "own",
-         "requirements/signed" if signed else "requirements/user", 5 if signed else 3, signed),
-        (os.path.join(grok_home, "config.toml"), "own", "user", 2, False),
-        (os.path.join(grok_home, "managed_config.toml"), "own", "managed", 4, False),
-        (os.path.join(system_dir, "managed_config.toml"), "enforced", "system_managed", 7, True),
-    ]
-    for path, category, label, rank, policy in layers:
-        if not os.path.isfile(path):
-            continue
-        table = read_toml(path)
-        if table is None or "hooks" not in table:
-            continue
-        found = session_start_groups(table["hooks"], strict=False)
-        for names, matcher, handler in specs_of(found or [], label):
-            specs.append([names, matcher, handler, category, path, rank, policy, None, None])
-    sources = file_sources(os.path.join(grok_home, "hooks"), "own", "global")
-    for path in configured_paths():
-        if path != os.path.join(grok_home, "hooks"):
-            sources += file_sources(path, "own", "global")
-    imported = claude_imported()
-    if claude_on == "1" and not imported:
-        sources += [(os.path.join(home, ".claude", n), "claude", f"global/{stem(n)}")
-                    for n in ("settings.json", "settings.local.json")]
-    if cursor_on == "1":
-        sources.append((os.path.join(home, ".cursor", "hooks.json"), "cursor", "global/hooks"))
-    if top:
-        if claude_on == "1" and not imported:
-            sources += [(os.path.join(top, ".claude", n), "claude", f"project/{stem(n)}")
-                        for n in ("settings.json", "settings.local.json")]
-        sources += file_sources(os.path.join(top, ".grok", "hooks"), "project", "project")
-        if cursor_on == "1":
-            sources.append((os.path.join(top, ".cursor", "hooks.json"), "cursor", "project/hooks"))
-    for path, category, prefix in sources:
-        data = read_json(path)
-        if not isinstance(data, dict) or "hooks" not in data:
-            continue
-        found = session_start_groups(data["hooks"], strict=True)
-        for names, matcher, handler in specs_of(found or [], prefix):
-            specs.append([names, matcher, handler, category, path, 1, False, None, None])
-    # Grok keeps one copy of a hook that has the same command, URL and
-    # matcher as one before it: the first, unless a later copy comes from a
-    # tier that ranks higher. registry_from_specs_deduped does this.
-    kept, where = [], {}
-    for spec in (s for s in specs if builds(s[2])):
-        handler = spec[2]
-        key = (handler.get("command") or "", handler.get("url") or "", spec[1])
-        if key not in where:
-            where[key] = len(kept)
-            kept.append(spec)
-        elif spec[5] > kept[where[key]][5]:
-            kept[where[key]] = spec
-    kept += plugin_specs()
-    disabled = disabled_names()
-    rows = []
-    for names, matcher, handler, category, path, rank, policy, plugin, root in kept:
-        if not builds(handler) or not is_save(handler, os.path.dirname(path), plugin, root):
-            continue
-        if not policy and names & disabled:
-            rows.append(("disabled", path, ""))
-        else:
-            rows.append((category, path, plugin or ""))
-    return rows
-
-
-# Grok's deployment signs the requirements.toml in Grok's home directory,
-# which doctor can't check. Its hooks can be turned off and rank low when the
-# file doesn't match the signature, and neither when it does, so a save hook
-# counts as running only when both readings say so.
-unsigned, signed = model(False), model(True)
-for row in unsigned:
-    if row[0] != "disabled" and row in signed:
-        print("\t".join(row))
-for row in unsigned + signed:
-    if row[0] == "disabled":
-        print("\t".join(row))
-requirements = os.path.join(grok_home, "requirements.toml")
-table = read_toml(requirements) if os.path.isfile(requirements) else None
-if table is not None and "hooks" in table:
-    found = session_start_groups(table["hooks"], strict=False)
-    if any(is_save(h, grok_home) for _, _, h in specs_of(found or [], "requirements/user")):
-        print(f"signed\t{requirements}\t")
-PY
+  "$PY_BIN" -I "$PY_DIR/grok_save_triggers.py" "$@"
 }
 
 # The first of files $2… that holds a SessionStart hook naming tmux-agent-panes,
@@ -5201,248 +3476,7 @@ PY
 # anywhere else in a file, such as in a status message, a comment, a Stop hook
 # or a project path, isn't a trigger.
 save_trigger_in() {
-  "$PY_BIN" -I - "$@" <<'PY'
-import json, os, re, sys
-how, files = sys.argv[1], sys.argv[2:]
-
-def handlers(entries):
-    """The hooks in a list of SessionStart entries. In Claude Code's shape,
-    which Codex reads, they are in each entry's hooks list. In
-    Antigravity's, the entries are the hooks."""
-    for e in entries if isinstance(entries, list) else []:
-        if isinstance(e, dict) and isinstance(e.get("hooks"), list):
-            yield from (h for h in e["hooks"] if isinstance(h, dict))
-        elif isinstance(e, dict):
-            yield e
-
-def json_entries(path):
-    """The commands of file path's SessionStart hooks."""
-    try:
-        d = json.load(open(path))
-    except Exception:
-        return []
-    if not isinstance(d, dict):
-        return []
-    if how == "agy-json":
-        lists = [v.get("SessionStart") for v in d.values()
-                 if isinstance(v, dict) and v.get("enabled") is not False]
-    else:
-        hooks = d.get("hooks")
-        lists = [hooks.get("SessionStart")] if isinstance(hooks, dict) else []
-    return [h["command"] for l in lists for h in handlers(l) if isinstance(h.get("command"), str)]
-
-COMMAND_KEY = re.compile(r"""(?:command|"command"|'command')\s*=\s*""")
-STRING = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
-
-def toml_entries(path):
-    """The command values in file path's [hooks.SessionStart…] tables. A
-    command is a key at the start of a line, or after the { or , of an
-    inline table, and its value is a TOML string: "…" or '…', or one of
-    those tripled, which can span lines. Each line is read past its strings,
-    so a # or a key inside one, and a comment after one, aren't read as
-    TOML."""
-    found, table, i = [], "", 0
-    try:
-        lines = open(path, errors="replace").read().split("\n")
-    except OSError:
-        return []
-    while i < len(lines):
-        line = lines[i].strip()
-        i += 1
-        header = re.fullmatch(r"\[\[?([^\]]*)\]\]?(\s*#.*)?", line)
-        if header:
-            table = re.sub(r"[\s\"']", "", header.group(1))
-            continue
-        ours = table == "hooks.SessionStart" or table.startswith("hooks.SessionStart.")
-        # at_key: a key can start here. wanted: a string here is a command.
-        j, at_key, wanted = 0, True, False
-        while j < len(line):
-            c = line[j]
-            key = COMMAND_KEY.match(line, j) if at_key else None
-            if key:
-                j, at_key, wanted = key.end(), False, ours
-                continue
-            quote = line[j:j + 3] if line[j:j + 3] in ('"""', "'''") else ""
-            if quote:
-                end = line.find(quote, j + 3)
-                body = line[j + 3:] if end < 0 else line[j + 3:end]
-                while end < 0 and i < len(lines):
-                    line, i = lines[i], i + 1
-                    end = line.find(quote)
-                    body += "\n" + (line if end < 0 else line[:end])
-                if wanted:
-                    found.append(body)
-                if end < 0:
-                    break
-                j, at_key, wanted = end + 3, False, False
-                continue
-            if c in "\"'":
-                string = STRING.match(line, j)
-                if not string:
-                    break
-                if wanted:
-                    found.append(string.group(1) if c == '"' else string.group(2))
-                j, at_key, wanted = string.end(), False, False
-                continue
-            if c == "#":
-                break
-            if c not in " \t":
-                at_key, wanted = c in "{,", False
-            j += 1
-    return found
-
-def entries(path):
-    return toml_entries(path) if how == "toml" else json_entries(path)
-
-# For the scripts mode: which scripts a hook's command runs. The command is
-# split into simple commands at ; & | ( ) and newlines, as a shell would. In
-# each, the program is the first word after variable assignments, a keyword
-# such as `if`, and a wrapper such as `env`, `exec` or `nohup`. When the
-# program is a shell or another interpreter, the script is its first argument
-# that isn't an option, and the command string of `sh -c` is read the same
-# way. A word is the script when, expanded by expand() below from doctor's own
-# environment, it is an absolute path to the same file. So the script's name
-# in an echo, in a comment, or inside another file's name doesn't count.
-SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "mksh"}
-INTERPRETERS = SHELLS | {"python", "python3", "perl", "ruby", "node"}
-WRAPPERS = {"env", "exec", "nohup", "command", "setsid", "time", "nice"}
-KEYWORDS = {"!", "{", "}", "if", "then", "elif", "else", "while", "until", "do"}
-REDIRECTS = {"<", ">", ">>", ">&", "<&", "&>", "&>>", "<<", "<<<", ">|", "<>"}
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
-
-def simple_commands(command):
-    import shlex
-    lexer = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        return
-    words, skip = [], False
-    for t in tokens:
-        if skip:
-            skip = False
-        elif t in REDIRECTS:
-            skip = True
-        elif t and all(c in "();|&" for c in t):
-            if words:
-                yield words
-            words = []
-        else:
-            words.append(t)
-    if words:
-        yield words
-
-def scripts_run(words, depth=0):
-    i = 0
-    while i < len(words):
-        w = words[i]
-        if w in KEYWORDS or ASSIGNMENT.fullmatch(w):
-            i += 1
-        elif os.path.basename(w) in WRAPPERS:
-            i += 1
-            while i < len(words) and (words[i].startswith("-") or ASSIGNMENT.fullmatch(words[i])):
-                i += 1
-        else:
-            break
-    if i >= len(words):
-        return
-    program, args = words[i], words[i + 1:]
-    if os.path.basename(program) not in INTERPRETERS:
-        yield program
-        return
-    j, string = 0, False
-    while j < len(args) and args[j][:1] in ("-", "+") and args[j] not in ("-", "--"):
-        if os.path.basename(program) in SHELLS and args[j][:2] != "--" and "c" in args[j][1:]:
-            string = True
-        j += 1
-    j += j < len(args) and args[j] == "--"
-    if j >= len(args):
-        return
-    if not string:
-        yield args[j]
-    elif depth < 3:
-        for inner in simple_commands(args[j]):
-            yield from scripts_run(inner, depth + 1)
-
-NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
-def expand(word):
-    """word with a leading ~ and the parameter expansions $VAR, ${VAR},
-    ${VAR-default} and ${VAR:-default} expanded, as a POSIX shell expands
-    them: an unset variable gives an empty string, ${VAR-default} gives the
-    default when VAR is unset, and ${VAR:-default} when it is unset or empty.
-    The default is expanded the same way. Every other expansion, such as
-    ${VAR%/} or $(…), is left as written, so a word that holds one doesn't
-    name a file. os.path.expandvars reads none of the forms with a default."""
-    word = os.path.expanduser(word) if word.startswith("~") else word
-    out, i = [], 0
-    while i < len(word):
-        if word[i] != "$":
-            out.append(word[i])
-            i += 1
-            continue
-        name = NAME.match(word, i + 1)
-        if name:
-            out.append(os.environ.get(name.group(), ""))
-            i = name.end()
-            continue
-        name = NAME.match(word, i + 2) if word.startswith("{", i + 1) else None
-        # The } that closes this ${, past any ${…} nested in its default.
-        end, depth, j = None, 1, i + 2
-        while name and j < len(word):
-            if word.startswith("${", j):
-                depth, j = depth + 1, j + 2
-                continue
-            if word[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    end = j
-                    break
-            j += 1
-        if end is not None:
-            value, rest = os.environ.get(name.group()), word[name.end():end]
-            if rest == "":
-                out.append(value or "")
-            elif rest.startswith(":-"):
-                out.append(value if value else expand(rest[2:]))
-            elif rest.startswith("-"):
-                out.append(value if value is not None else expand(rest[1:]))
-            else:
-                out.append(word[i:end + 1])
-            i = end + 1
-            continue
-        out.append("$")
-        i += 1
-    return "".join(out)
-
-def runs(command, path):
-    target = os.path.realpath(path)
-    for words in simple_commands(command):
-        for word in scripts_run(words):
-            word = expand(word)
-            if os.path.isabs(word) and os.path.realpath(word) == target:
-                return True
-    return False
-
-if how == "scripts":
-    commands = [s for f in files[1:] for s in (toml_entries(f) if f.endswith(".toml") else json_entries(f))]
-    for root, _, names in os.walk(files[0], followlinks=True):
-        for name in sorted(names):
-            path = os.path.join(root, name)
-            try:
-                named = "tmux-agent-panes" in open(path, errors="replace").read()
-            except OSError:
-                continue
-            if named and any(runs(c, path) for c in commands):
-                print(path)
-                sys.exit(0)
-    sys.exit(0)
-for f in files:
-    if any("tmux-agent-panes" in e for e in entries(f)):
-        print(f)
-        sys.exit(0)
-PY
+  "$PY_BIN" -I "$PY_DIR/save_trigger_in.py" "$@"
 }
 
 # The JSON that `doctor --json` prints, built from what cmd_doctor collected.
@@ -5452,67 +3486,7 @@ PY
 # problem or warning, its code, its message. A finding of kind `snapshot`
 # marks where the snapshot check's own findings, in TAP_DOCTOR_SNAPSHOT, go.
 doctor_json() {
-  "$PY_BIN" -I - "$@" <<'PY'
-import json, os, sys
-
-env = os.environ
-
-def text(s):
-    # A path that isn't UTF-8 reaches Python with its stray bytes as lone
-    # surrogates, which a JSON reader may refuse. They become U+FFFD instead.
-    return s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
-
-def opt_int(name):
-    v = env.get(name, "").strip()
-    return int(v) if v.isdigit() else None
-
-def flag(name):
-    return env.get(name) == "1"
-
-snap = json.loads(env.get("TAP_DOCTOR_SNAPSHOT") or "null") or {}
-problems, warnings = [], []
-args = sys.argv[1:]
-for i in range(0, len(args) - 2, 3):
-    kind, code, message = args[i:i + 3]
-    if kind == "snapshot":
-        for k, c, m in snap.get("findings", []):
-            (problems if k == "problem" else warnings).append({"code": c, "message": text(m)})
-        continue
-    (problems if kind == "problem" else warnings).append({"code": code, "message": text(message)})
-
-running = env.get("TAP_DOCTOR_TIMER_PID", "") != ""
-server_running = flag("TAP_DOCTOR_SERVER_RUNNING")
-claude_hooks = [s for s, on in (("plugin", flag("TAP_DOCTOR_HOOK_PLUGIN")),
-                                ("settings", flag("TAP_DOCTOR_HOOK_SETTINGS"))) if on]
-def opt_text(name):
-    return text(env[name]) if env.get(name) else None
-
-print(json.dumps({
-    "schema": 1,
-    "version": env["TAP_DOCTOR_VERSION"],
-    "ok": not problems,
-    "problems": problems,
-    "warnings": warnings,
-    "opted_out": flag("TAP_DOCTOR_OPTED_OUT"),
-    "tmux": {"server_running": server_running},
-    "timer": {
-        "running": running,
-        "count": opt_int("TAP_DOCTOR_TIMER_COUNT"),
-        "reachable": {"yes": True, "no": False}.get(env.get("TAP_DOCTOR_TIMER_REACHABLE", "")),
-        "pid": opt_int("TAP_DOCTOR_TIMER_PID"),
-        "script": opt_text("TAP_DOCTOR_TIMER_SCRIPT"),
-        "socket": opt_text("TAP_DOCTOR_TIMER_SOCKET"),
-    },
-    "hooks": {"claude": claude_hooks, "codex": flag("TAP_DOCTOR_HOOK_CODEX"),
-              "grok": flag("TAP_DOCTOR_HOOK_GROK"), "antigravity": flag("TAP_DOCTOR_HOOK_ANTIGRAVITY")},
-    # The snapshot check always runs with --json, so no result means it failed:
-    # unknown, which is not the same as absent.
-    "snapshot": snap.get("snapshot"),
-    "live_sessions": snap.get("live_sessions") if server_running else None,
-    # Null when doctor couldn't list the lock directories.
-    "locks": {"leftover": opt_int("TAP_DOCTOR_LOCKS")},
-}, allow_nan=False))
-PY
+  "$PY_BIN" -I "$PY_DIR/doctor_json.py" "$@"
 }
 
 # How many of this user's timers this process can see, or nothing when ps
@@ -5524,24 +3498,7 @@ PY
 timer_count() {
   local rows
   rows="$(ps -A -ww -o uid= -o pid= -o ppid= -o args= 2>/dev/null)" || return 0
-  printf '%s\n' "$rows" | "$PY_BIN" -I -c '
-import os, sys
-me = str(os.getuid())
-timers = {}
-for line in sys.stdin.buffer.read().decode("utf-8", "replace").split("\n"):
-    parts = line.split(None, 3)
-    if len(parts) != 4:
-        continue
-    uid, pid, ppid, cmd = parts
-    if uid != me:
-        continue
-    if not (cmd.startswith("bash ") and cmd.endswith(" _run")):
-        continue
-    script = cmd[len("bash "):-len(" _run")]
-    if script == "tmux-agent-panes-daemon" or script.endswith("/tmux-agent-panes-daemon"):
-        timers[pid] = ppid
-print(sum(1 for ppid in timers.values() if ppid not in timers))
-' || true
+  printf '%s\n' "$rows" | "$PY_BIN" -I "$PY_DIR/timer_count.py" || true
 }
 
 cmd_doctor() {
@@ -6404,248 +4361,7 @@ cmd_doctor() {
         TAP_SNAPSHOT_VERSION="$SNAPSHOT_VERSION" TAP_CONFIG_DIRS="$listed" \
         TAP_UNKNOWN_CONFIG="$unknown_config" TAP_DOCTOR_JSON="$as_json" \
         TAP_SNAP_DIR_EXISTS="$snap_dir_exists" TAP_PANELESS="$paneless" \
-        "$PY_BIN" -I - "$SNAP_DIR" <<'PY'
-import glob, json, os, re, shlex, sys, time
-snap_dir = sys.argv[1]
-as_json = os.environ.get('TAP_DOCTOR_JSON') == '1'
-have_dir = os.environ.get('TAP_SNAP_DIR_EXISTS') == '1'
-opted_out = os.environ.get('TAP_OPTED_OUT') == '1'
-
-# One finding: its line as plain doctor prints it, and the lines under it.
-# With --json, a finding with a kind is collected instead, its message being
-# those lines without the tag and the indent, and one with no kind, which only
-# gives a count, is left to the fields below.
-findings = []
-def say(line, kind=None, code=None, more=()):
-    if not as_json:
-        print(line)
-        for m in more:
-            print(m)
-    elif kind:
-        findings.append([kind, code, "\n".join([line[8:]] + [m.strip() for m in more])])
-gen_re = re.compile(r'\.\d{8}-\d{6}\.json$')
-
-primaries, gens = [], 0
-for f in sorted(glob.glob(os.path.join(snap_dir, '*.json')) if have_dir else []):
-    if gen_re.search(f):
-        gens += 1
-    else:
-        primaries.append(f)
-
-# The snapshot nests sessions -> windows -> panes, so a flat `panes` read finds
-# nothing. Only the state file is a snapshot. Any other file here is one that
-# `restore` doesn't read, so it is reported rather than counted, and a stale
-# file can't look like a working snapshot.
-state_file = os.path.join(snap_dir, 'state.json')
-legacy = [f for f in primaries if os.path.basename(f) != 'state.json']
-primaries = [f for f in primaries if os.path.basename(f) == 'state.json']
-
-saved_ids, unreadable, win_count, sess_count, pane_count = set(), [], 0, 0, 0
-supported = int(os.environ['TAP_SNAPSHOT_VERSION'])
-# The config directories restore accepts: the default one and each listed one,
-# by the path as written and by its canonical path, as restore compares them.
-config_dirs = [os.path.join(os.path.expanduser('~'), '.claude')]
-config_dirs += [l for l in os.environ.get('TAP_CONFIG_DIRS', '').split('\n') if l]
-config_dirs = set(config_dirs) | {os.path.realpath(c) for c in config_dirs}
-unlisted = []
-formats, newer = [], []
-for f in primaries:
-    try:
-        d = json.load(open(f))
-        v = d.get('version', 1)
-        formats.append(v)
-        # restore and list refuse this file, so a reboot now would leave nothing
-        # to restore from until the tool is updated. The ids are still counted,
-        # as well as they can be, so the missing-session check below stays useful.
-        if not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > supported:
-            newer.append((f, v))
-        for sess in d.get('sessions', []):
-            sess_count += 1
-            for win in sess.get('windows', []):
-                win_count += 1
-                for p in win.get('panes', []):
-                    pane_count += 1
-                    if p.get('session_id'):
-                        saved_ids.add(p['session_id'])
-                    cfg = p.get('config_dir')
-                    if cfg and (p.get('tool') or 'claude') == 'claude':
-                        cfg = str(cfg).rstrip('/')
-                        # Only an absolute path can name a listed directory, as in restore.
-                        if not cfg.startswith('/') or (
-                                cfg not in config_dirs and os.path.realpath(cfg) not in config_dirs):
-                            unlisted.append(cfg)
-        # The background sessions save recorded, which no pane attached to.
-        for b in d.get('background') or []:
-            if isinstance(b, dict) and b.get('session_id'):
-                saved_ids.add(b['session_id'])
-    except Exception as err:
-        unreadable.append((f, err))
-
-# The timer prunes generations while this runs, so a file listed a moment ago
-# can be gone by the time its size is read.
-def size_of(f):
-    try:
-        return os.path.getsize(f)
-    except OSError:
-        return 0
-
-if have_dir and not as_json:
-    say(f"  --    {len(primaries)} snapshot(s), {gens} generation(s), "
-        f"{sum(size_of(f) for f in glob.glob(os.path.join(snap_dir,'*.json')))//1024} KB total")
-for f, err in unreadable:
-    say(f"  WARN  unreadable snapshot {os.path.basename(f)}: {err}", 'problem', 'snapshot_unreadable')
-if legacy:
-    names = ", ".join(os.path.basename(f)[:-5] for f in sorted(legacy))
-    say(f"  --    {len(legacy)} leftover per-window snapshot(s) from the old format: {names}",
-        'warning', 'legacy_snapshots',
-        # Each path quoted as a shell reads it back, so the command still
-        # pastes as one word per file when the directory has a space in it.
-        [f"          restore ignores these; remove them with: rm {' '.join(shlex.quote(f) for f in sorted(legacy))}"])
-# Printed as a WARN, but not a problem: plain doctor has never counted it
-# toward its exit status, and --json keeps that status.
-if have_dir and not primaries:
-    say("  WARN  no snapshot yet — run `save`, or the hook/timer is not firing", 'warning', 'snapshot_missing')
-
-for f in primaries:
-    age_h = (time.time() - os.path.getmtime(f)) / 3600
-    fmt = f", format {formats[0]}" if formats else ""
-    say(f"  --    snapshot: {sess_count} session(s), {win_count} window(s), "
-        f"last saved {age_h:.1f}h ago{fmt}")
-for f, v in newer:
-    say(f"  WARN  the snapshot is in format {v}, written by a newer tmux-agent-panes; "
-        f"this copy reads up to format {supported}", 'problem', 'snapshot_newer_format',
-        ["        restore and list refuse it until you update tmux-agent-panes"])
-
-# Live sessions, resolved and classified by the shell above.
-def sessions(var):
-    out = {}
-    for line in os.environ.get(var, '').split('\n'):
-        if not line:
-            continue
-        sid, _, name = line.partition('\t')
-        out[sid] = name or '(unnamed)'
-    return out
-
-live, outside = sessions('TAP_LIVE_IN_TMUX'), sessions('TAP_LIVE_OUTSIDE')
-# The live background sessions that no pane attaches to. save records them,
-# so they are live sessions a snapshot is expected to hold.
-paneless = []
-for line in os.environ.get('TAP_PANELESS', '').split('\n'):
-    if line:
-        sid, name, command = (line.split('\t') + ['', ''])[:3]
-        paneless.append((sid, name, command))
-        live[sid] = name or '(unnamed)'
-# A background session with a pane attached to it is in tmux through that pane.
-outside = {k: v for k, v in outside.items() if k not in live}
-missing = {k: v for k, v in live.items() if k not in saved_ids}
-unidentified = int(os.environ.get('TAP_UNIDENTIFIED_CODEX', '0'))
-unidentified_attach = int(os.environ.get('TAP_UNIDENTIFIED_ATTACH', '0'))
-unknown_config = int(os.environ.get('TAP_UNKNOWN_CONFIG', '0'))
-# One line for each pane of another kind that has no session id: the kind.
-unidentified_other = [k for k in os.environ.get('TAP_UNIDENTIFIED_OTHER', '').split('\n') if k]
-# With no snapshot directory, only --json gets here, and it reports the live
-# sessions and nothing about their absence from a snapshot.
-if not have_dir:
-    missing, unidentified, unidentified_attach, unknown_config, unidentified_other = {}, 0, 0, 0, []
-
-if paneless:
-    # --json gives the command only. A name is free text, as below.
-    say(f"  --    {len(paneless)} live Claude background session(s) have no pane — restore opens each "
-        f"in a window of the tmux session 'background', or open one yourself:",
-        'warning', 'background_session_no_pane',
-        [f"          {command}" + ("" if as_json else
-                                   f"  # {''.join(c if c.isprintable() else repr(c)[1:-1] for c in name)}")
-         for _, name, command in paneless[:6]])
-if outside:
-    say(f"  --    {len(outside)} live Claude session(s) outside tmux — the hook skips "
-        f"those on purpose, so a snapshot is not expected to hold them", 'warning', 'sessions_outside_tmux')
-if not live and not unidentified and not unidentified_attach and not unknown_config and not unidentified_other:
-    say("  --    no live agent sessions in a tmux pane")
-elif live and not missing:
-    say(f"  ok    all {len(live)} live session(s) appear in a snapshot")
-elif missing:
-    # --json gives only the id prefixes. A name is free text, and the JSON is
-    # made to be collected by scripts.
-    listed_missing = [f"          {sid[:8]}" + ("" if as_json else
-                                              f"  {''.join(c if c.isprintable() else repr(c)[1:-1] for c in name)}")
-                      for sid, name in list(missing.items())[:6]]
-    on_other_server = set(os.environ.get('TAP_LIVE_ELSEWHERE', '').split('\n'))
-    elsewhere = [sid for sid in missing if sid in on_other_server]
-    if elsewhere:
-        hint = (f"        {len(elsewhere)} of them run in another tmux server than this one — tmux-agent-panes "
-                "saves one server, and a save of either server replaces the snapshot of the other")
-    elif os.uname().sysname == "Darwin":
-        # macOS doesn't let doctor read another process's environment, where
-        # the TMUX variable names the server a session runs in.
-        hint = ("        run `save` — or the hook and the timer are both not firing, or they run in "
-                "another tmux server, which doctor can't tell on macOS")
-    else:
-        hint = "        run `save` — or the hook and the timer are both not firing"
-    # The marker turns the hook and the timer off on purpose, so a session
-    # missing from the snapshot is expected, and not a problem.
-    if opted_out:
-        say(f"  --    {len(missing)} of {len(live)} live session(s) are in no snapshot, as expected while the "
-            f"opt-out marker (~/.claude/no-tmux-agent-panes) is present:",
-            'warning', 'sessions_not_in_snapshot_opted_out', listed_missing)
-    else:
-        say(f"  WARN  {len(missing)} of {len(live)} live session(s) are in NO snapshot:",
-            'problem', 'sessions_not_in_snapshot', listed_missing + [hint])
-if unidentified:
-    say(f"  WARN  {unidentified} live Codex pane(s) have no session id, so a restore would open a fresh codex there",
-        'problem', 'codex_pane_unidentified',
-        ["        a later save finds a session Codex hasn't named yet, and `save` warns about each pane"])
-if unidentified_attach:
-    say(f"  WARN  {unidentified_attach} live Claude pane(s) attached to a background session have no session id, "
-        f"so a restore would search for them by pane title", 'problem', 'attach_pane_unidentified',
-        ["        the background session each one attached to is no longer running, and `save` warns about each pane"])
-if unknown_config:
-    say(f"  WARN  {unknown_config} live Claude pane(s) are on a config directory that can't be told, "
-        f"so a save records them with no session id", 'problem', 'claude_pane_unknown_config',
-        ["        no registry that save searches holds their entry: a claude that started a moment ago, "
-         "a pane on a config directory that isn't listed, or a registry that moved"])
-
-# The code names the kind, as <kind>_pane_unidentified, for each kind in
-# AGENT_KINDS that reaches here: every kind but claude and codex.
-for kind in sorted(set(unidentified_other)):
-    say(f"  WARN  {unidentified_other.count(kind)} live {kind} pane(s) have no session id, "
-        f"so a restore would open a fresh one there", 'problem', f"{kind}_pane_unidentified")
-if unlisted:
-    say(f"  WARN  {len(unlisted)} saved pane(s) are on a config directory that is no longer listed, so restore skips them:",
-        'problem', 'snapshot_unlisted_config_dir',
-        [f"          {''.join(c if c.isprintable() else repr(c)[1:-1] for c in cfg)}" for cfg in sorted(set(unlisted))])
-
-if as_json:
-    state = primaries[0] if primaries else None
-    readable = state is not None and not unreadable
-    # A format is a whole number. JSON has no NaN or Infinity, which a
-    # snapshot's "version" can hold for Python's reader, and true isn't one.
-    fmt = formats[0] if readable and formats else None
-    if not isinstance(fmt, int) or isinstance(fmt, bool):
-        fmt = None
-    # A snapshot that couldn't be read gives no counts, rather than the counts
-    # of the part read before the error.
-    print(json.dumps({
-        "findings": findings,
-        "snapshot": {
-            "exists": state is not None,
-            "format": fmt,
-            "age_seconds": int(time.time() - os.path.getmtime(state)) if state else None,
-            "generations": gens,
-            "sessions": sess_count if not unreadable else None,
-            "windows": win_count if not unreadable else None,
-            "panes": pane_count if not unreadable else None,
-        },
-        "live_sessions": {
-            "total": len(live),
-            "missing_from_snapshot": len(missing) if have_dir else None,
-        },
-    }, allow_nan=False))
-
-# An unreadable snapshot counts too. It is printed as a WARN above, and without
-# this the run could report "no problems found" directly below that line.
-sys.exit(3 if ((missing and not opted_out) or unreadable or newer or unidentified
-               or unidentified_attach or unknown_config or unidentified_other or unlisted) else 0)
-PY
+        "$PY_BIN" -I "$PY_DIR/snapshot_check.py" "$SNAP_DIR"
     }
     if [ "$as_json" -eq 1 ]; then
       found+=(snapshot "" "")

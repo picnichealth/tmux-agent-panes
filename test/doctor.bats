@@ -1666,16 +1666,18 @@ age_by() {
 }
 
 @test "every code doctor can report is listed in --help and the README" {
+  code="$BATS_TEST_TMPDIR/code"
+  cat "$TOOL" "$TOOL_LIB"/py/*.py > "$code"
   codes="$(sed -n -E -e 's/.*say_(warn|info|warn_uncounted|info_under) ([a-z0-9_]+) ".*/\2/p' \
-      -e "s/.*'(problem|warning)', '([a-z0-9_]+)'.*/\2/p" "$TOOL" | sort -u)"
+      -e "s/.*'(problem|warning)', '([a-z0-9_]+)'.*/\2/p" "$code" | sort -u)"
   # A pane with no session id, of a kind that has no check of its own, is
   # reported as <kind>_pane_unidentified, so every such kind adds a code.
-  for entry in $(sed -n 's/^AGENT_KINDS="\(.*\)"$/\1/p' "$TOOL"); do
+  for entry in $(sed -n 's/^AGENT_KINDS="\(.*\)"$/\1/p' "$code"); do
     case "${entry%%:*}" in claude | codex) ;; *) codes="$codes"$'\n'"${entry%%:*}_pane_unidentified" ;; esac
   done
   [ "$(printf '%s\n' "$codes" | wc -l)" -ge 30 ]
   # Every call names its code first, so none is missing from the list above.
-  python3 - "$TOOL" <<'PY'
+  python3 - "$code" <<'PY'
 import re, sys
 calls = [l for l in open(sys.argv[1]) if re.search(r"\bsay_(warn|info|warn_uncounted|info_under) ", l) and not l.lstrip().startswith("#")]
 # An info line that only gives a count passes an empty code, and has no code to list.
@@ -1746,7 +1748,7 @@ PY
 spaced_copy() {
   SPACED="$BATS_TEST_TMPDIR/a dir with spaces/it's here"
   mkdir -p "$SPACED"
-  cp -R "$REPO/bin" "$SPACED/"
+  cp -R "$REPO/bin" "$REPO/lib" "$SPACED/"
 }
 spaced_doctor() { "$TIMEOUT_BIN" 60 "$SPACED/bin/tmux-agent-panes" doctor; }
 

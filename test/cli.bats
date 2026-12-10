@@ -285,8 +285,8 @@ PY
     assert_contains "$output" "$new"
     [ "${#lines[@]}" -eq 1 ]
   done <<EOF
-$TOOL|"\$PY_BIN" -I - "|"\$PY_BIN" - "
-$TOOL|"\$PY_BIN" -I - "|"\$PY_BIN" "
+$TOOL|"\$PY_BIN" -I "\$PY_DIR/cmd_save.py" "|"\$PY_BIN" - "
+$TOOL|"\$PY_BIN" -I "\$PY_DIR/cmd_save.py" "|"\$PY_BIN" "\$PY_DIR/cmd_save.py" "
 $TOOL|"\$PY_BIN" -I -c|"\${PY_BIN}" -c
 $TOOL|"\$PY_BIN" -I -c|\$PY_BIN -c
 $TOOL|python3 -I -c 'import sys; print(sys.executable)'|python3 -c 'import sys; print(sys.executable)'
@@ -317,6 +317,38 @@ EOF
     [ "$status" -eq 2 ]
     assert_contains "$output" "$copy: ends inside"
   done
+}
+
+# A Python file runs only when its bash function does, so one that doesn't
+# compile would fail only then. The compiled copy goes to the test's own
+# directory, so nothing is written beside the files.
+@test "every Python file under lib/ compiles" {
+  local f n=0
+  for f in "$TOOL_LIB"/py/*.py; do
+    python3 -I -X pycache_prefix="$BATS_TEST_TMPDIR/pycache" -m py_compile "$f" || return 1
+    n=$((n + 1))
+  done
+  [ "$n" -gt 0 ]
+  [ -z "$(find "$TOOL_LIB" -name __pycache__)" ]
+}
+
+# People link the command onto PATH, so it finds lib/ through a link, relative
+# or absolute, and through a chain of them.
+@test "the command finds its lib directory through a symlink" {
+  mkdir -p "$BATS_TEST_TMPDIR/links/a" "$BATS_TEST_TMPDIR/links/b"
+  ln -s "$TOOL" "$BATS_TEST_TMPDIR/links/a/tap"
+  ln -s ../a/tap "$BATS_TEST_TMPDIR/links/b/tap"
+  run "$BATS_TEST_TMPDIR/links/b/tap" --version
+  [ "$status" -eq 0 ]
+  [ "$output" = "tmux-agent-panes $(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$TOOL")" ]
+}
+
+@test "a copy of the command without lib/ says what is missing" {
+  mkdir -p "$BATS_TEST_TMPDIR/copy/bin"
+  cp "$TOOL" "$BATS_TEST_TMPDIR/copy/bin/"
+  run "$BATS_TEST_TMPDIR/copy/bin/tmux-agent-panes" --version
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "can't find lib/tmux-agent-panes"
 }
 
 # REVIEWER.md asks for the two to match, and nothing else compares them.
