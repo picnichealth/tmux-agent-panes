@@ -6,6 +6,11 @@ Changes merged since the last release go under "Unreleased". A release renames t
 
 ## Unreleased
 
+## 0.5.2 (2026-12-10)
+
+- No change in what the commands do.
+- The tool's code is now split into files under `lib/tmux-agent-panes/`: the bash in `*.sh` files, by area, and the Python in `py/*.py`. `bin/tmux-agent-panes` runs them from the `lib/` directory beside its own `bin/` directory, and finds that directory through a symlink to the script. So a package or an install has to ship `lib/` beside `bin/`, and a copy of `bin/tmux-agent-panes` on its own stops with an error that says `lib/` is missing.
+
 ## 0.5.1 (2026-12-10)
 
 **Fixes:**

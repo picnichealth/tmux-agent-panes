@@ -55,7 +55,7 @@ timer_runs_from() { case "$(timer_script)" in *"$1/bin/tmux-agent-panes-daemon _
 # another version.
 copy_plugin() {
   mkdir -p "$1"
-  cp -R "$REPO/bin" "$REPO/scripts" "$1/"
+  cp -R "$REPO/bin" "$REPO/lib" "$REPO/scripts" "$1/"
   if [ -n "${2:-}" ]; then
     sed "s/^VERSION=\".*\"\$/VERSION=\"$2\"/" "$REPO/bin/tmux-agent-panes" > "$1/bin/tmux-agent-panes"
     grep -qx "VERSION=\"$2\"" "$1/bin/tmux-agent-panes"

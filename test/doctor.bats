@@ -941,7 +941,7 @@ PY
 @test "doctor warns when the timer's script has been deleted" {
   old="$BATS_TEST_TMPDIR/old copy"
   mkdir -p "$old"
-  cp -R "$REPO/bin" "$old/"
+  cp -R "$REPO/bin" "$REPO/lib" "$old/"
   TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   rm -rf "$old"
   run tap doctor
@@ -1108,6 +1108,21 @@ handoff_on_path() {
   assert_contains "$(jmessage problems path_shadowed)" $'\nthat one, not this, is what your shell runs\n'
 }
 
+@test "doctor --json compares the lib directory of a copy on PATH, found through a symlink" {
+  other="$BATS_TEST_TMPDIR/other copy"
+  mkdir -p "$other" "$HOME/pathbin"
+  cp -R "$REPO/bin" "$REPO/lib" "$other/"
+  ln -s "$other/bin/tmux-agent-panes" "$HOME/pathbin/tmux-agent-panes"
+  PATH="$HOME/pathbin:$PATH" doctor_json
+  assert_warning path_identical_copy
+  printf '# changed\n' >> "$other/lib/tmux-agent-panes/py/age_seconds.py"
+  PATH="$HOME/pathbin:$PATH" doctor_json
+  assert_problem path_shadowed
+  rm -rf "$other/lib"
+  PATH="$HOME/pathbin:$PATH" doctor_json
+  assert_problem path_shadowed
+}
+
 @test "doctor --json reports a hand-off that runs another version as a problem" {
   handoff_on_path 'echo "tmux-agent-panes 9.9.9"'
   PATH="$HOME/pathbin:$PATH" doctor_json
@@ -1268,7 +1283,7 @@ PY
 @test "doctor --json reports a timer whose script was deleted as a problem" {
   old="$BATS_TEST_TMPDIR/old copy"
   mkdir -p "$old"
-  cp -R "$REPO/bin" "$old/"
+  cp -R "$REPO/bin" "$REPO/lib" "$old/"
   TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   rm -rf "$old"
   doctor_json
@@ -1666,16 +1681,18 @@ age_by() {
 }
 
 @test "every code doctor can report is listed in --help and the README" {
+  code="$BATS_TEST_TMPDIR/code"
+  cat "$TOOL" "$TOOL_LIB"/*.sh "$TOOL_LIB"/py/*.py > "$code"
   codes="$(sed -n -E -e 's/.*say_(warn|info|warn_uncounted|info_under) ([a-z0-9_]+) ".*/\2/p' \
-      -e "s/.*'(problem|warning)', '([a-z0-9_]+)'.*/\2/p" "$TOOL" | sort -u)"
+      -e "s/.*'(problem|warning)', '([a-z0-9_]+)'.*/\2/p" "$code" | sort -u)"
   # A pane with no session id, of a kind that has no check of its own, is
   # reported as <kind>_pane_unidentified, so every such kind adds a code.
-  for entry in $(sed -n 's/^AGENT_KINDS="\(.*\)"$/\1/p' "$TOOL"); do
+  for entry in $(sed -n 's/^AGENT_KINDS="\(.*\)"$/\1/p' "$code"); do
     case "${entry%%:*}" in claude | codex) ;; *) codes="$codes"$'\n'"${entry%%:*}_pane_unidentified" ;; esac
   done
   [ "$(printf '%s\n' "$codes" | wc -l)" -ge 30 ]
   # Every call names its code first, so none is missing from the list above.
-  python3 - "$TOOL" <<'PY'
+  python3 - "$code" <<'PY'
 import re, sys
 calls = [l for l in open(sys.argv[1]) if re.search(r"\bsay_(warn|info|warn_uncounted|info_under) ", l) and not l.lstrip().startswith("#")]
 # An info line that only gives a count passes an empty code, and has no code to list.
@@ -1746,7 +1763,7 @@ PY
 spaced_copy() {
   SPACED="$BATS_TEST_TMPDIR/a dir with spaces/it's here"
   mkdir -p "$SPACED"
-  cp -R "$REPO/bin" "$SPACED/"
+  cp -R "$REPO/bin" "$REPO/lib" "$SPACED/"
 }
 spaced_doctor() { "$TIMEOUT_BIN" 60 "$SPACED/bin/tmux-agent-panes" doctor; }
 
@@ -1771,7 +1788,7 @@ assert_hint_runs_daemon() {
   spaced_copy
   old="$BATS_TEST_TMPDIR/old"
   mkdir -p "$old"
-  cp -R "$REPO/bin" "$old/"
+  cp -R "$REPO/bin" "$REPO/lib" "$old/"
   TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$old/bin/tmux-agent-panes-daemon" start >/dev/null
   rm -rf "$old"
   run spaced_doctor

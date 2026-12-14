@@ -169,8 +169,9 @@ for s in json.load(open(sys.argv[1]))["sessions"]:
   tap save >/dev/null
   [ "$(snapshot_version)" = 4 ]
   # A copy of the tool as it was before format 4.
-  old="$BATS_TEST_TMPDIR/old/tmux-agent-panes"
+  old="$BATS_TEST_TMPDIR/old/bin/tmux-agent-panes"
   mkdir -p "$(dirname "$old")"
+  cp -R "$REPO/lib" "$BATS_TEST_TMPDIR/old/"
   sed 's/^SNAPSHOT_VERSION=.*$/SNAPSHOT_VERSION=3/' "$TOOL" > "$old"
   chmod +x "$old"
   grep -qx 'SNAPSHOT_VERSION=3' "$old"

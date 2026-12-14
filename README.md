@@ -52,11 +52,13 @@ The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the
 The plugin doesn't put `tmux-agent-panes` on your shell's `PATH`. Claude Code adds the plugin's `bin/` only to the commands Claude itself runs. To run `restore`, `list` and `doctor` from a shell, as after a reboot, clone this repository and put its `bin/` on your `PATH`:
 
 ```bash
-git clone --branch v0.5.1 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
+git clone --branch v0.5.2 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
 export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell profile
 ```
 
 That checks out the latest release, the one the plugin installs. To update the clone to a later release, run `git -C ~/src/tmux-agent-panes fetch --tags`, then `git -C ~/src/tmux-agent-panes checkout <tag>` with that release's tag. A clone of `main` holds changes that no release has yet. The clone and the plugin can be different versions.
+
+The command runs the files under `lib/` beside its `bin/` directory. So put the clone's `bin/` on your `PATH`, as above, or a link to `bin/tmux-agent-panes`, but not a copy of that file on its own.
 
 ### Save when a Claude Code session starts, without the plugin
 
@@ -294,7 +296,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 `tmux-agent-panes doctor --json` runs the same checks and prints one JSON object on stdout, and nothing else. It exits 0 when there are no problems and non-zero otherwise, as plain `doctor` does. For example:
 
 ```json
-{"schema": 1, "version": "0.5.1", "ok": false,
+{"schema": 1, "version": "0.5.2", "ok": false,
  "problems": [{"code": "leftover_locks", "message": "leftover lock directories older than 60s: 1 — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
  "warnings": [{"code": "no_save_hook", "message": "no SessionStart hook found — a save then depends on the timer, or on you running `save` yourself"}],
  "opted_out": false,
@@ -329,7 +331,7 @@ The problem codes:
 | `python3_missing` | `python3` isn't on `PATH` |
 | `tmux_missing` | `tmux` isn't on `PATH` |
 | `pgrep_missing` | `pgrep` isn't on `PATH`, so `save` finds no agent |
-| `path_shadowed` | another copy of the script, with different content, comes first on `PATH` |
+| `path_shadowed` | another copy of the tool, whose script or `lib/` files differ, comes first on `PATH` |
 | `path_handoff_version` | a hand-off script on `PATH` runs another version |
 | `settings_unreadable` | a Claude Code settings file isn't valid JSON |
 | `plugin_not_installed` | the plugin is enabled in settings but not installed |
@@ -361,7 +363,7 @@ The warning codes:
 | Code | Warning |
 |---|---|
 | `not_on_path` | `tmux-agent-panes` isn't on `PATH` |
-| `path_identical_copy` | `PATH` finds an identical copy of the script |
+| `path_identical_copy` | `PATH` finds an identical copy of the script and its `lib/` files |
 | `plugin_disabled` | the plugin is installed but disabled in settings |
 | `plugin_other_project` | the plugin is installed only for another project |
 | `no_save_hook` | no Claude Code save trigger is installed |
