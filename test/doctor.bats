@@ -1108,6 +1108,21 @@ handoff_on_path() {
   assert_contains "$(jmessage problems path_shadowed)" $'\nthat one, not this, is what your shell runs\n'
 }
 
+@test "doctor --json compares the lib directory of a copy on PATH, found through a symlink" {
+  other="$BATS_TEST_TMPDIR/other copy"
+  mkdir -p "$other" "$HOME/pathbin"
+  cp -R "$REPO/bin" "$REPO/lib" "$other/"
+  ln -s "$other/bin/tmux-agent-panes" "$HOME/pathbin/tmux-agent-panes"
+  PATH="$HOME/pathbin:$PATH" doctor_json
+  assert_warning path_identical_copy
+  printf '# changed\n' >> "$other/lib/tmux-agent-panes/py/age_seconds.py"
+  PATH="$HOME/pathbin:$PATH" doctor_json
+  assert_problem path_shadowed
+  rm -rf "$other/lib"
+  PATH="$HOME/pathbin:$PATH" doctor_json
+  assert_problem path_shadowed
+}
+
 @test "doctor --json reports a hand-off that runs another version as a problem" {
   handoff_on_path 'echo "tmux-agent-panes 9.9.9"'
   PATH="$HOME/pathbin:$PATH" doctor_json

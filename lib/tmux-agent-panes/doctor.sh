@@ -24,6 +24,20 @@ timer_count() {
   printf '%s\n' "$rows" | "$PY_BIN" -I "$PY_DIR/timer_count.py" || true
 }
 
+# Whether the copy of the tool whose script is $1 has the same files in its
+# lib/tmux-agent-panes as this copy, found the way the entry point finds its
+# own, through any symlink. A copy whose script matches this one sources the
+# same list of files, so only this copy's files are compared, and a file only
+# the other copy has, such as a stray .DS_Store, doesn't count. A missing
+# directory or file makes cmp fail, so that copy differs.
+lib_matches_copy() {
+  local theirs f
+  theirs="$(lib_dir_of "$1")" || return 1
+  for f in "$LIB_DIR"/*.sh "$LIB_DIR"/py/*.py; do
+    cmp -s "$f" "$theirs/${f#"$LIB_DIR"/}" 2>/dev/null || return 1
+  done
+}
+
 cmd_doctor() {
   local problems=0 as_json=0 arg
   for arg in "$@"; do
@@ -114,16 +128,17 @@ cmd_doctor() {
 
   # 2. Shadowing. Another copy earlier on PATH runs instead of this one, and
   # nothing says so.
-  # Only a copy whose CONTENT differs is a problem. Running this from a git
-  # worktree while PATH points at the main checkout resolves to a different
-  # path but the same script, which is routine and not worth a warning.
+  # Only a copy whose CONTENT differs, in its script or in its lib/ files, is
+  # a problem. Running this from a git worktree while PATH points at the main
+  # checkout resolves to a different path but the same files, which is
+  # routine and not worth a warning.
   local onpath
   onpath="$(type -P tmux-agent-panes 2>/dev/null || true)"
   if [ -z "$onpath" ]; then
     say_info not_on_path "tmux-agent-panes is not on PATH (running by explicit path is fine)"
   elif [ "$onpath" -ef "$self" ] 2>/dev/null; then
     say_ok "PATH resolves tmux-agent-panes to this same script"
-  elif cmp -s "$onpath" "$self" 2>/dev/null; then
+  elif cmp -s "$onpath" "$self" 2>/dev/null && lib_matches_copy "$onpath"; then
     say_info path_identical_copy "PATH resolves tmux-agent-panes to an identical copy at $onpath"
   # Not `grep -q`: stopping at the match closes the pipe while `head` may still
   # be writing, and under pipefail its SIGPIPE would fail a marked hand-off.

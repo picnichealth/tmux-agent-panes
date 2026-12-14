@@ -325,7 +325,7 @@ The problem codes:
 | `python3_missing` | `python3` isn't on `PATH` |
 | `tmux_missing` | `tmux` isn't on `PATH` |
 | `pgrep_missing` | `pgrep` isn't on `PATH`, so `save` finds no agent |
-| `path_shadowed` | another copy of the script, with different content, comes first on `PATH` |
+| `path_shadowed` | another copy of the tool, whose script or `lib/` files differ, comes first on `PATH` |
 | `path_handoff_version` | a hand-off script on `PATH` runs another version |
 | `settings_unreadable` | a Claude Code settings file isn't valid JSON |
 | `plugin_not_installed` | the plugin is enabled in settings but not installed |
@@ -357,7 +357,7 @@ The warning codes:
 | Code | Warning |
 |---|---|
 | `not_on_path` | `tmux-agent-panes` isn't on `PATH` |
-| `path_identical_copy` | `PATH` finds an identical copy of the script |
+| `path_identical_copy` | `PATH` finds an identical copy of the script and its `lib/` files |
 | `plugin_disabled` | the plugin is installed but disabled in settings |
 | `plugin_other_project` | the plugin is installed only for another project |
 | `no_save_hook` | no Claude Code save trigger is installed |
