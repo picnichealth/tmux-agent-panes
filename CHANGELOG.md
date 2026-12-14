@@ -14,7 +14,7 @@ Changes merged since the last release go under "Unreleased". A release renames t
 
 - `doctor` no longer reports `timer_no_timeout_command`, the problem for a timer that couldn't start without `timeout` or `gtimeout`. `doctor --json` keeps `schema` 1.
 
-## 0.5.2 (2026-12-10)
+## 0.5.2 (2026-12-14)
 
 - No change in what the commands do.
 - The tool's code is now split into files under `lib/tmux-agent-panes/`: the bash in `*.sh` files, by area, and the Python in `py/*.py`. `bin/tmux-agent-panes` runs them from the `lib/` directory beside its own `bin/` directory, and finds that directory through a symlink to the script. So a package or an install has to ship `lib/` beside `bin/`, and a copy of `bin/tmux-agent-panes` on its own stops with an error that says `lib/` is missing.
