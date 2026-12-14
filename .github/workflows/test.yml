@@ -42,9 +42,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install tmux (Linux)
+      - name: Install tmux and strace (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux strace
 
       - name: Install tmux and bash (macOS)
         if: runner.os == 'macOS'

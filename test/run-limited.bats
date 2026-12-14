@@ -203,3 +203,59 @@ SLEEP="$(type -P sleep)"
   run bash -c 'set -m; bash -c ". \"\$0\"; run_limited_in_own_group" "$1" & wait $!' _ "$TOOL_LIB/run-limited.sh"
   [ "$status" -eq 0 ]
 }
+
+# On macOS, the setpgid call that bash's job control makes in a new process
+# sometimes fails, and bash prints "child setpgid (<pid> to <pgid>):
+# Operation not permitted" to that process's stderr. strace makes every
+# setpgid call fail, so the command's subshell leads no process group of its
+# own. The message stays out of the caller's stderr, and the command isn't run.
+@test "job control's messages don't reach the caller, and a command with no process group of its own isn't run" {
+  type -P strace >/dev/null || skip "no strace on this system"
+  strace -f -o /dev/null true 2>/dev/null || skip "strace can't trace here"
+  run strace -f -o /dev/null -e trace=setpgid -e inject=setpgid:error=EPERM \
+    bash -c '. "$1"; run_limited 5 sh -c "echo ran >> \"\$0\"; echo err >&2" "$2" 2>"$3"' \
+    _ "$TOOL_LIB/run-limited.sh" "$HOME/ran" "$HOME/stderr"
+  [ "$(cat "$HOME/stderr")" = "run_limited: job control didn't give the command a process group of its own, so it wasn't run" ]
+  [ "$status" -eq 125 ]
+  [ ! -e "$HOME/ran" ]
+}
+
+# A ps on PATH that reports the wrong process group for the first $1 calls,
+# then runs the real ps. Only the subshell's check calls ps when the command
+# finishes in time.
+lying_ps() {
+  local real
+  real="$(type -P ps)"
+  mkdir -p "$HOME/ps-stub"
+  echo "$1" > "$HOME/ps-lies"
+  printf '#!/bin/sh\nleft="$(cat "%s/ps-lies")"\nif [ "$left" -gt 0 ]; then\n  echo $((left - 1)) > "%s/ps-lies"\n  echo "    1"\n  exit 0\nfi\nexec "%s" "$@"\n' \
+    "$HOME" "$HOME" "$real" > "$HOME/ps-stub/ps"
+  chmod +x "$HOME/ps-stub/ps"
+}
+
+@test "run_limited sets up again when the command's subshell doesn't lead its own process group" {
+  lying_ps 2
+  run env PATH="$HOME/ps-stub:$PATH" bash -c '. "$1"; run_limited 5 sh -c "echo ran >> \"\$0\"; exit 3" "$2"' \
+    _ "$TOOL_LIB/run-limited.sh" "$HOME/ran"
+  [ "$status" -eq 3 ]
+  [ "$(cat "$HOME/ran")" = ran ]
+}
+
+@test "run_limited gives up after three tries, and doesn't run the command" {
+  lying_ps 3
+  run env PATH="$HOME/ps-stub:$PATH" bash -c '. "$1"; run_limited 5 sh -c "echo ran >> \"\$0\"" "$2" 2>"$3"' \
+    _ "$TOOL_LIB/run-limited.sh" "$HOME/ran" "$HOME/stderr"
+  [ "$status" -eq 125 ]
+  [ "$(cat "$HOME/stderr")" = "run_limited: job control didn't give the command a process group of its own, so it wasn't run" ]
+  [ ! -e "$HOME/ran" ]
+}
+
+# The message above is intermittent on macOS. Many calls give it many chances
+# to appear, and the caller's stderr must hold only the command's own output.
+@test "over many calls, the caller's stderr holds only the command's own output" {
+  run bash -c '. "$1"; i=0; while [ "$i" -lt 200 ]; do run_limited 5 sh -c "echo err >&2" || exit 1; i=$((i + 1)); done 2>"$2"' \
+    _ "$TOOL_LIB/run-limited.sh" "$HOME/stderr"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c . "$HOME/stderr")" -eq 200 ]
+  [ "$(grep -vc '^err$' "$HOME/stderr")" -eq 0 ]
+}

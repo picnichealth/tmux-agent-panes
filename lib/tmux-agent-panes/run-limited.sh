@@ -28,6 +28,20 @@
 # macOS has no setsid. Job control is turned on only inside a command
 # substitution, so the caller's shell keeps its own settings.
 #
+# Both the job-control shell and the new process call setpgid, and on macOS
+# the new process's call sometimes fails with EPERM. bash then prints "child
+# setpgid (<pid> to <pgid>): Operation not permitted" from the new process,
+# before the process applies its own redirections, to the stderr it inherited
+# from the job-control shell. So that shell's stderr goes to /dev/null, and
+# the command gets the caller's stderr from fd 7. The parent's call usually
+# succeeds, but nothing promises that it does, or that it lands before the
+# subshell starts the command. So the subshell checks with ps that it leads a
+# process group of its own before it starts the command. When ps reports that
+# it doesn't, it starts nothing and reports that, and run_limited sets the
+# whole thing up again, up to three times in all. After three failures it
+# returns 125 with a message, without running the command. The check costs one
+# sh and one ps on each call.
+#
 # When the status arrives in time, the watcher passes it on and exits. When
 # <seconds> reads have passed without it, the watcher sends TERM to its own
 # process group with `kill 0`, then CONT, which a stopped process needs before
@@ -90,16 +104,29 @@ run_limited() {
     set +eET +o pipefail
     trap - ERR DEBUG RETURN
     exec 7>&2 8<&0 9>&1
-    local verdict
-    verdict="$(
-      set -m
-      {
-        trap : TERM
-        ( "$@" ) <&8 >&9 2>&7 7>&- 8<&- 9>&-
-        printf '\n%s\n' "$?"
-      } 2>/dev/null | run_limited_watch "$limit" "$caller" 7>&- 8<&- 9>&- &
-      wait
-    )"
+    local verdict tries=0
+    while :; do
+      verdict="$(
+        exec 2>/dev/null
+        set -m
+        {
+          trap : TERM
+          if run_limited_leads_group; then
+            ( "$@" ) <&8 >&9 2>&7 7>&- 8<&- 9>&-
+            printf '\n%s\n' "$?"
+          else
+            printf '\nnogroup\n'
+          fi
+        } | run_limited_watch "$limit" "$caller" 7>&- 8<&- 9>&- &
+        wait
+      )"
+      [ "$verdict" = nogroup ] || break
+      tries=$((tries + 1))
+      if [ "$tries" -ge 3 ]; then
+        echo "run_limited: job control didn't give the command a process group of its own, so it wasn't run" >&2
+        exit 125
+      fi
+    done
     case "$verdict" in
       overrun) exit 124 ;;
       '' | *[!0-9]*) exit 125 ;;
@@ -111,8 +138,9 @@ run_limited() {
 # The watcher, which run_limited runs at the end of the pipe. It prints the
 # command's exit status, or "overrun" when the command ran over and was
 # stopped, or nothing when the caller is gone or the group can't be signaled
-# safely. The stderr of the subshell before it goes to /dev/null, so that
-# bash's "Terminated" and "Killed" notices for the command don't reach the
+# safely. It passes on "nogroup" from the subshell the same way. Its stderr,
+# and the subshell's, are the job-control shell's, which goes to /dev/null, so
+# that bash's "Terminated" and "Killed" notices for the command don't reach the
 # caller. The command's own stderr does.
 #
 # The subshell writes an empty line, then the status on a line of its own.
@@ -145,6 +173,20 @@ run_limited_watch() {
   kill -CONT 0
   read -r -t "$RUN_LIMITED_GRACE_SECONDS" status
   kill -KILL 0
+}
+
+# True when the subshell that calls it leads its own process group, so that
+# the command it starts, and the children the command starts, are in that
+# group. The first process of a job leads its group. Also true when ps can't
+# tell, such as a ps that has no -o, so the command runs as it did before this
+# check. The watcher's own check then can't tell either, so it sends no
+# signal, and the command runs without a time limit.
+run_limited_leads_group() {
+  local me group
+  me="$(exec sh -c 'echo "$PPID"')"
+  group="$(ps -o pgid= -p "$me" 2>/dev/null)"
+  group="${group// /}"
+  [ -z "$group" ] || [ "$group" = "$me" ]
 }
 
 # True when the watcher's process group differs from its parent's, so that
