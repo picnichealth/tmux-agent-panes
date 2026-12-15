@@ -22,7 +22,7 @@ tmux-agent-panes doctor [--json]     # check that snapshotting is working
 - Linux or macOS
 - For the timer: `timeout` (GNU coreutils) or `gtimeout`. On macOS, `gtimeout` comes from Homebrew's `coreutils`.
 
-**Disclaimer:** This package has been mostly tested with Claude Code, and to lesser degrees with Codex and Antigravity. Grok Build support rests on reading Grok's source, and hasn't been run against Grok.
+**Disclaimer:** This package has been mostly tested with Claude Code, and to lesser degrees with Codex, Grok Build and Antigravity.
 
 ## Install
 
@@ -58,7 +58,7 @@ export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell pr
 
 That checks out the latest release, the one the plugin installs. To update the clone to a later release, run `git -C ~/src/tmux-agent-panes fetch --tags`, then `git -C ~/src/tmux-agent-panes checkout <tag>` with that release's tag. A clone of `main` holds changes that no release has yet. The clone and the plugin can be different versions.
 
-The command runs the files under `lib/` beside its `bin/` directory. So put the clone's `bin/` on your `PATH`, as above, or a link to `bin/tmux-agent-panes`, but not a copy of that file on its own.
+The command runs the files under `lib/` beside its `bin/` directory. So put the clone's `bin/` on your `PATH`, as above, or a symbolic link (`ln -s`) to `bin/tmux-agent-panes`, but not a copy or a hard link of that file on its own.
 
 ### Save when a Claude Code session starts, without the plugin
 
