@@ -1,6 +1,6 @@
-# tmux-agent-panes: preserve your cloud workspace's agents
+# tmux-agent-panes: bring your agent panes back after a reboot
 
-This tool is for working with terminal coding agents in cloud workspaces. Agents ([Claude Code](https://code.claude.com/docs/en/overview), [Codex CLI](https://github.com/openai/codex), [Grok Build](https://docs.grok.com/build/overview) or [Antigravity CLI](https://antigravity.google/docs/cli-overview)) are run in [tmux](https://tmux.us/).
+This tool is for working with terminal coding agents ([Claude Code](https://code.claude.com/docs/en/overview), [Codex CLI](https://github.com/openai/codex), [Grok Build](https://docs.grok.com/build/overview) or [Antigravity CLI](https://antigravity.google/docs/cli-overview)) run in [tmux](https://github.com/tmux/tmux), such as in a cloud workspace.
 
 **`tmux-agent-panes` snapshots every agent pane in tmux, and puts them back after a reboot or a dead tmux server, with each pane resuming its own session.**
 
@@ -9,7 +9,7 @@ Without it, rebuilding a window of agent panes by hand means splitting each pane
 ## Interface
 
 ```
-tmux-agent-panes save                # snapshot the whole tmux state (once installed, the save hook and the timer run this)
+tmux-agent-panes save                # snapshot the whole tmux state (the hook and timer run this, once set up)
 tmux-agent-panes list [--all]        # what is saved, and its generations
 tmux-agent-panes restore             # put it all back
 tmux-agent-panes doctor [--json]     # check that snapshotting is working
@@ -22,7 +22,7 @@ tmux-agent-panes doctor [--json]     # check that snapshotting is working
 - Linux or macOS
 - For the timer: `timeout` (GNU coreutils) or `gtimeout`. On macOS, `gtimeout` comes from Homebrew's `coreutils`.
 
-**Disclaimer:** This package has been mostly tested with Claude Code, and to lesser degrees with Codex, Antigravity and others.
+**Disclaimer:** This package has been mostly tested with Claude Code, and to lesser degrees with Codex, Grok Build and Antigravity.
 
 ## Install
 
@@ -58,7 +58,7 @@ export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell pr
 
 That checks out the latest release, the one the plugin installs. To update the clone to a later release, run `git -C ~/src/tmux-agent-panes fetch --tags`, then `git -C ~/src/tmux-agent-panes checkout <tag>` with that release's tag. A clone of `main` holds changes that no release has yet. The clone and the plugin can be different versions.
 
-The command runs the files under `lib/` beside its `bin/` directory. So put the clone's `bin/` on your `PATH`, as above, or a link to `bin/tmux-agent-panes`, but not a copy of that file on its own.
+The command runs the files under `lib/` beside its `bin/` directory. So put the clone's `bin/` on your `PATH`, as above, or a symbolic link (`ln -s`) to `bin/tmux-agent-panes`, but not a copy or a hard link of that file on its own.
 
 ### Save when a Claude Code session starts, without the plugin
 
