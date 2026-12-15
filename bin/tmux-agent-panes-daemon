@@ -218,12 +218,14 @@ is_running_here() {
 # -u like the tool's tmux_cmd, so the two make the same kind of client call.
 #
 # Limited like the save below. Exits 124, run_limited's status for a command
-# that ran over, when the server doesn't answer in time.
+# that ran over, when the server doesn't answer in time, and 125 when
+# run_limited couldn't run tmux at all. The probe's stderr goes to file $1,
+# which holds run_limited's reason for a 125.
 tmux_server_visible() {
   if [ -n "${TMUX_AGENT_PANES_SOCKET:-}" ]; then
-    run_waited "${LIMITED[@]}" "$PROBE_LIMIT_SECONDS" tmux -u -L "$TMUX_AGENT_PANES_SOCKET" list-panes -a >/dev/null 2>&1
+    run_waited "${LIMITED[@]}" "$PROBE_LIMIT_SECONDS" tmux -u -L "$TMUX_AGENT_PANES_SOCKET" list-panes -a >/dev/null 2>"$1"
   else
-    run_waited "${LIMITED[@]}" "$PROBE_LIMIT_SECONDS" tmux -u list-panes -a >/dev/null 2>&1
+    run_waited "${LIMITED[@]}" "$PROBE_LIMIT_SECONDS" tmux -u list-panes -a >/dev/null 2>"$1"
   fi
 }
 
@@ -245,8 +247,9 @@ run_waited() {
 }
 
 # Whether the last cycle could see a server: "" before the first cycle, then yes,
-# no, or timeout for a server that didn't answer. Deliberately not `local` to
-# run_cycle — it is what makes the log record a change rather than a state.
+# no, timeout for a server that didn't answer, or unchecked when run_limited
+# couldn't run the check. Deliberately not `local` to run_cycle — it is what
+# makes the log record a change rather than a state.
 TMUX_SERVER_SEEN=""
 
 # One save records the whole tmux state — every session, window and pane.
@@ -269,15 +272,37 @@ run_cycle() {
   # first cycle always counts as a transition, so a daemon that can never see a
   # server says so once, at the top of its log. A server appearing needs no line
   # of its own: the save that follows is the record.
-  local probe=0
-  tmux_server_visible || probe=$?
+  #
+  # The probe and the save each read run-limited.sh again. A plugin update can
+  # remove an older version's directory while that version's timer runs, and
+  # then the probe fails to read the file and exits 1, which would be logged as
+  # no tmux server. So the file is checked first, and again after a failed
+  # probe, because it can go between the two.
+  helper_readable || return 0
+  local probe=0 probe_err
+  probe_err="$(mktemp "$(dirname "$LOGFILE")/probe.XXXXXX")" || probe_err=""
+  PROBE_ERR="$probe_err"
+  tmux_server_visible "${probe_err:-/dev/null}" || probe=$?
+  if [ "$probe" -eq 125 ] && [ -n "$probe_err" ]; then
+    probe_err="$(tail -n 1 "$probe_err")"
+  else
+    probe_err=""
+  fi
+  [ -z "$PROBE_ERR" ] || rm -f "$PROBE_ERR"; PROBE_ERR=""
   if [ "$probe" -eq 124 ]; then
     if [ "$TMUX_SERVER_SEEN" != "timeout" ]; then
       TMUX_SERVER_SEEN=timeout
       log "the tmux server didn't answer within $PROBE_LIMIT_SECONDS seconds — skipping this cycle"
     fi
     return 0
+  elif [ "$probe" -eq 125 ]; then
+    if [ "$TMUX_SERVER_SEEN" != "unchecked" ]; then
+      TMUX_SERVER_SEEN=unchecked
+      log "run_limited couldn't run the check of the tmux server, and returned 125 — skipping this cycle${probe_err:+. Its message: $probe_err}"
+    fi
+    return 0
   elif [ "$probe" -ne 0 ]; then
+    helper_readable || return 0
     if [ "$TMUX_SERVER_SEEN" != "no" ]; then
       TMUX_SERVER_SEEN=no
       log "no tmux server visible from this container — nothing to snapshot"
@@ -310,6 +335,15 @@ run_cycle() {
   fi
 }
 SAVE_OUT=""
+PROBE_ERR=""
+
+# True when run-limited.sh can be read. Otherwise logs that it can't, on every
+# cycle, as the other reasons to skip one are logged.
+helper_readable() {
+  [ -r "$RUN_LIMITED_FILE" ] && return 0
+  log "can't read $RUN_LIMITED_FILE, which limits how long the check of the tmux server and the save run — skipping this cycle. Restart the timer from a copy that has it."
+  return 1
+}
 
 run_daemon() {
   validate_interval
@@ -333,6 +367,7 @@ run_daemon() {
     [ -n "${SLEEP_PID:-}" ] && kill "$SLEEP_PID" 2>/dev/null
     [ -n "$CHILD_PID" ] && kill "$CHILD_PID" 2>/dev/null
     [ -z "$SAVE_OUT" ] || rm -f "$SAVE_OUT"
+    [ -z "$PROBE_ERR" ] || rm -f "$PROBE_ERR"
     # Only our own pidfile. One naming another daemon belongs to that daemon.
     [ "$(cat "$PIDFILE" 2>/dev/null)" != "$$" ] || rm -f "$PIDFILE"
     [ "$(sed -n 1p "$SERVERFILE" 2>/dev/null)" != "$$" ] || rm -f "$SERVERFILE"

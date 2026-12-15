@@ -389,3 +389,71 @@ all_gone() {
   "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes-daemon" stop >/dev/null
   wait_until 5 all_gone "$HOME/save.pids"
 }
+
+@test "a timer whose copy of run-limited.sh is removed while it runs logs that, not that there's no tmux server" {
+  # A plugin update can remove an older version's directory while that
+  # version's timer runs.
+  limited_copy "$BATS_TEST_TMPDIR/removed" 10 60
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$BATS_TEST_TMPDIR/removed/bin/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  rm "$BATS_TEST_TMPDIR/removed/lib/tmux-agent-panes/run-limited.sh"
+  wait_until 15 log_has "can't read $BATS_TEST_TMPDIR/removed/lib/tmux-agent-panes/run-limited.sh"
+  "$BATS_TEST_TMPDIR/removed/bin/tmux-agent-panes-daemon" stop >/dev/null
+  refute_contains "$(daemon_log)" "no tmux server visible"
+}
+
+@test "a probe that run_limited can't run is logged as that, not as no tmux server" {
+  # A ps that reports the wrong process group, so run_limited gives up on every
+  # call and returns 125. It answers the timer's other questions truthfully.
+  mkdir -p "$HOME/pgid-ps"
+  printf '#!/bin/sh\ncase "$*" in *pgid=*) echo "    1"; exit 0 ;; esac\nexec "%s" "$@"\n' "$(type -P ps)" > "$HOME/pgid-ps/ps"
+  chmod +x "$HOME/pgid-ps/ps"
+  PATH="$HOME/pgid-ps:$PATH" TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$DAEMON" start
+  [ "$status" -eq 0 ]
+  wait_until 15 log_has "run_limited couldn't run the check of the tmux server"
+  "$DAEMON" stop >/dev/null
+  assert_contains "$(daemon_log)" "job control didn't give the command a process group of its own"
+  refute_contains "$(daemon_log)" "no tmux server visible"
+}
+
+@test "a timer started through a symlink finds run-limited.sh and saves" {
+  a="$(new_uuid)"
+  write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  # The timer looks for the tool beside the path it was started by.
+  mkdir -p "$HOME/links"
+  ln -s "$REPO/bin/tmux-agent-panes-daemon" "$HOME/links/tmux-agent-panes-daemon"
+  ln -s "$TOOL" "$HOME/links/tmux-agent-panes"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$HOME/links/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Daemon started"
+  wait_until 15 log_has "saved 1 pane(s)"
+  "$HOME/links/tmux-agent-panes-daemon" stop >/dev/null
+}
+
+@test "a timer started through a chain of symlinks finds run-limited.sh and saves" {
+  a="$(new_uuid)"
+  write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  # One absolute link and one relative link, each named as the timer is,
+  # because that name is how a timer's process is told from others.
+  mkdir -p "$HOME/first" "$HOME/second"
+  ln -s "$REPO/bin/tmux-agent-panes-daemon" "$HOME/second/tmux-agent-panes-daemon"
+  ln -s ../second/tmux-agent-panes-daemon "$HOME/first/tmux-agent-panes-daemon"
+  ln -s "$TOOL" "$HOME/first/tmux-agent-panes"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$HOME/first/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Daemon started"
+  wait_until 15 log_has "saved 1 pane(s)"
+  "$HOME/first/tmux-agent-panes-daemon" stop >/dev/null
+}
+
+@test "a copy of the timer with no lib directory says so and doesn't start" {
+  mkdir -p "$BATS_TEST_TMPDIR/nolib"
+  cp -R "$REPO/bin" "$BATS_TEST_TMPDIR/nolib/"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$BATS_TEST_TMPDIR/nolib/bin/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Can't find lib/tmux-agent-panes/run-limited.sh beside the bin directory of $BATS_TEST_TMPDIR/nolib/bin/tmux-agent-panes-daemon"
+  [ "$(timers_running)" -eq 0 ]
+  [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
+}
