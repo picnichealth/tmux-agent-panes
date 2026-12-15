@@ -396,8 +396,11 @@ all_gone() {
   limited_copy "$BATS_TEST_TMPDIR/removed" 10 60
   TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$BATS_TEST_TMPDIR/removed/bin/tmux-agent-panes-daemon" start
   [ "$status" -eq 0 ]
-  rm "$BATS_TEST_TMPDIR/removed/lib/tmux-agent-panes/run-limited.sh"
-  wait_until 15 log_has "can't read $BATS_TEST_TMPDIR/removed/lib/tmux-agent-panes/run-limited.sh"
+  # The timer names the file by its path with symlinks resolved, and on macOS
+  # the test's directory is under /var, a symlink to /private/var.
+  helper="$(cd -P "$BATS_TEST_TMPDIR/removed/lib/tmux-agent-panes" && pwd)/run-limited.sh"
+  rm "$helper"
+  wait_until 15 log_has "can't read $helper"
   "$BATS_TEST_TMPDIR/removed/bin/tmux-agent-panes-daemon" stop >/dev/null
   refute_contains "$(daemon_log)" "no tmux server visible"
 }
