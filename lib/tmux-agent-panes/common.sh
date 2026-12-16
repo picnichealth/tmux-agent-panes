@@ -84,8 +84,8 @@ shell_quote() {
 # isolation to whoever is calling.
 #
 # Bounding a save's runtime belongs at the call site that needs it — the
-# periodic daemon wraps each save in `timeout` — not in a wrapper that renames
-# a command other callers rely on.
+# periodic daemon runs each save under run_limited — not in a wrapper that
+# renames a command other callers rely on.
 #
 # Every call passes -u. Without a UTF-8 locale (LANG and LC_ALL unset, or C),
 # tmux replaces each tab and each non-ASCII character in a client's output with

@@ -19,7 +19,7 @@
 #     plugin_not_installed duplicate_save_hooks config_dirs_line_invalid
 #     claude_config_dir_inherited config_dir_missing config_dir_settings_unreadable
 #     config_dirs_share_sessions timer_other_container timer_script_deleted
-#     timer_other_server timer_no_timeout_command timer_bad_interval
+#     timer_other_server timer_bad_interval
 #     snapshot_unreadable snapshot_newer_format sessions_not_in_snapshot
 #     codex_pane_unidentified attach_pane_unidentified claude_pane_unknown_config
 #     grok_pane_unidentified antigravity_pane_unidentified
@@ -176,7 +176,7 @@ set -euo pipefail
 
 # The release workflow refuses a tag that doesn't match this, so a release
 # always reports the version it was tagged as. CONTRIBUTING.md has the steps.
-VERSION="0.5.2"
+VERSION="0.6.0"
 # The newest snapshot format this copy reads. save writes format 1 unless the
 # snapshot holds something a copy that reads only format 1 would bring back
 # wrong. cmd_save, where a snapshot is written, has the rules.
@@ -236,6 +236,8 @@ fi
 . "$LIB_DIR/save-triggers.sh"
 # shellcheck source=lib/tmux-agent-panes/doctor.sh
 . "$LIB_DIR/doctor.sh"
+# shellcheck source=lib/tmux-agent-panes/run-limited.sh
+. "$LIB_DIR/run-limited.sh"
 
 # One restore, whether or not you are in tmux: it rebuilds every session, window
 # and pane the snapshot holds. Outside tmux it attaches afterwards, once every

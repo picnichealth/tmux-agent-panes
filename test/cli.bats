@@ -293,7 +293,7 @@ $TOOL_LIB/common.sh|python3 -I -c 'import sys; print(sys.executable)'|python3 -c
 $DAEMON|python3 -I -c 'import os, sys, time|python3 <<<'import os, sys, time
 $DAEMON|python3 -I -c 'import os, sys, time|env -u TMUX LC_ALL=C python3 -c 'import os, sys, time
 $DAEMON|python3 -I -c 'import os, sys, time|xargs python3 -c 'import os, sys, time
-$TOOL_LIB/sessions.sh|"\$PY_BIN" -I -c|"\$TIMEOUT_BIN" 10 "\$PY_BIN" -c
+$TOOL_LIB/sessions.sh|"\$PY_BIN" -I -c|run_limited 10 "\$PY_BIN" -c
 $REPO/scripts/session-start|cd "\$HOME" 2>/dev/null|python3 "\$HOME/start.py" && cd "\$HOME" 2>/dev/null
 EOF
 }

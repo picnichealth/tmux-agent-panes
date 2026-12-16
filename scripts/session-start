@@ -20,8 +20,9 @@
 # replaced with this one when that copy is older than this one, or gone. A
 # timer from a copy of the same version or a newer one is left running.
 #
-# The save is limited to 60 seconds where `timeout` or `gtimeout` is installed,
-# as the timer limits its own saves, so a save that hangs doesn't stay behind.
+# The save is limited to 60 seconds, as the timer limits its own saves, so a
+# save that hangs doesn't stay behind. run_limited, which the plugin's
+# lib/tmux-agent-panes/run-limited.sh defines, sets the limit.
 #
 # With TMUX_AGENT_PANES_NO_TIMER set to anything but an empty string, the hook
 # saves but leaves the timer alone. test/manual-check sets it in its own tmux
@@ -32,7 +33,7 @@
 for arg in "$@"; do
   case "$arg" in
     -h | --help)
-      sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '3,31p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
   esac
@@ -84,19 +85,10 @@ ensure_timer() {
   fi
 }
 
-timeout_bin=""
-for c in timeout gtimeout; do
-  if command -v "$c" >/dev/null 2>&1; then timeout_bin="$c"; break; fi
-done
-save() {
-  if [ -n "$timeout_bin" ]; then
-    "$timeout_bin" 60 "$tool" save
-  else
-    "$tool" save
-  fi
-}
+# shellcheck source=lib/tmux-agent-panes/run-limited.sh
+. "$root/lib/tmux-agent-panes/run-limited.sh" 2>/dev/null || exit 0
 
-( save & ) </dev/null >/dev/null 2>&1
+( run_limited 60 "$tool" save & ) </dev/null >/dev/null 2>&1
 # The timer outlives this session's pane, so it doesn't keep the pane's TMUX,
 # which would send every bare tmux call it makes to this pane's server rather
 # than the default one, or the one TMUX_AGENT_PANES_SOCKET names. The save

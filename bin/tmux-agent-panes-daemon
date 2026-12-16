@@ -82,15 +82,35 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 TOOL="$(dirname "$SELF")/tmux-agent-panes"
 [ -x "$TOOL" ] || TOOL="$(command -v tmux-agent-panes 2>/dev/null || true)"
 
-# `timeout` is GNU coreutils. macOS ships neither, and installs it as `gtimeout`
-# when someone adds coreutils by hand. Resolved once here rather than assumed at
-# the call site, because bounding the save is not optional — `start_daemon`
-# declines when neither exists rather than running a save that can wedge
-# forever.
-TIMEOUT_BIN=""
-for c in timeout gtimeout; do
-  if command -v "$c" >/dev/null 2>&1; then TIMEOUT_BIN="$c"; break; fi
-done
+# The file that defines run_limited, the function that limits how long the
+# probe and the save below can run. It is in lib/tmux-agent-panes, beside the
+# bin directory that holds this script, found as bin/tmux-agent-panes finds its
+# own: a symlink to this script is followed to the real file first. Without
+# the file, `start` declines, as it would without tmux.
+run_limited_file() {
+  local f="${BASH_SOURCE[0]}" d
+  while [ -L "$f" ]; do
+    d="$(CDPATH='' cd -P "$(dirname "$f")" && pwd)" || return 1
+    f="$(readlink "$f")" || return 1
+    case "$f" in /*) ;; *) f="$d/$f" ;; esac
+  done
+  d="$(CDPATH='' cd -P "$(dirname "$f")/.." && pwd)" || return 1
+  printf '%s\n' "$d/lib/tmux-agent-panes/run-limited.sh"
+}
+RUN_LIMITED_FILE="$(run_limited_file)" || RUN_LIMITED_FILE=""
+
+# The probe of the tmux server and each save run under run_limited, with these
+# limits in seconds, because a tmux server that has stopped answering would
+# otherwise hold the cycle, and every later save, forever.
+#
+# Each runs in a bash of its own, rather than in a fork of this script. A fork
+# keeps this script's command line, `bash <path>/tmux-agent-panes-daemon _run`,
+# which is how `doctor`, `status` and `restart` tell a timer. The processes
+# run_limited starts can outlive a stopped timer by a second or two, and as
+# forks they would count as timers for that time.
+PROBE_LIMIT_SECONDS=10
+SAVE_LIMIT_SECONDS=60
+LIMITED=(bash -c '. "$1" && shift && run_limited "$@"' run-limited "$RUN_LIMITED_FILE")
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
@@ -197,24 +217,25 @@ is_running_here() {
 # it, and how a test run points it at a throwaway server. It passes
 # -u like the tool's tmux_cmd, so the two make the same kind of client call.
 #
-# Bounded like the save below, because a server that has stopped answering would
-# otherwise hold the cycle, and every later save, forever. `start` refuses to run
-# without a timeout command, so TIMEOUT_BIN is set by the time this runs.
-# Exits 124, the timeout's own status, when the server doesn't answer in time.
+# Limited like the save below. Exits 124, run_limited's status for a command
+# that ran over, when the server doesn't answer in time, and 125 when
+# run_limited couldn't run tmux at all. The probe's stderr goes to file $1,
+# which holds run_limited's reason for a 125.
 tmux_server_visible() {
   if [ -n "${TMUX_AGENT_PANES_SOCKET:-}" ]; then
-    run_waited "$TIMEOUT_BIN" 10 tmux -u -L "$TMUX_AGENT_PANES_SOCKET" list-panes -a >/dev/null 2>&1
+    run_waited "${LIMITED[@]}" "$PROBE_LIMIT_SECONDS" tmux -u -L "$TMUX_AGENT_PANES_SOCKET" list-panes -a >/dev/null 2>"$1"
   else
-    run_waited "$TIMEOUT_BIN" 10 tmux -u list-panes -a >/dev/null 2>&1
+    run_waited "${LIMITED[@]}" "$PROBE_LIMIT_SECONDS" tmux -u list-panes -a >/dev/null 2>"$1"
   fi
 }
 
 # Run a command in the background and wait for it, returning its status. bash
-# runs a trap only once the foreground command returns, and a bounded save can
+# runs a trap only once the foreground command returns, and a limited save can
 # run for a minute, while `stop` escalates to SIGKILL after 5 seconds, which
 # would leave the save running with no timer. `wait` returns as soon as a
-# trapped signal arrives, and cleanup stops CHILD_PID. `timeout` passes the
-# signal on to the command it runs.
+# trapped signal arrives, and cleanup stops CHILD_PID, the bash that runs
+# run_limited. run_limited checks every second that the bash that called it is
+# alive, and stops the command once it is gone.
 CHILD_PID=""
 run_waited() {
   local rc=0
@@ -226,8 +247,9 @@ run_waited() {
 }
 
 # Whether the last cycle could see a server: "" before the first cycle, then yes,
-# no, or timeout for a server that didn't answer. Deliberately not `local` to
-# run_cycle — it is what makes the log record a change rather than a state.
+# no, timeout for a server that didn't answer, or unchecked when run_limited
+# couldn't run the check. Deliberately not `local` to run_cycle — it is what
+# makes the log record a change rather than a state.
 TMUX_SERVER_SEEN=""
 
 # One save records the whole tmux state — every session, window and pane.
@@ -250,15 +272,37 @@ run_cycle() {
   # first cycle always counts as a transition, so a daemon that can never see a
   # server says so once, at the top of its log. A server appearing needs no line
   # of its own: the save that follows is the record.
-  local probe=0
-  tmux_server_visible || probe=$?
+  #
+  # The probe and the save each read run-limited.sh again. A plugin update can
+  # remove an older version's directory while that version's timer runs, and
+  # then the probe fails to read the file and exits 1, which would be logged as
+  # no tmux server. So the file is checked first, and again after a failed
+  # probe, because it can go between the two.
+  helper_readable || return 0
+  local probe=0 probe_err
+  probe_err="$(mktemp "$(dirname "$LOGFILE")/probe.XXXXXX")" || probe_err=""
+  PROBE_ERR="$probe_err"
+  tmux_server_visible "${probe_err:-/dev/null}" || probe=$?
+  if [ "$probe" -eq 125 ] && [ -n "$probe_err" ]; then
+    probe_err="$(tail -n 1 "$probe_err")"
+  else
+    probe_err=""
+  fi
+  [ -z "$PROBE_ERR" ] || rm -f "$PROBE_ERR"; PROBE_ERR=""
   if [ "$probe" -eq 124 ]; then
     if [ "$TMUX_SERVER_SEEN" != "timeout" ]; then
       TMUX_SERVER_SEEN=timeout
-      log "the tmux server didn't answer within 10 seconds — skipping this cycle"
+      log "the tmux server didn't answer within $PROBE_LIMIT_SECONDS seconds — skipping this cycle"
+    fi
+    return 0
+  elif [ "$probe" -eq 125 ]; then
+    if [ "$TMUX_SERVER_SEEN" != "unchecked" ]; then
+      TMUX_SERVER_SEEN=unchecked
+      log "run_limited couldn't run the check of the tmux server, and returned 125 — skipping this cycle${probe_err:+. Its message: $probe_err}"
     fi
     return 0
   elif [ "$probe" -ne 0 ]; then
+    helper_readable || return 0
     if [ "$TMUX_SERVER_SEEN" != "no" ]; then
       TMUX_SERVER_SEEN=no
       log "no tmux server visible from this container — nothing to snapshot"
@@ -267,7 +311,7 @@ run_cycle() {
   fi
   TMUX_SERVER_SEEN=yes
 
-  # Bounded, because a save stuck on an unresponsive tmux server would never
+  # Limited, because a save stuck on an unresponsive tmux server would never
   # return, and a cycle that never returns stops being periodic.
   #
   # Logged whole rather than first-line-only. `save` writes a per-pane `warn:`
@@ -279,16 +323,27 @@ run_cycle() {
   # log, which run_daemon's umask keeps private.
   local out rc=0
   SAVE_OUT="$(mktemp "$(dirname "$LOGFILE")/save.XXXXXX")" || { log "can't create a file for the save's output — skipping this cycle"; return 0; }
-  run_waited "$TIMEOUT_BIN" 60 "$TOOL" save >"$SAVE_OUT" 2>&1 || rc=$?
+  run_waited "${LIMITED[@]}" "$SAVE_LIMIT_SECONDS" "$TOOL" save >"$SAVE_OUT" 2>&1 || rc=$?
   out="$(cat "$SAVE_OUT")"
   rm -f "$SAVE_OUT"; SAVE_OUT=""
   if [ "$rc" -eq 0 ]; then
     log "$out"
+  elif [ "$rc" -eq 124 ]; then
+    log "save didn't finish within $SAVE_LIMIT_SECONDS seconds and was stopped: $out"
   else
     log "save failed: $out"
   fi
 }
 SAVE_OUT=""
+PROBE_ERR=""
+
+# True when run-limited.sh can be read. Otherwise logs that it can't, on every
+# cycle, as the other reasons to skip one are logged.
+helper_readable() {
+  [ -r "$RUN_LIMITED_FILE" ] && return 0
+  log "can't read $RUN_LIMITED_FILE, which limits how long the check of the tmux server and the save run — skipping this cycle. Restart the timer from a copy that has it."
+  return 1
+}
 
 run_daemon() {
   validate_interval
@@ -312,6 +367,7 @@ run_daemon() {
     [ -n "${SLEEP_PID:-}" ] && kill "$SLEEP_PID" 2>/dev/null
     [ -n "$CHILD_PID" ] && kill "$CHILD_PID" 2>/dev/null
     [ -z "$SAVE_OUT" ] || rm -f "$SAVE_OUT"
+    [ -z "$PROBE_ERR" ] || rm -f "$PROBE_ERR"
     # Only our own pidfile. One naming another daemon belongs to that daemon.
     [ "$(cat "$PIDFILE" 2>/dev/null)" != "$$" ] || rm -f "$PIDFILE"
     [ "$(sed -n 1p "$SERVERFILE" 2>/dev/null)" != "$$" ] || rm -f "$SERVERFILE"
@@ -492,12 +548,10 @@ start_allowed() {
     echo "No tmux-agent-panes found beside this script or on PATH — not starting."
     return 1
   fi
-  # Same shape as the two declines above: a machine without a bounded-run
-  # command is a machine this daemon should not run on, not a failure of setup.
   # Declining before the `nohup` below is the point — a check that ran after it
   # would leave a spawned process behind.
-  if [ -z "$TIMEOUT_BIN" ]; then
-    echo "Neither 'timeout' nor 'gtimeout' is on PATH, so a save cannot be bounded — not starting."
+  if [ -z "$RUN_LIMITED_FILE" ] || [ ! -r "$RUN_LIMITED_FILE" ]; then
+    echo "Can't find lib/tmux-agent-panes/run-limited.sh beside the bin directory of $SELF, which limits how long a save runs — not starting."
     return 1
   fi
   return 0

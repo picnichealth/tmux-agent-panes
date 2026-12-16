@@ -235,6 +235,7 @@ log_has() { daemon_log | grep -qF "$1"; }
 @test "stop ends a timer in the middle of a slow save at once, and the save with it" {
   slow="$BATS_TEST_TMPDIR/slow"
   mkdir -p "$slow/bin"
+  cp -R "$REPO/lib" "$slow/"
   cp "$DAEMON" "$slow/bin/"
   printf '#!/usr/bin/env bash\necho "$$" > "%s/save.pid"\nexec sleep 37\n' "$HOME" > "$slow/bin/tmux-agent-panes"
   chmod +x "$slow/bin/tmux-agent-panes"
@@ -267,9 +268,9 @@ log_has() { daemon_log | grep -qF "$1"; }
 @test "restart leaves a running timer alone when it couldn't start another" {
   TMUX_AGENT_PANES_SYNC_INTERVAL=300 "$DAEMON" start >/dev/null
   first="$(cat "$HOME/.local/state/tmux-agent-panes/daemon.pid")"
-  PATH="$(path_without timeout gtimeout)" TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" restart
+  PATH="$(path_without tmux)" TMUX_AGENT_PANES_SYNC_INTERVAL=300 run "$DAEMON" restart
   [ "$status" -eq 0 ]
-  assert_contains "$output" "Neither 'timeout' nor 'gtimeout' is on PATH"
+  assert_contains "$output" "tmux is not installed"
   assert_contains "$output" "Leaving the running daemon alone (PID: $first)"
   kill -0 "$first"
   [ "$(timers_running)" -eq 1 ]
@@ -327,4 +328,135 @@ log_has() { daemon_log | grep -qF "$1"; }
     [ ! -e "$LOGFILE.trim" ] || echo "left $LOGFILE.trim"' _ "$DAEMON" "$log"
   [ "$status" -eq 0 ]
   [ "$output" = "5 6 7 " ]
+}
+
+@test "the timer starts and saves with no timeout or gtimeout on PATH" {
+  a="$(new_uuid)"
+  write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  PATH="$(path_without timeout gtimeout)" TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$DAEMON" start
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Daemon started"
+  wait_until 15 log_has "saved 1 pane(s)"
+}
+
+# A copy of the scripts in directory $1, whose timer gives the probe of the
+# tmux server $2 seconds and a save $3 seconds, so that a test of a probe or a
+# save that runs over waits seconds rather than a minute.
+limited_copy() {
+  mkdir -p "$1"
+  cp -R "$REPO/bin" "$REPO/lib" "$1/"
+  sed -e "s/^PROBE_LIMIT_SECONDS=10\$/PROBE_LIMIT_SECONDS=$2/" -e "s/^SAVE_LIMIT_SECONDS=60\$/SAVE_LIMIT_SECONDS=$3/" \
+    "$REPO/bin/tmux-agent-panes-daemon" > "$1/bin/tmux-agent-panes-daemon"
+}
+
+# True once every pid listed in file $1 is gone.
+all_gone() {
+  local pid
+  for pid in $(cat "$1"); do ! kill -0 "$pid" 2>/dev/null || return 1; done
+}
+
+@test "a probe of the tmux server that runs over is stopped and logged, and the next cycle runs" {
+  limited_copy "$BATS_TEST_TMPDIR/limited" 2 60
+  # A tmux that records its pid, then hangs.
+  mkdir -p "$HOME/hanging-tmux"
+  printf '#!/bin/sh\necho "$$" >> "%s/probe.pids"\nexec "%s" 60\n' "$HOME" "$(type -P sleep)" > "$HOME/hanging-tmux/tmux"
+  chmod +x "$HOME/hanging-tmux/tmux"
+  PATH="$HOME/hanging-tmux:$(path_without timeout gtimeout)" TMUX_AGENT_PANES_SYNC_INTERVAL=1 \
+    run "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  wait_until 15 log_has "the tmux server didn't answer within 2 seconds — skipping this cycle"
+  # A second probe is the next cycle, and by then the first has been stopped.
+  wait_until 15 bash -c "[ \"\$(wc -l < '$HOME/probe.pids')\" -ge 2 ]"
+  first="$(sed -n 1p "$HOME/probe.pids")"
+  wait_until 5 bash -c "! kill -0 $first 2>/dev/null"
+  "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes-daemon" stop >/dev/null
+  wait_until 5 all_gone "$HOME/probe.pids"
+}
+
+@test "a save that runs over is stopped and logged, and the next cycle runs" {
+  limited_copy "$BATS_TEST_TMPDIR/limited" 10 2
+  # A tool whose save records its pid, then hangs.
+  printf '#!/bin/sh\necho "$$" >> "%s/save.pids"\nexec "%s" 60\n' "$HOME" "$(type -P sleep)" \
+    > "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes"
+  PATH="$(path_without timeout gtimeout)" TMUX_AGENT_PANES_SYNC_INTERVAL=1 \
+    run "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  wait_until 15 log_has "save didn't finish within 2 seconds and was stopped"
+  wait_until 15 bash -c "[ \"\$(wc -l < '$HOME/save.pids')\" -ge 2 ]"
+  first="$(sed -n 1p "$HOME/save.pids")"
+  wait_until 5 bash -c "! kill -0 $first 2>/dev/null"
+  "$BATS_TEST_TMPDIR/limited/bin/tmux-agent-panes-daemon" stop >/dev/null
+  wait_until 5 all_gone "$HOME/save.pids"
+}
+
+@test "a timer whose copy of run-limited.sh is removed while it runs logs that, not that there's no tmux server" {
+  # A plugin update can remove an older version's directory while that
+  # version's timer runs.
+  limited_copy "$BATS_TEST_TMPDIR/removed" 10 60
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$BATS_TEST_TMPDIR/removed/bin/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  # The timer names the file by its path with symlinks resolved, and on macOS
+  # the test's directory is under /var, a symlink to /private/var.
+  helper="$(cd -P "$BATS_TEST_TMPDIR/removed/lib/tmux-agent-panes" && pwd)/run-limited.sh"
+  rm "$helper"
+  wait_until 15 log_has "can't read $helper"
+  "$BATS_TEST_TMPDIR/removed/bin/tmux-agent-panes-daemon" stop >/dev/null
+  refute_contains "$(daemon_log)" "no tmux server visible"
+}
+
+@test "a probe that run_limited can't run is logged as that, not as no tmux server" {
+  # A ps that reports the wrong process group, so run_limited gives up on every
+  # call and returns 125. It answers the timer's other questions truthfully.
+  mkdir -p "$HOME/pgid-ps"
+  printf '#!/bin/sh\ncase "$*" in *pgid=*) echo "    1"; exit 0 ;; esac\nexec "%s" "$@"\n' "$(type -P ps)" > "$HOME/pgid-ps/ps"
+  chmod +x "$HOME/pgid-ps/ps"
+  PATH="$HOME/pgid-ps:$PATH" TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$DAEMON" start
+  [ "$status" -eq 0 ]
+  wait_until 15 log_has "run_limited couldn't run the check of the tmux server"
+  "$DAEMON" stop >/dev/null
+  assert_contains "$(daemon_log)" "job control didn't give the command a process group of its own"
+  refute_contains "$(daemon_log)" "no tmux server visible"
+}
+
+@test "a timer started through a symlink finds run-limited.sh and saves" {
+  a="$(new_uuid)"
+  write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  # The timer looks for the tool beside the path it was started by.
+  mkdir -p "$HOME/links"
+  ln -s "$REPO/bin/tmux-agent-panes-daemon" "$HOME/links/tmux-agent-panes-daemon"
+  ln -s "$TOOL" "$HOME/links/tmux-agent-panes"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$HOME/links/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Daemon started"
+  wait_until 15 log_has "saved 1 pane(s)"
+  "$HOME/links/tmux-agent-panes-daemon" stop >/dev/null
+}
+
+@test "a timer started through a chain of symlinks finds run-limited.sh and saves" {
+  a="$(new_uuid)"
+  write_transcript "$a" "$HOME"
+  claude_window one "$a"
+  # One absolute link and one relative link, each named as the timer is,
+  # because that name is how a timer's process is told from others.
+  mkdir -p "$HOME/first" "$HOME/second"
+  ln -s "$REPO/bin/tmux-agent-panes-daemon" "$HOME/second/tmux-agent-panes-daemon"
+  ln -s ../second/tmux-agent-panes-daemon "$HOME/first/tmux-agent-panes-daemon"
+  ln -s "$TOOL" "$HOME/first/tmux-agent-panes"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$HOME/first/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Daemon started"
+  wait_until 15 log_has "saved 1 pane(s)"
+  "$HOME/first/tmux-agent-panes-daemon" stop >/dev/null
+}
+
+@test "a copy of the timer with no lib directory says so and doesn't start" {
+  mkdir -p "$BATS_TEST_TMPDIR/nolib"
+  cp -R "$REPO/bin" "$BATS_TEST_TMPDIR/nolib/"
+  TMUX_AGENT_PANES_SYNC_INTERVAL=1 run "$BATS_TEST_TMPDIR/nolib/bin/tmux-agent-panes-daemon" start
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Can't find lib/tmux-agent-panes/run-limited.sh beside the bin directory of $BATS_TEST_TMPDIR/nolib/bin/tmux-agent-panes-daemon"
+  [ "$(timers_running)" -eq 0 ]
+  [ ! -e "$HOME/.local/state/tmux-agent-panes/daemon.pid" ]
 }

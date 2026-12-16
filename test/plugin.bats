@@ -211,19 +211,20 @@ print(len(c), c[0]["command"], c[0]["timeout"])' "$REPO/hooks/hooks.json"
   timer_runs_from "$old"
 }
 
-@test "the hook runs its save under a 60-second timeout" {
-  bin="$BATS_TEST_TMPDIR/bin"
-  mkdir -p "$bin"
-  # A stand-in for timeout that records its arguments, then runs the command.
-  printf '#!/usr/bin/env bash\necho "$*" >> "%s/timeout.log"\nshift\nexec "$@"\n' \
-    "$BATS_TEST_TMPDIR" > "$bin/timeout"
-  chmod +x "$bin/timeout"
-  a="$(new_uuid)"; write_transcript "$a" "$HOME"
-  claude_window one "$a"
-  run_hook env CLAUDE_PLUGIN_ROOT="$REPO" TMUX_AGENT_PANES_NO_TIMER=1 PATH="$bin:$PATH"
+@test "the hook limits its save, with no timeout or gtimeout on PATH" {
+  copy="$BATS_TEST_TMPDIR/copy"
+  copy_plugin "$copy"
+  # A save that records its pid, then hangs, under a limit of 2 seconds in
+  # place of 60, so that the test waits seconds rather than a minute.
+  printf '#!/bin/sh\necho "$$" > "%s/save.pid"\nexec "%s" 60\n' "$HOME" "$(type -P sleep)" > "$copy/bin/tmux-agent-panes"
+  sed 's/ 60 "\$tool" save/ 2 "$tool" save/' "$REPO/scripts/session-start" > "$copy/scripts/session-start"
+  grep -q ' 2 "\$tool" save' "$copy/scripts/session-start"
+  HOOK="$copy/scripts/session-start"
+  run_hook env CLAUDE_PLUGIN_ROOT="$copy" TMUX_AGENT_PANES_NO_TIMER=1 PATH="$(path_without timeout gtimeout)"
   [ "$HOOK_STATUS" -eq 0 ]
-  wait_until 20 grep -q "$a" "$(snapshot)"
-  grep -qx "60 $REPO/bin/tmux-agent-panes save" "$BATS_TEST_TMPDIR/timeout.log"
+  [ "$HOOK_SECONDS" -le 2 ]
+  wait_until 10 test -s "$HOME/save.pid"
+  wait_until 10 bash -c "! kill -0 $(cat "$HOME/save.pid") 2>/dev/null"
 }
 
 @test "the hook returns at once while another save holds the snapshot lock" {

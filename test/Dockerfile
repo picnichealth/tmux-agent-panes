@@ -11,7 +11,7 @@ ARG TMUX_VERSION=
 RUN if [ -z "$TMUX_VERSION" ]; then packages=tmux; \
     else packages="curl build-essential pkg-config bison libevent-dev libncurses-dev"; fi \
  && apt-get update \
- && apt-get install -y --no-install-recommends python3 git ca-certificates procps util-linux $packages \
+ && apt-get install -y --no-install-recommends python3 git ca-certificates procps util-linux strace $packages \
  && rm -rf /var/lib/apt/lists/*
 
 # The release's tarball is checked against the SHA-256 digest that GitHub's

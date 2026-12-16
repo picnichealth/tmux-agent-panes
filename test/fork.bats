@@ -166,7 +166,7 @@ path, pid, job, sid = sys.argv[1:5]
 json.dump({"pid": int(pid), "sessionId": sid, "kind": "bg", "jobId": job}, open(path, "w"))
 PY
 
-  run "$TIMEOUT_BIN" 20 "$TOOL" save
+  run run_limited 20 "$TOOL" save
   [ "$status" -eq 0 ]
   assert_contains "$(snapshot_panes)" "claude $A"
 }

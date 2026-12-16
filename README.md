@@ -20,7 +20,6 @@ tmux-agent-panes doctor [--json]     # check that snapshotting is working
 - bash (3.2 or later, so the macOS system bash works), tmux, and `python3` on `PATH`. On macOS, `python3` comes with the Xcode Command Line Tools, or from Homebrew.
 - `ps` and `pgrep`, which most systems have, and which a minimal Linux container gets from procps. Without `pgrep`, `save` finds no agent in a pane and saves nothing, and `doctor` warns.
 - Linux or macOS
-- For the timer: `timeout` (GNU coreutils) or `gtimeout`. On macOS, `gtimeout` comes from Homebrew's `coreutils`.
 
 **Disclaimer:** This package has been mostly tested with Claude Code, and to lesser degrees with Codex, Grok Build and Antigravity.
 
@@ -52,7 +51,7 @@ The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the
 The plugin doesn't put `tmux-agent-panes` on your shell's `PATH`. Claude Code adds the plugin's `bin/` only to the commands Claude itself runs. To run `restore`, `list` and `doctor` from a shell, as after a reboot, clone this repository and put its `bin/` on your `PATH`:
 
 ```bash
-git clone --branch v0.5.2 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
+git clone --branch v0.6.0 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
 export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell profile
 ```
 
@@ -296,7 +295,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 `tmux-agent-panes doctor --json` runs the same checks and prints one JSON object on stdout, and nothing else. It exits 0 when there are no problems and non-zero otherwise, as plain `doctor` does. For example:
 
 ```json
-{"schema": 1, "version": "0.5.2", "ok": false,
+{"schema": 1, "version": "0.6.0", "ok": false,
  "problems": [{"code": "leftover_locks", "message": "leftover lock directories older than 60s: 1 — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
  "warnings": [{"code": "no_save_hook", "message": "no SessionStart hook found — a save then depends on the timer, or on you running `save` yourself"}],
  "opted_out": false,
@@ -344,7 +343,6 @@ The problem codes:
 | `timer_other_container` | the timer runs in another container, where it can't reach tmux |
 | `timer_script_deleted` | the timer runs from a script that no longer exists |
 | `timer_other_server` | the timer watches another tmux server |
-| `timer_no_timeout_command` | the timer isn't running, and the plugin can't start it without `timeout` or `gtimeout` |
 | `timer_bad_interval` | the timer isn't running, and the plugin can't start it with this `TMUX_AGENT_PANES_SYNC_INTERVAL` |
 | `snapshot_unreadable` | the snapshot can't be read |
 | `snapshot_newer_format` | a newer copy of the tool wrote the snapshot, so `restore` and `list` refuse it |
@@ -392,7 +390,7 @@ The warning codes:
 
 ## Testing
 
-The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, `git`, and `timeout` or `gtimeout`, which macOS gets from Homebrew's coreutils. Four tests also need `script`, and skip themselves without it.
+The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, and `git`. Four tests also need `script`, and skip themselves without it.
 
 ```bash
 bats test/                 # the whole suite
