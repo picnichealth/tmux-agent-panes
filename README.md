@@ -59,6 +59,20 @@ That checks out the latest release, the one the plugin installs. To update the c
 
 The command runs the files under `lib/` beside its `bin/` directory. So put the clone's `bin/` on your `PATH`, as above, or a symbolic link (`ln -s`) to `bin/tmux-agent-panes`, but not a copy or a hard link of that file on its own.
 
+### After a reboot
+
+**After a reboot, run `tmux-agent-panes restore` from a terminal, outside tmux.** It creates each saved tmux session that doesn't exist yet, and rebuilds its windows and panes. Creating the first session starts the tmux server if none is running. When every pane has come back, `restore` attaches you to the first session it restored. When a pane couldn't be restored, it doesn't attach, and prints the command to attach instead.
+
+**With nothing saved yet, `restore` prints the command to start a session,** `tmux new-session`, and exits non-zero. The command includes `-L <name>` when `TMUX_AGENT_PANES_SOCKET` names a socket. `restore` doesn't print it inside tmux, or with `--at`.
+
+**To attach when tmux is running and restore when it isn't, add a function like this to your shell profile:**
+
+```bash
+agents() { if tmux has-session 2>/dev/null; then tmux attach; else tmux-agent-panes restore; fi; }
+```
+
+`tmux has-session` succeeds when a tmux server is running with a session, and then `agents` attaches to it. After a reboot no server is running, so `agents` runs `restore`. If you set `TMUX_AGENT_PANES_SOCKET`, add `-L <name>` to both `tmux` commands in the function.
+
 ### Save when a Claude Code session starts, without the plugin
 
 Instead of the plugin, you can add a `SessionStart` hook to `~/.claude/settings.json` yourself, using the full path to your clone:

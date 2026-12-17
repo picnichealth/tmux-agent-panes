@@ -31,6 +31,43 @@ launches() { cat "$HOME/stub-launches.log"; }
   assert_contains "$(launches)" "--resume $B"
 }
 
+@test "restore with nothing saved names the command that starts a session" {
+  TMUX_AGENT_PANES_SOCKET= run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "tmux-agent-panes: no snapshot ("
+  assert_contains "$output" ") — nothing has been saved yet"
+  assert_contains "$output" "To start a session: tmux new-session"
+  refute_contains "$output" " -L "
+}
+
+@test "restore with nothing saved names the socket in the command that starts a session" {
+  run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "nothing has been saved yet"
+  assert_contains "$output" "To start a session: tmux -L $SOCK new-session"
+
+  # The die comes before any tmux call, so a name that no server has is safe.
+  TMUX_AGENT_PANES_SOCKET='my server' run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "To start a session: tmux -L my\\ server new-session"
+}
+
+@test "restore with nothing saved, run inside tmux, names no command to start a session" {
+  inside="$(tx display-message -p '#{socket_path}'),0,0"
+  TMUX="$inside" run tap restore
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "nothing has been saved yet"
+  refute_contains "$output" "new-session"
+}
+
+@test "restore --at a generation that doesn't exist names no command to start a session" {
+  run tap restore --at 20260101-000000
+  [ "$status" -ne 0 ]
+  assert_contains "$output" "no snapshot at generation 20260101-000000"
+  assert_contains "$output" "nothing has been saved yet"
+  refute_contains "$output" "new-session"
+}
+
 @test "a save after a restore records the same sessions as before" {
   save_pair
   before="$(snapshot_panes | sort)"

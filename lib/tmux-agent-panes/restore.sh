@@ -520,7 +520,19 @@ cmd_restore() {
     || die "--continue-busy cannot be combined with --at: a generation's pane statuses can be days old"
   local file="$SNAP_DIR/$STATE_NAME.json"
   [ -z "$at" ] || file="$SNAP_DIR/$STATE_NAME.$at.json"
-  [ -f "$file" ] || die "no snapshot${at:+ at generation $at} ($file) — nothing has been saved yet"
+  if [ ! -f "$file" ]; then
+    # With nothing saved, say how to start a session instead, such as after a
+    # first install. Not inside tmux, where a session already runs, and not for
+    # --at, where the snapshot itself may exist. The socket is named and quoted
+    # as in the attach command at the end of this function.
+    local start_hint=""
+    if [ -z "$at" ] && [ -z "${TMUX:-}" ]; then
+      start_hint=$'\n'"To start a session: tmux"
+      [ -z "$TMUX_SOCKET" ] || start_hint="$start_hint -L $(shell_quote "$TMUX_SOCKET")"
+      start_hint="$start_hint new-session"
+    fi
+    die "no snapshot${at:+ at generation $at} ($file) — nothing has been saved yet$start_hint"
+  fi
   # Before anything is read or built from it.
   refuse_newer_snapshot "$file"
 
