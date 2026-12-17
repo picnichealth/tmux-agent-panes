@@ -51,13 +51,27 @@ The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the
 The plugin doesn't put `tmux-agent-panes` on your shell's `PATH`. Claude Code adds the plugin's `bin/` only to the commands Claude itself runs. To run `restore`, `list` and `doctor` from a shell, as after a reboot, clone this repository and put its `bin/` on your `PATH`:
 
 ```bash
-git clone --branch v0.6.0 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
+git clone --branch v0.6.1 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
 export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell profile
 ```
 
 That checks out the latest release, the one the plugin installs. To update the clone to a later release, run `git -C ~/src/tmux-agent-panes fetch --tags`, then `git -C ~/src/tmux-agent-panes checkout <tag>` with that release's tag. A clone of `main` holds changes that no release has yet. The clone and the plugin can be different versions.
 
 The command runs the files under `lib/` beside its `bin/` directory. So put the clone's `bin/` on your `PATH`, as above, or a symbolic link (`ln -s`) to `bin/tmux-agent-panes`, but not a copy or a hard link of that file on its own.
+
+### After a reboot
+
+**After a reboot, run `tmux-agent-panes restore` from a terminal, outside tmux.** It creates each saved tmux session that doesn't exist yet, and rebuilds its windows and panes. Creating the first session starts the tmux server if none is running. When every pane has come back, `restore` attaches you to the first session it restored. When a pane couldn't be restored, it doesn't attach, and prints the command to attach instead.
+
+**With nothing saved yet, `restore` prints the command to start a session,** `tmux new-session`, and exits non-zero. The command includes `-L <name>` when `TMUX_AGENT_PANES_SOCKET` names a socket. `restore` doesn't print it inside tmux, or with `--at`.
+
+**To attach when tmux is running and restore when it isn't, add a function like this to your shell profile:**
+
+```bash
+agents() { if tmux has-session 2>/dev/null; then tmux attach; else tmux-agent-panes restore; fi; }
+```
+
+`tmux has-session` succeeds when a tmux server is running with a session, and then `agents` attaches to it. After a reboot no server is running, so `agents` runs `restore`. If something starts tmux for you at login, such as your shell profile or your terminal's settings, a server is already running after a reboot, and your shell is in one of its sessions. There `agents` runs `tmux attach`, which tmux refuses inside a session, and doesn't run `restore`. Run `restore` yourself from that session. It rebuilds the saved sessions on that server without attaching, and you switch to one with `tmux switch-client -t <name>` or tmux's session list. If you set `TMUX_AGENT_PANES_SOCKET`, add `-L <name>` to both `tmux` commands in the function.
 
 ### Save when a Claude Code session starts, without the plugin
 
@@ -295,7 +309,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 `tmux-agent-panes doctor --json` runs the same checks and prints one JSON object on stdout, and nothing else. It exits 0 when there are no problems and non-zero otherwise, as plain `doctor` does. For example:
 
 ```json
-{"schema": 1, "version": "0.6.0", "ok": false,
+{"schema": 1, "version": "0.6.1", "ok": false,
  "problems": [{"code": "leftover_locks", "message": "leftover lock directories older than 60s: 1 — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
  "warnings": [{"code": "no_save_hook", "message": "no SessionStart hook found — a save then depends on the timer, or on you running `save` yourself"}],
  "opted_out": false,

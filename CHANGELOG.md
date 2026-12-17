@@ -6,6 +6,10 @@ Changes merged since the last release go under "Unreleased". A release renames t
 
 ## Unreleased
 
+## 0.6.1 (2026-12-17)
+
+- `restore` with nothing saved now also prints the command to start a session, `To start a session: tmux new-session`, with `-L <name>` when `TMUX_AGENT_PANES_SOCKET` is set. It still exits non-zero. It prints no such line inside tmux, or for `restore --at` with a generation that doesn't exist.
+
 ## 0.6.0 (2026-12-16)
 
 - The tool no longer needs `timeout` or `gtimeout`. It sets its own time limits in bash, so on macOS it no longer needs Homebrew's coreutils. The timer starts without them, and still stops a save after 60 seconds and its check of the tmux server after 10. The plugin's hook now always limits its save to 60 seconds, where it used to run the save without a limit when neither command was installed. `doctor`'s two checks that run another program, of a hand-off's version and of the timer's tmux server, are always limited to 10 seconds.
