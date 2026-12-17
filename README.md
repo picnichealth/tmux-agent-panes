@@ -71,7 +71,7 @@ The command runs the files under `lib/` beside its `bin/` directory. So put the 
 agents() { if tmux has-session 2>/dev/null; then tmux attach; else tmux-agent-panes restore; fi; }
 ```
 
-`tmux has-session` succeeds when a tmux server is running with a session, and then `agents` attaches to it. After a reboot no server is running, so `agents` runs `restore`. If something starts tmux for you at login, such as your shell profile or your terminal's settings, a server is already running after a reboot, and `agents` attaches to that session instead. Run `restore` from inside it then. It rebuilds the saved sessions on that server without attaching, and you switch to one with `tmux switch-client -t <name>` or tmux's session list. If you set `TMUX_AGENT_PANES_SOCKET`, add `-L <name>` to both `tmux` commands in the function.
+`tmux has-session` succeeds when a tmux server is running with a session, and then `agents` attaches to it. After a reboot no server is running, so `agents` runs `restore`. If something starts tmux for you at login, such as your shell profile or your terminal's settings, a server is already running after a reboot, and your shell is in one of its sessions. There `agents` runs `tmux attach`, which tmux refuses inside a session, and doesn't run `restore`. Run `restore` yourself from that session. It rebuilds the saved sessions on that server without attaching, and you switch to one with `tmux switch-client -t <name>` or tmux's session list. If you set `TMUX_AGENT_PANES_SOCKET`, add `-L <name>` to both `tmux` commands in the function.
 
 ### Save when a Claude Code session starts, without the plugin
 
