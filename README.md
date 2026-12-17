@@ -44,14 +44,24 @@ The plugin adds a `SessionStart` hook. When a session starts in a tmux pane, the
 
 **Don't also install the hook below in your settings.** Each would save on every session start. `doctor` warns when both are installed.
 
-**To uninstall,** run `/plugin uninstall tmux-agent-panes@picnicai`. The timer keeps running from the plugin's copy. Stop it with `tmux-agent-panes-daemon stop` from a clone of this repository, which [Put the command on your PATH](#put-the-command-on-your-path) sets up, because any copy's daemon stops the timer. The plugin copy's own daemon works too: in releases after 0.3.0, `doctor` names its script on the `timer running` line, and `<that script> stop` stops it. A session that was running before you uninstalled may keep the plugin's hook loaded, and start the timer again when it is cleared or compacts. So restart those sessions, or run `/reload-plugins` in each, before you stop the timer. Or create the opt-out marker, `~/.claude/no-tmux-agent-panes`, which stops every save.
+**To uninstall,** run `/plugin uninstall tmux-agent-panes@picnicai`. The timer keeps running from the plugin's copy. Stop it with `tmux-agent-panes-daemon stop` from the npm package or a clone of this repository, which [Put the command on your PATH](#put-the-command-on-your-path) sets up, because any copy's daemon stops the timer. The plugin copy's own daemon works too: in releases after 0.3.0, `doctor` names its script on the `timer running` line, and `<that script> stop` stops it. A session that was running before you uninstalled may keep the plugin's hook loaded, and start the timer again when it is cleared or compacts. So restart those sessions, or run `/reload-plugins` in each, before you stop the timer. Or create the opt-out marker, `~/.claude/no-tmux-agent-panes`, which stops every save.
 
 ### Put the command on your PATH
 
-The plugin doesn't put `tmux-agent-panes` on your shell's `PATH`. Claude Code adds the plugin's `bin/` only to the commands Claude itself runs. To run `restore`, `list` and `doctor` from a shell, as after a reboot, clone this repository and put its `bin/` on your `PATH`:
+The plugin doesn't put `tmux-agent-panes` on your shell's `PATH`. Claude Code adds the plugin's `bin/` only to the commands Claude itself runs. To run `restore`, `list` and `doctor` from a shell, as after a reboot, install the package from npm, or clone this repository.
+
+**From npm:**
 
 ```bash
-git clone --branch v0.6.1 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
+npm install -g @picnicai/tmux-agent-panes
+```
+
+That puts `tmux-agent-panes` and `tmux-agent-panes-daemon` on your `PATH`, from the latest release. It doesn't install the plugin, so the plugin is still how the save hook and the timer get set up. To update, run the same command again. The package needs no Node.js to run, only to install.
+
+**From a clone,** put its `bin/` on your `PATH`:
+
+```bash
+git clone --branch v0.6.2 https://github.com/picnichealth/tmux-agent-panes.git ~/src/tmux-agent-panes
 export PATH="$HOME/src/tmux-agent-panes/bin:$PATH"   # add this to your shell profile
 ```
 
@@ -309,7 +319,7 @@ The tool depends on Claude Code, Codex, Grok and Antigravity internals that are 
 `tmux-agent-panes doctor --json` runs the same checks and prints one JSON object on stdout, and nothing else. It exits 0 when there are no problems and non-zero otherwise, as plain `doctor` does. For example:
 
 ```json
-{"schema": 1, "version": "0.6.1", "ok": false,
+{"schema": 1, "version": "0.6.2", "ok": false,
  "problems": [{"code": "leftover_locks", "message": "leftover lock directories older than 60s: 1 — a save died holding one, and the next save reclaims it\nstate.lock (age 412s)"}],
  "warnings": [{"code": "no_save_hook", "message": "no SessionStart hook found — a save then depends on the timer, or on you running `save` yourself"}],
  "opted_out": false,
@@ -404,7 +414,7 @@ The warning codes:
 
 ## Testing
 
-The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, and `git`. Four tests also need `script`, and skip themselves without it.
+The suite uses [bats-core](https://github.com/bats-core/bats-core) 1.14 or later, and `git`. Four tests also need `script`, and skip themselves without it. One test packs and installs the npm package into a directory of its own, and skips itself without `npm`.
 
 ```bash
 bats test/                 # the whole suite

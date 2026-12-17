@@ -72,12 +72,15 @@ jobs:
           "$RUNNER_TEMP/bats-src/install.sh" "$RUNNER_TEMP/bats"
           echo "$RUNNER_TEMP/bats/bin" >> "$GITHUB_PATH"
 
+      # npm too, because the test of the npm package skips without it, and
+      # this fails the job when the runner has no npm.
       - name: Versions
         run: |
           bats --version
           tmux -V
           bash --version | head -1
           python3 --version
+          npm --version
 
       - name: Check that the job runs the bash it names (macOS)
         if: runner.os == 'macOS'

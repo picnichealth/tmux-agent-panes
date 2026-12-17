@@ -71,14 +71,16 @@ print(json.loads(re.search(r"```json\n(.*?)\n```", section, re.S).group(1))["ver
 PY
 }
 
-@test "the manifests parse, and plugin.json, the marketplace's release tag, the README's clone and its doctor --json example have the script's version" {
-  for f in .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json; do
+@test "the manifests parse, and plugin.json, package.json, the marketplace's release tag, the README's clone and its doctor --json example have the script's version" {
+  for f in .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json package.json; do
     python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$REPO/$f"
   done
   script="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$REPO/bin/tmux-agent-panes")"
   manifest="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$REPO/.claude-plugin/plugin.json")"
+  package="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$REPO/package.json")"
   [ -n "$script" ]
   [ "$manifest" = "$script" ]
+  [ "$package" = "$script" ]
   [ "$(readme_example_version)" = "$script" ]
   # The marketplace installs the plugin over HTTPS from a release tag, never
   # from main. A pre-release leaves it on the last full release.

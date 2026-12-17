@@ -6,6 +6,10 @@ Changes merged since the last release go under "Unreleased". A release renames t
 
 ## Unreleased
 
+## 0.6.2 (2026-12-17)
+
+- The tool is published to npm as `@picnicai/tmux-agent-panes`. `npm install -g @picnicai/tmux-agent-panes` puts `tmux-agent-panes` and `tmux-agent-panes-daemon` on your `PATH`, in place of a clone. The package holds the command and its `lib/` directory, not the Claude Code plugin, so the plugin is still how the save hook and the timer are set up. The commands themselves don't change.
+
 ## 0.6.1 (2026-12-17)
 
 - `restore` with nothing saved now also prints the command to start a session, `To start a session: tmux new-session`, with `-L <name>` when `TMUX_AGENT_PANES_SOCKET` is set. It still exits non-zero. It prints no such line inside tmux, or for `restore --at` with a generation that doesn't exist.

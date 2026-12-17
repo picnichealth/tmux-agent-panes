@@ -1,0 +1,38 @@
+{
+  "name": "@picnicai/tmux-agent-panes",
+  "version": "0.6.2",
+  "description": "Snapshot every Claude Code, Codex, Grok and Antigravity pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.",
+  "keywords": [
+    "tmux",
+    "claude-code",
+    "codex",
+    "sessions",
+    "restore"
+  ],
+  "homepage": "https://github.com/picnichealth/tmux-agent-panes#readme",
+  "bugs": {
+    "url": "https://github.com/picnichealth/tmux-agent-panes/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/picnichealth/tmux-agent-panes.git"
+  },
+  "license": "MIT",
+  "author": "PicnicAI (https://picnic.ai)",
+  "bin": {
+    "tmux-agent-panes": "bin/tmux-agent-panes",
+    "tmux-agent-panes-daemon": "bin/tmux-agent-panes-daemon"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "CHANGELOG.md"
+  ],
+  "os": [
+    "linux",
+    "darwin"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
