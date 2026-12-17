@@ -6,6 +6,8 @@ Changes merged since the last release go under "Unreleased". A release renames t
 
 ## Unreleased
 
+## 0.6.1 (2026-12-17)
+
 - `restore` with nothing saved now also prints the command to start a session, `To start a session: tmux new-session`, with `-L <name>` when `TMUX_AGENT_PANES_SOCKET` is set. It still exits non-zero. It prints no such line inside tmux, or for `restore --at` with a generation that doesn't exist.
 
 ## 0.6.0 (2026-12-16)
