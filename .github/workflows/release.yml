@@ -10,13 +10,13 @@ permissions:
   contents: read
 
 jobs:
-  # A release has to be a commit on main whose script and plugin manifest both
-  # report the tag's version, whose CHANGELOG.md has a section for it, and
-  # whose marketplace installs the plugin from the tag, unless the tag is a
-  # pre-release. Otherwise `tmux-agent-panes --version` or the version Claude Code
-  # installs would disagree with the release it came from, the marketplace
-  # would keep serving the previous release, or the release would hold code
-  # that was never merged.
+  # A release has to be a commit on main whose script, plugin manifest and
+  # package.json all report the tag's version, whose CHANGELOG.md has a
+  # section for it, and whose marketplace installs the plugin from the tag,
+  # unless the tag is a pre-release. Otherwise `tmux-agent-panes --version`, the
+  # version Claude Code installs, or the version npm publishes would disagree
+  # with the release it came from, the marketplace would keep serving the
+  # previous release, or the release would hold code that was never merged.
   check:
     runs-on: ubuntu-latest
     steps:
@@ -24,7 +24,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check the tag against the script, the plugin manifest, CHANGELOG.md, the marketplace and main
+      - name: Check the tag against the script, the plugin manifest, package.json, CHANGELOG.md, the marketplace and main
         run: |
           tag="$GITHUB_REF_NAME"
           reported="$(bin/tmux-agent-panes --version)"
@@ -35,6 +35,11 @@ jobs:
           manifest="$(python3 -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')"
           if [ "$manifest" != "${tag#v}" ]; then
             echo "::error::tag $tag, but .claude-plugin/plugin.json has version $manifest"
+            exit 1
+          fi
+          package="$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')"
+          if [ "$package" != "${tag#v}" ]; then
+            echo "::error::tag $tag, but package.json has version $package"
             exit 1
           fi
           # A pre-release with no section of its own uses the Unreleased one.
@@ -111,3 +116,68 @@ jobs:
           notes="$(.github/scripts/changelog-section "${GITHUB_REF_NAME#v}")"
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
             --notes "$notes" --title "$GITHUB_REF_NAME" $prerelease
+
+  # Publishes the package to npm, after the GitHub release exists. npm's
+  # trusted publishing lets this job publish with a short-lived token that npm
+  # issues for this workflow's OIDC identity, so the repository holds no npm
+  # token. npm attaches a provenance statement to a package published this way.
+  # The trusted publisher is set up on the package's settings page on
+  # npmjs.com, as CONTRIBUTING.md says.
+  npm:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Trusted publishing needs Node 22.14.0 or later and npm 11.5.1 or later.
+      # The npm is set exactly, so a new npm can't change what this job does.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Install npm 11.21.3
+        run: |
+          npm install -g npm@11.21.3
+          npm --version
+
+      # A version already on npm is left alone, so a re-run of a release
+      # doesn't fail, and neither does a release whose version a maintainer
+      # published by hand. npm answers E404 both for a package it doesn't
+      # have and for a version it doesn't have. Any other failure, such as
+      # a network error, fails the job rather than publishing blind.
+      #
+      # A pre-release isn't published. npm refuses to publish a version with a
+      # hyphen without --tag, so that it doesn't become the version that
+      # `npm install` picks.
+      - name: Publish to npm, unless the version is there already
+        run: |
+          name="$(node -p 'require("./package.json").name')"
+          version="$(node -p 'require("./package.json").version')"
+          case "$GITHUB_REF_NAME" in
+            *-*)
+              echo "$GITHUB_REF_NAME is a pre-release, which isn't published to npm"
+              exit 0
+              ;;
+          esac
+          if found="$(npm view "$name@$version" version 2> "$RUNNER_TEMP/npm-view.err")"; then
+            if [ "$found" = "$version" ]; then
+              echo "$name@$version is already on npm"
+              exit 0
+            fi
+            if [ -n "$found" ]; then
+              echo "::error::npm view $name@$version printed: $found"
+              exit 1
+            fi
+          elif ! grep -q '^npm error code E404$' "$RUNNER_TEMP/npm-view.err"; then
+            cat "$RUNNER_TEMP/npm-view.err" >&2
+            echo "::error::couldn't check whether $name@$version is on npm"
+            exit 1
+          fi
+          npm publish
