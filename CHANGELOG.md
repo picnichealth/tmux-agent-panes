@@ -6,6 +6,11 @@ Changes merged since the last release go under "Unreleased". A release renames t
 
 ## Unreleased
 
+## 0.6.3 (2026-12-18)
+
+- No change in what the commands do.
+- Releases reach npm in two steps. The release workflow stages each new version on npm, and the version becomes public, and installable with `npm install -g @picnicai/tmux-agent-panes`, only after a maintainer approves it. So a new version can reach npm some time after its GitHub release.
+
 ## 0.6.2 (2026-12-17)
 
 - The tool is published to npm as `@picnicai/tmux-agent-panes`. `npm install -g @picnicai/tmux-agent-panes` puts `tmux-agent-panes` and `tmux-agent-panes-daemon` on your `PATH`, in place of a clone. The package holds the command and its `lib/` directory, not the Claude Code plugin, so the plugin is still how the save hook and the timer are set up. The commands themselves don't change.

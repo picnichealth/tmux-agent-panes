@@ -1,6 +1,6 @@
 {
   "name": "tmux-agent-panes",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "Snapshot every Claude Code, Codex, Grok and Antigravity pane in tmux, and put them back after a reboot or a dead tmux server, each pane resuming its own session.",
   "author": {
     "name": "PicnicAI",
