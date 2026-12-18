@@ -117,12 +117,13 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
             --notes "$notes" --title "$GITHUB_REF_NAME" $prerelease
 
-  # Publishes the package to npm, after the GitHub release exists. npm's
-  # trusted publishing lets this job publish with a short-lived token that npm
-  # issues for this workflow's OIDC identity, so the repository holds no npm
-  # token. npm attaches a provenance statement to a package published this way.
-  # The trusted publisher is set up on the package's settings page on
-  # npmjs.com, as CONTRIBUTING.md says.
+  # Stages the package on npm, after the GitHub release exists. A staged
+  # version isn't public until a maintainer approves it with two-factor
+  # authentication, as CONTRIBUTING.md says. npm's trusted publishing lets this
+  # job stage with a short-lived token that npm issues for this workflow's OIDC
+  # identity, so the repository holds no npm token. The trusted publisher is
+  # set up on the package's settings page on npmjs.com, and allows only
+  # `npm stage publish`, so `npm publish` from this job would be refused.
   npm:
     needs: publish
     runs-on: ubuntu-latest
@@ -134,8 +135,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # Trusted publishing needs Node 22.14.0 or later and npm 11.5.1 or later.
-      # The npm is set exactly, so a new npm can't change what this job does.
+      # Trusted publishing needs Node 22.14.0 or later and npm 11.5.1 or later,
+      # and `npm stage publish` needs npm 11.15.0 or later. The npm is set
+      # exactly, so a new npm can't change what this job does.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -147,22 +149,33 @@ jobs:
           npm install -g npm@11.21.3
           npm --version
 
-      # A version already on npm is left alone, so a re-run of a release
-      # doesn't fail, and neither does a release whose version a maintainer
-      # published by hand. npm answers E404 both for a package it doesn't
-      # have and for a version it doesn't have. Any other failure, such as
-      # a network error, fails the job rather than publishing blind.
+      # A version already on npm is left alone, so a re-run of an approved
+      # release doesn't fail, and neither does a release whose version a
+      # maintainer published by hand. npm answers E404 both for a package it
+      # doesn't have and for a version it doesn't have. Any other failure, such
+      # as a network error, fails the job rather than staging blind.
       #
-      # A pre-release isn't published. npm refuses to publish a version with a
+      # A staged version that isn't approved yet isn't public, so `npm view`
+      # doesn't find it, and a re-run tries to stage it again. npm refuses a
+      # version that is already staged, so that re-run fails, and stages nothing.
+      # Its error is printed with a note that says so. `npm stage list` would
+      # show whether the version is staged already, but it can't use this job's
+      # OIDC token.
+      #
+      # A pre-release isn't staged. npm refuses to publish a version with a
       # hyphen without --tag, so that it doesn't become the version that
       # `npm install` picks.
-      - name: Publish to npm, unless the version is there already
+      #
+      # npm prints `+ <name>@<version> (staged with id <stage id>)` on stdout.
+      # It goes to a file rather than through a pipe, because a pipe would hide
+      # npm's exit status from this step's shell.
+      - name: Stage on npm for a maintainer to approve, unless the version is there already
         run: |
           name="$(node -p 'require("./package.json").name')"
           version="$(node -p 'require("./package.json").version')"
           case "$GITHUB_REF_NAME" in
             *-*)
-              echo "$GITHUB_REF_NAME is a pre-release, which isn't published to npm"
+              echo "$GITHUB_REF_NAME is a pre-release, which isn't staged on npm"
               exit 0
               ;;
           esac
@@ -180,4 +193,15 @@ jobs:
             echo "::error::couldn't check whether $name@$version is on npm"
             exit 1
           fi
-          npm publish
+          if ! npm stage publish > "$RUNNER_TEMP/npm-stage.out"; then
+            cat "$RUNNER_TEMP/npm-stage.out"
+            echo "::error::npm stage publish failed for $name@$version. If an earlier run of this workflow staged $name@$version, npm refuses to stage it again, and that run's staged version is still waiting: approve or reject it under Staged Packages on npmjs.com, or find its id with npm stage list $name and run npm stage approve with it."
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/npm-stage.out"
+          stage_id="$(sed -n 's/^+ .* (staged with id \(.*\))$/\1/p' "$RUNNER_TEMP/npm-stage.out")"
+          if [ -n "$stage_id" ]; then
+            echo "::notice::Staged $name@$version with stage id $stage_id. It isn't public until a maintainer approves it with two-factor authentication: npm stage approve $stage_id, or Approve under Staged Packages on npmjs.com."
+          else
+            echo "::notice::Staged $name@$version. It isn't public until a maintainer approves it with two-factor authentication: under Staged Packages on npmjs.com, or with npm stage approve and the id that npm stage list $name shows."
+          fi
